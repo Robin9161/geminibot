@@ -193,6 +193,10 @@ export const TOOL_SCHEMAS = {
       mood: z.number().int().min(1).max(5).nullish(),
       content: z.string().nullish(),
       query: z.string().nullish(),
+      kinds: z.array(z.string()).nullish(),
+      dateFrom: z.string().nullish(),
+      dateTo: z.string().nullish(),
+      limit: z.number().int().min(1).max(200).nullish(),
       topicId: z.string().nullish(),
       artifactId: z.string().nullish(),
       status: z.string().nullish(),
@@ -232,15 +236,47 @@ export const TOOL_SCHEMAS = {
 
   app_calendar: z
     .object({
-      action: z.enum(["month", "mark_read", "catchup_digest"]),
+      action: z.enum([
+        "month",
+        "year",
+        "compare",
+        "mark_read",
+        "catchup_digest",
+        "on_this_day",
+        "digest_list",
+        "digest_read",
+        "digest_generate",
+      ]),
       yearMonth: z.string().nullish(),
+      year: z.string().nullish(),
+      monthA: z.string().nullish(),
+      monthB: z.string().nullish(),
       domain: z.string().nullish(),
       date: z.string().nullish(),
       ids: z.array(z.string()).nullish(),
       items: z.array(z.unknown()).nullish(),
       rangeLabel: z.string().nullish(),
+      level: z.enum(["daily", "weekly", "monthly", "yearly"]).nullish(),
+      period: z.string().nullish(),
+      relPath: z.string().nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "compare" && (!String(val.monthA || "").trim() || !String(val.monthB || "").trim())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["monthA"],
+          message: "compare 需要同时指定 monthA 与 monthB",
+        });
+      }
+      if (val.action === "digest_generate" && !val.level) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["level"],
+          message: "digest_generate 需要指定 level (daily/weekly/monthly/yearly)",
+        });
+      }
+    }),
 
   app_studio_config: z
     .object({
@@ -318,6 +354,8 @@ export const TOOL_SCHEMAS = {
         "toggle_private",
         "delete",
         "restore_deleted",
+        "snapshot",
+        "snapshots",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -327,6 +365,7 @@ export const TOOL_SCHEMAS = {
       privateOnly: z.boolean().nullish(),
       acceptIds: z.array(z.string()).nullish(),
       rejectIds: z.array(z.string()).nullish(),
+      yearMonth: z.string().nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -386,10 +425,43 @@ export const TOOL_SCHEMAS = {
 
   app_insights: z
     .object({
-      action: z.enum(["monthly", "narrative"]),
+      action: z.enum([
+        "monthly",
+        "narrative",
+        "year",
+        "compare",
+        "on_this_day",
+        "digest_list",
+        "digest_read",
+        "digest_generate",
+      ]),
       yearMonth: z.string().nullish(),
+      year: z.string().nullish(),
+      monthA: z.string().nullish(),
+      monthB: z.string().nullish(),
+      domain: z.string().nullish(),
+      date: z.string().nullish(),
+      level: z.enum(["daily", "weekly", "monthly", "yearly"]).nullish(),
+      period: z.string().nullish(),
+      relPath: z.string().nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "compare" && (!String(val.monthA || "").trim() || !String(val.monthB || "").trim())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["monthA"],
+          message: "compare 需要同时指定 monthA 与 monthB",
+        });
+      }
+      if (val.action === "digest_generate" && !val.level) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["level"],
+          message: "digest_generate 需要指定 level (daily/weekly/monthly/yearly)",
+        });
+      }
+    }),
 
   app_health: z
     .object({

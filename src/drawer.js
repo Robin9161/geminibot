@@ -19,6 +19,12 @@ function normTab(t) {
   return t || "records";
 }
 
+function stripLeadingFrontmatter(raw) {
+  const s = String(raw || "");
+  const m = s.match(/^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/);
+  return m ? s.slice(m[0].length).trimStart() : s;
+}
+
 export async function openDrawer(
   { app, state, renderDrawerDOM, showToast = defaultShowToast },
   { tab, relPath, rawOverride, forceRefreshIndex = false } = {}
@@ -27,7 +33,7 @@ export async function openDrawer(
   state.drawerDocError = "";
   if (tab) state.drawerTab = normTab(tab);
   else if (relPath?.startsWith("diaries/")) state.drawerTab = "records";
-  else if (relPath?.startsWith("topics/daily/")) state.drawerTab = "briefs";
+  else if (relPath && relPath !== "__inline__") state.drawerTab = "briefs";
 
   if (!state.drawerIndex || forceRefreshIndex) {
     state.drawerLoading = true;
@@ -76,9 +82,11 @@ export async function openDrawer(
         showToast?.(`⚠️ ${state.drawerDocError}`);
       } else {
         const doc = res.data || {};
-        state.drawerText = doc.text || "";
+        const isDigestDoc = String(target || "").toLowerCase().startsWith("digests/");
+        state.drawerText = isDigestDoc ? stripLeadingFrontmatter(doc.text || "") : doc.text || "";
         state.drawerParsedDiary = doc.parsedDiary || null;
-        state.drawerReadOnly = Boolean(doc.readOnly);
+        state.drawerReadOnly = Boolean(doc.readOnly || isDigestDoc);
+        state.drawerEditing = false;
         state.drawerDocError = "";
       }
     } else {
@@ -302,7 +310,10 @@ export function renderDrawerInner(state, activeBot) {
         retryId: "btn-drawer-retry",
       });
     } else if (state.drawerText) {
-      bodyHtml = renderMdCached(`drawer:${state.drawerRelPath || "brief"}`, state.drawerText, globalThis.window, {
+      const displayText = String(state.drawerRelPath || "").toLowerCase().startsWith("digests/")
+        ? stripLeadingFrontmatter(state.drawerText)
+        : state.drawerText;
+      bodyHtml = renderMdCached(`drawer:${state.drawerRelPath || "brief"}`, displayText, globalThis.window, {
         loadedRemoteUrls: state.loadedRemoteImages,
       });
     } else {

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
+import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { setConfiguredTimezone } from "./lib/time.mjs";
 import {
   DEFAULT_FEISHU_CONFIG,
@@ -468,6 +469,9 @@ setInterval(async () => {
 const shutdown = async () => {
   log.info("Feishu daemon 收到退出信号，正在停止");
   stopFeishuBridge();
+  try {
+    closeAllIndexDbs();
+  } catch {}
   await releaseWriterLease({
     owner: "daemon",
     pid: process.pid,

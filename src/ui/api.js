@@ -68,6 +68,7 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   if (d.counts) state.counts = d.counts;
   state.unreadTimelineCount = d.unreadTimelineCount || 0;
   state.pendingAtlasCount = d.pendingAtlasCount || 0;
+  if (Array.isArray(d.onThisDay)) state.onThisDay = d.onThisDay;
   if (d.feishuStatus) state.feishuStatus = d.feishuStatus;
   if (d.daemonStatus) state.daemonStatus = d.daemonStatus;
   if (d.nasInfo) state.nasEnv = d.nasInfo;
@@ -233,11 +234,17 @@ export function createPollController({
           }
         }
         state.messages = mergeMessagesById([], d.messages || []);
+        state.threadHasMore = Boolean(d.hasMore);
+        if (typeof d.totalCount === "number") state.threadTotalCount = d.totalCount;
       } else if (useFull) {
         fullReset = prevLen > 0;
         state.messages = mergeMessagesById([], d.messages || []);
+        state.threadHasMore = Boolean(d.hasMore);
+        if (typeof d.totalCount === "number") state.threadTotalCount = d.totalCount;
       } else {
-        state.messages = mergeMessagesById(prevList, d.messages || []);
+        const latestList = Array.isArray(state.messages) ? state.messages : prevList;
+        state.messages = mergeMessagesById(latestList, d.messages || []);
+        if (typeof d.totalCount === "number") state.threadTotalCount = d.totalCount;
       }
 
       const hadPollErr = Boolean(state.pollError);
@@ -250,6 +257,10 @@ export function createPollController({
       const curLen = state.messages.length;
       const curLast = curLen ? state.messages[curLen - 1] : null;
       const curJob = state.activeJob;
+      const appendedNew =
+        fullReset ||
+        (Array.isArray(d.messages) && d.messages.length > 0) ||
+        curLast?.id !== prevLast?.id;
       const changed =
         fullReset ||
         hadPollErr ||
@@ -269,6 +280,7 @@ export function createPollController({
       }
       await onUpdate?.({
         changed,
+        appendedNew,
         fullReset,
         wasRunning,
         prevCount: prevLen,

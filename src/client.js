@@ -79,7 +79,7 @@ const pollController = createPollController({
   app,
   state,
   onStatusChange: () => renderPollBannerDOM(getChatCtx()),
-  onUpdate: async ({ wasRunning, prevCount }) => {
+  onUpdate: async ({ wasRunning, prevCount, appendedNew }) => {
     const wasAtBottom = isNearBottom();
 
     if (wasRunning && (!state.activeJob || state.activeJob.status === "paused_approval")) {
@@ -117,7 +117,7 @@ const pollController = createPollController({
     renderPipeRailDOM(getChatCtx());
     renderMessagesDOM(getChatCtx());
 
-    if (state.messages.length > prevCount || state.activeJob?.streamText) {
+    if ((typeof appendedNew === "boolean" ? appendedNew : state.messages.length > prevCount) || state.activeJob?.streamText) {
       if (wasAtBottom) scrollToBottom();
       else {
         state.hasUnreadBelow = true;
@@ -160,6 +160,9 @@ async function selectThread(threadId, isGroup, forceScroll = true) {
   state.hasUnreadBelow = false;
   state.pollErrorCount = 0;
   state.pollError = "";
+  state.threadHasMore = false;
+  state.threadTotalCount = 0;
+  state.loadingOlderMessages = false;
   state.viewLoading.chat = true;
   state.viewErrors.chat = "";
   renderAll();
@@ -178,6 +181,8 @@ async function selectThread(threadId, isGroup, forceScroll = true) {
 
   const d = res.data || {};
   state.messages = d.messages || [];
+  state.threadHasMore = Boolean(d.hasMore);
+  state.threadTotalCount = Number(d.totalCount ?? state.messages.length);
   state.activeJob = d.activeJob || null;
   if (d.activeJobs) state.activeJobs = d.activeJobs;
 

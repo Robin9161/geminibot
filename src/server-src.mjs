@@ -18,6 +18,7 @@ import {
   deleteArtifact,
   fetchUrlSummary,
   getCalendarMonthData,
+  getCalendarYearData,
   getDrawerIndex,
   getWorkspaceDir,
   loadArtifacts,
@@ -68,13 +69,20 @@ import {
 import {
   applyAtlasProposal,
   calibrateAtlasItem,
+  compareMonthsInsights,
+  computeAtlasEvolution,
   computeMonthlyInsights,
   generateAtlasProposal,
   generateMonthlyNarrative,
+  getOnThisDayMemories,
+  listAtlasSnapshots,
   loadPersonaAtlas,
   markAtlasAutoProposeDate,
+  saveAtlasSnapshot,
   savePersonaAtlas,
 } from "./persona-store.mjs";
+import { generatePeriodDigest, listDigests, readDigest } from "./digest-store.mjs";
+import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { INDUSTRY_PACKS, MODEL_CATALOG, PRESET_TEMPLATES } from "./presets.mjs";
 import {
   checkSystemHealth,
@@ -247,6 +255,7 @@ async function cleanupServerLease() {
   if (shuttingDown) return;
   shuttingDown = true;
   stopFeishuBridge();
+  closeAllIndexDbs();
   await Promise.allSettled([
     releaseWriterLease({ owner: "server", pid: process.pid }),
     clearServerHeartbeat({ pid: process.pid }),
@@ -525,7 +534,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!storeMgr.isRecoveryMode()) {
       await syncExternalStoreChanges({ includeThreads: false });
     }
-    const [idx, canvasDocs, atlas] = await Promise.all([
+    const [idx, canvasDocs, atlas, onThisDay] = await Promise.all([
       getDrawerIndex().catch((err) => {
         log.warn("读取抽屉索引失败", { error: err });
         return { counts: {}, topics: [], docs: [] };
@@ -537,6 +546,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       loadPersonaAtlas(store).catch((err) => {
         log.warn("读取人物志失败", { error: err });
         return {};
+      }),
+      getOnThisDayMemories().catch((err) => {
+        log.warn("读取历史记忆回响失败", { error: err });
+        return [];
       }),
     ]);
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
@@ -554,6 +567,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       counts: { ...(idx.counts || {}), canvasDocs: canvasDocs.length },
       unreadTimelineCount: idx.counts?.unreadTimeline || 0,
       pendingAtlasCount: atlas?.pendingProposal?.changes?.length || 0,
+      onThisDay,
       feishuStatus,
       daemonStatus: getDaemonStatus(),
       nasInfo,
@@ -1036,7 +1050,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         };
       }
     }
-    if (action === "search") return ok({ results: await searchWorkspaceDocs(query) });
+    if (action === "search") {
+      return ok({
+        results: await searchWorkspaceDocs(query, {
+          kinds: args.kinds || null,
+          dateFrom: args.dateFrom || null,
+          dateTo: args.dateTo || null,
+          limit: args.limit || 36,
+        }),
+      });
+    }
     if (action === "ref_search") return ok({ refs: await searchReferenceSnippets(query) });
     if (action === "topic_add") return ok({ ok: true, card: await addTopicCard(data) });
     if (action === "topic_status") {
@@ -1082,16 +1105,49 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_calendar") {
-    const { action, yearMonth, domain, date, ids, items, rangeLabel } = args;
-    if (action === "mark_read") assertWritableMode();
+    const { action, yearMonth, year, monthA, monthB, domain, date, ids, items, rangeLabel, level, period, relPath } = args;
+    if (["mark_read", "digest_generate"].includes(action)) assertWritableMode();
     if (action === "month") return ok(await getCalendarMonthData({ yearMonth, domain }));
+    if (action === "year") return ok({ ok: true, ...(await getCalendarYearData({ year, domain })) });
+    if (action === "compare") {
+      return ok({ ok: true, comparison: await compareMonthsInsights({ monthA, monthB, store }) });
+    }
+    if (action === "on_this_day") {
+      return ok({ ok: true, onThisDay: await getOnThisDayMemories({ baseDate: date || getLocalDate() }) });
+    }
+    if (action === "digest_list") {
+      return ok({ ok: true, digests: await listDigests({ level, period }) });
+    }
+    if (action === "digest_read") {
+      try {
+        return ok({ ok: true, digest: await readDigest({ level, period, relPath }) });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "DIGEST_READ_FAILED", message: err.message },
+          isError: true,
+        };
+      }
+    }
+    if (action === "digest_generate") {
+      return ok(await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream }));
+    }
     if (action === "mark_read") return ok(await markTimelineRead({ yearMonth, date, ids }));
     if (action === "catchup_digest") {
-      const srcItems = Array.isArray(items) && items.length
-        ? items
-        : (await loadTimeline()).filter((x) => x.unread).slice(0, 20);
-      const fallbackItems = srcItems.length ? srcItems : (await loadTimeline()).slice(0, 12);
-      const digestRes = await generateCatchupDigest({ items: fallbackItems, rangeLabel: rangeLabel || "近期精选汇总" });
+      const hasExplicitItems = Array.isArray(items) && items.length > 0;
+      const srcItems = hasExplicitItems
+        ? items.filter((x) => x && typeof x === "object" && x.unread === true).slice(0, 24)
+        : (await loadTimeline()).filter((x) => x && x.unread === true).slice(0, 20);
+      if (!srcItems.length) {
+        return ok({
+          ok: true,
+          empty: true,
+          unreadCount: 0,
+          digest: null,
+          message: "当前没有未读条目，无需生成补课总结",
+        });
+      }
+      const digestRes = await generateCatchupDigest({ items: srcItems, rangeLabel: rangeLabel || "近期未读汇总" });
       if (digestRes?.ok === false || digestRes?.degraded) {
         return ok({
           ok: false,
@@ -1100,7 +1156,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           digest: null,
         });
       }
-      return ok({ ok: true, digest: digestRes });
+      const coveredItems = srcItems.map((x) => ({ id: x.id || null, date: x.date || "" }));
+      const coveredIds = srcItems.map((x) => x.id).filter(Boolean);
+      return ok({
+        ok: true,
+        unreadCount: srcItems.length,
+        digest: {
+          ...digestRes,
+          coveredIds,
+          coveredItems,
+        },
+      });
     }
   }
 
@@ -1227,18 +1293,32 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_persona") {
     const { action } = args;
-    if (action !== "get") assertWritableMode();
+    if (!["get", "snapshots"].includes(action)) assertWritableMode();
     if (action === "get") {
-      return ok({ ok: true, atlas: await loadPersonaAtlas(store) });
+      const [atlas, snapshots] = await Promise.all([loadPersonaAtlas(store), listAtlasSnapshots()]);
+      return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
+    }
+    if (action === "snapshots") {
+      const snapshots = await listAtlasSnapshots();
+      return ok({ ok: true, snapshots, evolution: computeAtlasEvolution(snapshots) });
+    }
+    if (action === "snapshot") {
+      const snapshot = await saveAtlasSnapshot(store, { yearMonth: args.yearMonth || getLocalNow().yearMonth });
+      const [atlas, snapshots] = await Promise.all([loadPersonaAtlas(store), listAtlasSnapshots()]);
+      return ok({ ok: true, snapshot, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
     }
     if (action === "propose") {
       const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
       return ok(propRes);
     }
     if (action === "apply") {
-      return ok({ ok: true, atlas: await applyAtlasProposal(store, args) });
+      const atlas = await applyAtlasProposal(store, args);
+      const snapshots = await listAtlasSnapshots();
+      return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
     }
-    return ok({ ok: true, atlas: await calibrateAtlasItem(store, args) });
+    const atlas = await calibrateAtlasItem(store, args);
+    const snapshots = await listAtlasSnapshots();
+    return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
   }
 
   if (name === "app_canvas") {
@@ -1279,8 +1359,36 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_insights") {
-    const insights = await computeMonthlyInsights({ yearMonth: args.yearMonth, store });
-    if (args.action === "narrative") {
+    const { action, yearMonth, year, monthA, monthB, domain, date, level, period, relPath } = args;
+    if (action === "digest_generate") {
+      assertWritableMode();
+      return ok(await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream }));
+    }
+    if (action === "digest_list") {
+      return ok({ ok: true, digests: await listDigests({ level, period }) });
+    }
+    if (action === "digest_read") {
+      try {
+        return ok({ ok: true, digest: await readDigest({ level, period, relPath }) });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "DIGEST_READ_FAILED", message: err.message },
+          isError: true,
+        };
+      }
+    }
+    if (action === "year") {
+      return ok({ ok: true, yearData: await getCalendarYearData({ year, domain }) });
+    }
+    if (action === "compare") {
+      return ok({ ok: true, comparison: await compareMonthsInsights({ monthA, monthB, store }) });
+    }
+    if (action === "on_this_day") {
+      return ok({ ok: true, onThisDay: await getOnThisDayMemories({ baseDate: date || getLocalDate() }) });
+    }
+    const insights = await computeMonthlyInsights({ yearMonth, store });
+    if (action === "narrative") {
       const narRes = await generateMonthlyNarrative({ insights, runAgyStream });
       if (narRes && typeof narRes === "object") {
         return ok({

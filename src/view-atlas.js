@@ -79,6 +79,8 @@ export async function loadAtlasData({ app, state, renderMain }) {
     if (!res.data?.atlas) state.atlas = null;
   } else {
     state.atlas = res.data?.atlas || null;
+    state.atlasSnapshots = Array.isArray(res.data?.snapshots) ? res.data.snapshots : [];
+    state.atlasEvolution = Array.isArray(res.data?.evolution) ? res.data.evolution : [];
     state.atlasError = "";
   }
   if (state.view === startView) renderMain();
@@ -321,6 +323,64 @@ export function renderAtlasView(state) {
           </div>`;
         }).join("")}
       </div>
+      <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("clock", 15)}<span>画像演进时间线</span></div>
+            <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">按月记录已确认/已校准的画像快照与增删演变轨迹</div>
+          </div>
+          <button type="button" id="atlas-save-snapshot" class="gb-btn" ${state.atlasSnapshotSaving ? "disabled" : ""}>
+            ${icon("pin", 13)}<span>${state.atlasSnapshotSaving ? "正在沉淀快照…" : "手动沉淀本月快照"}</span>
+          </button>
+        </div>
+        ${
+          (state.atlasEvolution || []).length
+            ? `<div style="display:flex;flex-direction:column;gap:10px;">
+                ${(state.atlasEvolution || [])
+                  .map(
+                    (ev) => `<div style="padding:12px 14px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:7px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <span class="gb-badge-sm" style="color:var(--accent);font-weight:700;">${escapeHtml(ev.yearMonth)}</span>
+                          <span style="font-size:12px;color:var(--fg-2);">共 ${ev.itemCount || 0} 条确认特质</span>
+                        </div>
+                        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                          ${ev.added?.length ? `<span class="gb-badge-sm" style="color:#10B981;">+${ev.added.length} 新增</span>` : ""}
+                          ${ev.modified?.length ? `<span class="gb-badge-sm" style="color:#F59E0B;">~${ev.modified.length} 演变</span>` : ""}
+                          ${ev.removed?.length ? `<span class="gb-badge-sm" style="color:#EF4444;">-${ev.removed.length} 移除</span>` : ""}
+                        </div>
+                      </div>
+                      ${
+                        ev.headline
+                          ? `<div style="font-size:12.5px;font-weight:600;color:var(--fg-0);">${
+                              ev.headlineChanged && ev.prevHeadline
+                                ? `<span style="color:var(--fg-3);text-decoration:line-through;margin-right:6px;">${escapeHtml(ev.prevHeadline)}</span>→ `
+                                : ""
+                            }${escapeHtml(ev.headline)}</div>`
+                          : ""
+                      }
+                      ${
+                        ev.added?.length
+                          ? `<div style="font-size:11.5px;color:#10B981;">新增：${ev.added.map((a) => escapeHtml(a.title)).join("、")}</div>`
+                          : ""
+                      }
+                      ${
+                        ev.modified?.length
+                          ? `<div style="font-size:11.5px;color:#F59E0B;">调整：${ev.modified.map((m) => `${escapeHtml(m.prevTitle || m.title)} → ${escapeHtml(m.title)}`).join("、")}</div>`
+                          : ""
+                      }
+                      ${
+                        ev.removed?.length
+                          ? `<div style="font-size:11.5px;color:var(--fg-3);">移出：${ev.removed.map((r) => escapeHtml(r.title)).join("、")}</div>`
+                          : ""
+                      }
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">暂无月度画像快照。确认或校准画像后会自动更新当月快照，也可点击右上角「手动沉淀本月快照」。</div>`
+        }
+      </div>
     </div>
   `;
 }
@@ -339,6 +399,8 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast
     if (!res.ok) return false;
     const sc = res.data || {};
     if (sc.atlas) state.atlas = sc.atlas;
+    if (Array.isArray(sc.snapshots)) state.atlasSnapshots = sc.snapshots;
+    if (Array.isArray(sc.evolution)) state.atlasEvolution = sc.evolution;
     state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
     if (onSuccess) onSuccess(sc);
     renderMain();
@@ -502,6 +564,19 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast
     })
   );
 
+  host.querySelector("#atlas-save-snapshot")?.addEventListener("click", async () => {
+    state.atlasSnapshotSaving = true;
+    renderMain();
+    try {
+      await callAtlasAction(
+        { action: "snapshot" },
+        { onSuccess: () => showToast("📸 已沉淀本月画像快照") }
+      );
+    } finally {
+      state.atlasSnapshotSaving = false;
+      renderMain();
+    }
+  });
   host.querySelectorAll("[data-ev-open]").forEach((b) =>
     b.addEventListener("click", () => openDrawerFor({ relPath: b.dataset.evOpen }))
   );

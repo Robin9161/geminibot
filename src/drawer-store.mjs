@@ -7,6 +7,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
 import { getLocalDate, getLocalDayOfWeek, getLocalNow, getLocalWeekday } from "./lib/time.mjs";
@@ -34,8 +35,8 @@ export function getAttachmentsDir() {
   return path.join(getWorkspaceDir(), "attachments");
 }
 
-function getStateFilePath(fileName) {
-  return path.join(getWorkspaceDir(), "state", fileName);
+function getStateFilePath(fileName, workspaceDir = getWorkspaceDir()) {
+  return path.join(workspaceDir, "state", fileName);
 }
 
 function isSubPath(target, root) {
@@ -139,14 +140,24 @@ export async function readDrawerDoc(relPath) {
   }
   const fp = await safeResolveReal(normRel);
   const text = await fs.readFile(fp, "utf-8");
-  const parsedDiary = normRel.toLowerCase().startsWith("diaries/entries/") ? splitDiarySections(text) : null;
+  const lowerRel = normRel.toLowerCase();
+  if (lowerRel.startsWith("digests/")) {
+    const { hasFrontmatter, body } = parseDiaryFrontmatter(text);
+    const cleanBody = hasFrontmatter ? body.trimStart() : text;
+    return { relPath: normRel, absPath: fp, text: cleanBody, parsedDiary: null, readOnly: true };
+  }
+  const parsedDiary = lowerRel.startsWith("diaries/entries/") ? splitDiarySections(text) : null;
   return { relPath: normRel, absPath: fp, text, parsedDiary, readOnly: false };
 }
 
 export async function saveDrawerDoc(relPath, content) {
   const normRel = validateDrawerRelPath(relPath, { forSave: true });
-  if (normRel === DIARY_COMPILATION_REL) {
-    const err = new Error("日记总汇编为自动汇总的只读视图，禁止直接覆盖保存");
+  if (normRel === DIARY_COMPILATION_REL || normRel.toLowerCase().startsWith("digests/")) {
+    const err = new Error(
+      normRel === DIARY_COMPILATION_REL
+        ? "日记总汇编为自动汇总的只读视图，禁止直接覆盖保存"
+        : "系统生成的周期摘要为只读文件，禁止直接覆盖保存"
+    );
     err.code = "READ_ONLY";
     throw err;
   }
@@ -458,8 +469,8 @@ async function saveTopicCardsUnlocked(topicsPath, cards) {
   return items;
 }
 
-export async function loadTopicCards() {
-  const topicsPath = getStateFilePath("topics.json");
+export async function loadTopicCards({ workspaceDir = getWorkspaceDir() } = {}) {
+  const topicsPath = getStateFilePath("topics.json", workspaceDir);
   return withFileLock(topicsPath, () => loadTopicCardsUnlocked(topicsPath));
 }
 
@@ -1166,6 +1177,119 @@ export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
   };
 }
 
+export async function getCalendarYearData({ year, domain = "all", workspaceDir = getWorkspaceDir() } = {}) {
+  const [all, diaries] = await Promise.all([
+    loadTimeline({ workspaceDir }),
+    listMdFiles("diaries/entries", true, { workspaceDir }),
+  ]);
+  const targetYear = /^\d{4}$/.test(String(year || "").trim())
+    ? String(year).trim()
+    : getLocalNow().year;
+
+  const yearsSet = new Set([targetYear]);
+  for (const it of all) {
+    const y = String(it?.date || "").slice(0, 4);
+    if (/^\d{4}$/.test(y)) yearsSet.add(y);
+  }
+  for (const d of diaries) {
+    const y = String(d?.date || "").slice(0, 4);
+    if (/^\d{4}$/.test(y)) yearsSet.add(y);
+  }
+  const availableYears = [...yearsSet].sort((a, b) => b.localeCompare(a));
+
+  const yearTl = all.filter((x) => {
+    const matchY = String(x?.date || "").startsWith(`${targetYear}-`);
+    const matchD = domain === "all" || x?.domain === domain;
+    return matchY && matchD;
+  });
+  const yearDiaries = diaries.filter((d) => String(d?.date || "").startsWith(`${targetYear}-`));
+
+  // 若存在月度摘要文件，读取标题作为主题参考（严格经 safeResolveReal 校验路径边界）
+  const monthlyDigestMap = new Map();
+  const monthlyDigestDir = await safeResolveReal("digests/monthly", workspaceDir).catch(() => null);
+  const digestEnts = monthlyDigestDir
+    ? await fs.readdir(monthlyDigestDir, { withFileTypes: true }).catch(() => [])
+    : [];
+  for (const ent of digestEnts) {
+    if (!ent.isFile() || ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
+    const fn = ent.name;
+    if (!fn.startsWith(`${targetYear}-`) || !fn.endsWith(".md")) continue;
+    const ym = fn.slice(0, 7);
+    const fp = await safeResolveReal(`digests/monthly/${fn}`, workspaceDir).catch(() => null);
+    if (!fp) continue;
+    const raw = await fs.readFile(fp, "utf-8").catch(() => "");
+    if (!raw) continue;
+    const { body } = parseDiaryFrontmatter(raw);
+    const title = (body.match(/^#\s+(.+)$/m)?.[1] || "").trim();
+    if (title) monthlyDigestMap.set(ym, title);
+  }
+
+  const dailyHeatmap = {};
+  const activeDaysAll = new Set();
+  for (const it of yearTl) {
+    if (!it?.date) continue;
+    dailyHeatmap[it.date] = (dailyHeatmap[it.date] || 0) + 1;
+    activeDaysAll.add(it.date);
+  }
+  for (const d of yearDiaries) {
+    if (!d?.date) continue;
+    if (!dailyHeatmap[d.date]) dailyHeatmap[d.date] = 1;
+    activeDaysAll.add(d.date);
+  }
+
+  const months = [];
+  let yearMoodSum = 0;
+  let yearMoodCount = 0;
+
+  for (let m = 1; m <= 12; m++) {
+    const mm = String(m).padStart(2, "0");
+    const ym = `${targetYear}-${mm}`;
+    const mTl = yearTl.filter((x) => String(x.date || "").startsWith(ym));
+    const mDiaries = yearDiaries.filter((d) => String(d.date || "").startsWith(ym));
+    const activeSet = new Set([
+      ...mTl.map((x) => x.date).filter(Boolean),
+      ...mDiaries.map((d) => d.date).filter(Boolean),
+    ]);
+    const moods = mDiaries
+      .map((d) => d.mood)
+      .filter((v) => v !== null && v !== undefined && Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 5)
+      .map(Number);
+    const moodCount = moods.length;
+    const avgMood = moodCount ? Number((moods.reduce((a, b) => a + b, 0) / moodCount).toFixed(2)) : null;
+    yearMoodSum += moods.reduce((a, b) => a + b, 0);
+    yearMoodCount += moodCount;
+
+    const themeSummary =
+      monthlyDigestMap.get(ym) ||
+      mDiaries[0]?.title ||
+      mTl[0]?.headline ||
+      "";
+
+    months.push({
+      yearMonth: ym,
+      month: mm,
+      recordCount: mTl.length,
+      diaryCount: mDiaries.length,
+      activeDaysCount: activeSet.size,
+      avgMood,
+      moodCount,
+      themeSummary,
+    });
+  }
+
+  return {
+    year: targetYear,
+    availableYears,
+    domain,
+    totalRecords: yearTl.length,
+    totalDiaries: yearDiaries.length,
+    activeDaysTotal: activeDaysAll.size,
+    avgMoodYear: yearMoodCount ? Number((yearMoodSum / yearMoodCount).toFixed(2)) : null,
+    months,
+    dailyHeatmap,
+  };
+}
+
 export async function markTimelineRead({ yearMonth, date, ids } = {}, { workspaceDir = getWorkspaceDir() } = {}) {
   let targetMonths;
   if (date && /^\d{4}-\d{2}/.test(String(date))) {
@@ -1227,8 +1351,8 @@ async function saveArtifactsUnlocked(artPath, list) {
   return items;
 }
 
-export async function loadArtifacts() {
-  const artPath = getStateFilePath("artifacts.json");
+export async function loadArtifacts({ workspaceDir = getWorkspaceDir() } = {}) {
+  const artPath = getStateFilePath("artifacts.json", workspaceDir);
   return withFileLock(artPath, () => loadArtifactsUnlocked(artPath));
 }
 
@@ -1267,8 +1391,8 @@ export async function deleteArtifact(id) {
   });
 }
 
-export async function listMdFiles(subDir, sortDesc = true) {
-  const dir = safeResolve(subDir);
+export async function listMdFiles(subDir, sortDesc = true, { workspaceDir = getWorkspaceDir() } = {}) {
+  const dir = safeResolve(subDir, workspaceDir);
   const names = await fs.readdir(dir).catch(() => []);
   const out = [];
   for (const fn of names) {
@@ -1308,17 +1432,17 @@ export async function listMdFiles(subDir, sortDesc = true) {
   return out;
 }
 
-export async function getDrawerIndex() {
+export async function getDrawerIndex({ workspaceDir = getWorkspaceDir() } = {}) {
   const [diaries, dailyReports, topicCards, artifacts, timeline] = await Promise.all([
-    listMdFiles("diaries/entries", true),
-    listMdFiles("topics/daily", true),
-    loadTopicCards(),
-    loadArtifacts(),
-    loadTimeline(),
+    listMdFiles("diaries/entries", true, { workspaceDir }),
+    listMdFiles("topics/daily", true, { workspaceDir }),
+    loadTopicCards({ workspaceDir }),
+    loadArtifacts({ workspaceDir }),
+    loadTimeline({ workspaceDir }),
   ]);
   const unreadTimeline = timeline.filter((t) => t.unread).length;
   return {
-    workspaceDir: getWorkspaceDir(),
+    workspaceDir,
     counts: {
       diaries: diaries.length,
       dailyReports: dailyReports.length,
@@ -1333,13 +1457,13 @@ export async function getDrawerIndex() {
   };
 }
 
-export async function searchWorkspaceDocs(query) {
+async function searchWorkspaceDocsFallback(query, workspaceDir = getWorkspaceDir()) {
   const q = String(query || "").trim().toLowerCase();
   if (!q) return [];
   const [diaries, dailyReports, archives] = await Promise.all([
-    listMdFiles("diaries/entries", true),
-    listMdFiles("topics/daily", true),
-    listMdFiles("archive/transcripts-md", false),
+    listMdFiles("diaries/entries", true, { workspaceDir }),
+    listMdFiles("topics/daily", true, { workspaceDir }),
+    listMdFiles("archive/transcripts-md", false, { workspaceDir }),
   ]);
   const docs = [
     ...diaries.map((d) => ({ ...d, group: "记录" })),
@@ -1350,7 +1474,7 @@ export async function searchWorkspaceDocs(query) {
   const results = [];
   for (const doc of docs) {
     try {
-      const text = await fs.readFile(safeResolve(doc.relPath), "utf-8");
+      const text = await fs.readFile(safeResolve(doc.relPath, workspaceDir), "utf-8");
       const pos = text.toLowerCase().indexOf(q);
       if (pos !== -1 || doc.title.toLowerCase().includes(q)) {
         const start = Math.max(0, (pos === -1 ? 0 : pos) - 40);
@@ -1367,13 +1491,50 @@ export async function searchWorkspaceDocs(query) {
   return results;
 }
 
-export async function searchReferenceSnippets(query = "") {
+export async function searchWorkspaceDocs(
+  query,
+  { workspaceDir = getWorkspaceDir(), kinds = null, dateFrom = null, dateTo = null, limit = 36 } = {}
+) {
+  const raw = String(query || "").trim();
+  if (!raw) return [];
+  try {
+    await syncWorkspaceIndex({ workspaceDir });
+    const defaultKinds = ["diary", "brief", "digest", "archive", "decision", "topic"];
+    const allowedKinds = Array.isArray(kinds) && kinds.length
+      ? kinds.filter((k) => k && k !== "kb")
+      : defaultKinds;
+    const out = await searchAll({
+      query: raw,
+      kinds: allowedKinds.length ? allowedKinds : defaultKinds,
+      dateFrom,
+      dateTo,
+      limit: limit || 36,
+      workspaceDir,
+    });
+    return out.results
+      .filter((r) => r.relPath && !r.relPath.startsWith("state/"))
+      .map((r) => ({
+        relPath: r.relPath,
+        title: r.title,
+        group: r.group,
+        snippet: r.snippet,
+        kind: r.kind,
+        date: r.date,
+        score: r.score,
+      }));
+  } catch (err) {
+    log.warn("索引全文检索失败，已回退目录扫描", { error: err?.message });
+    return searchWorkspaceDocsFallback(raw, workspaceDir);
+  }
+}
+
+async function searchReferenceSnippetsFallback(query = "", workspaceDir = getWorkspaceDir()) {
   const q = String(query || "").trim().toLowerCase();
   const [diaries, dailyReports, topicCards, artifacts] = await Promise.all([
-    listMdFiles("diaries/entries", true),
-    listMdFiles("topics/daily", true),
-    loadTopicCards(),
-    loadArtifacts(),
+    listMdFiles("diaries/entries", true, { workspaceDir }),
+    listMdFiles("topics/daily", true, { workspaceDir }),
+    loadTopicCards({ workspaceDir }),
+    loadArtifacts({ workspaceDir }),
   ]);
   const pool = [
     ...artifacts.map((a) => ({
@@ -1419,11 +1580,43 @@ export async function searchReferenceSnippets(query = "") {
   for (const h of hits) {
     if (h.relPath) {
       try {
-        h.fullText = (await fs.readFile(safeResolve(h.relPath), "utf-8")).slice(0, 1800);
+        h.fullText = (await fs.readFile(safeResolve(h.relPath, workspaceDir), "utf-8")).slice(0, 1800);
       } catch {}
     }
   }
   return hits;
+}
+
+export async function searchReferenceSnippets(query = "", { workspaceDir = getWorkspaceDir() } = {}) {
+  const raw = String(query || "").trim();
+  if (!raw) {
+    return searchReferenceSnippetsFallback("", workspaceDir);
+  }
+  try {
+    await syncWorkspaceIndex({ workspaceDir });
+    const out = await searchAll({
+      query: raw,
+      kinds: ["artifact", "diary", "brief", "digest", "decision", "topic", "archive"],
+      limit: 12,
+      workspaceDir,
+    });
+    return out.results.map((r) => {
+      const refId = r.meta?.artifactId || r.meta?.topicId || (r.relPath && !r.relPath.startsWith("state/") ? r.relPath : r.docId);
+      const isDrawerDoc = Boolean(r.relPath && !r.relPath.startsWith("state/"));
+      return {
+        id: refId,
+        kind: r.group || r.kind,
+        label: r.title,
+        date: r.date || "",
+        snippet: r.snippet,
+        fullText: String(r.body || r.snippet || "").slice(0, 1800),
+        ...(isDrawerDoc ? { relPath: r.relPath } : {}),
+      };
+    });
+  } catch (err) {
+    log.warn("索引引用检索失败，已回退内存筛选", { error: err?.message });
+    return searchReferenceSnippetsFallback(raw, workspaceDir);
+  }
 }
 
 function isCleanHeadline(str) {

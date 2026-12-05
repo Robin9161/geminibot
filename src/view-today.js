@@ -258,6 +258,36 @@ export function renderTodayView(state) {
         }
       </div>
 
+      <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("clock", 15)}<span>记忆回响 · 历史上的今天 / N 个月前</span></span>
+          <span style="font-size:11.5px;color:var(--fg-3);">来自真实日记、摘要与画像快照的时间对照</span>
+        </div>
+        ${
+          (state.onThisDay || []).length
+            ? `<div class="gb-otd-grid">
+                ${(state.onThisDay || [])
+                  .slice(0, 4)
+                  .map(
+                    (c) => `<button type="button" class="gb-hit-btn" style="margin-bottom:0;display:flex;flex-direction:column;gap:5px;" ${
+                      c.relPath
+                        ? `data-otd-rel="${escapeHtml(c.relPath)}"`
+                        : `data-otd-snap="1"`
+                    }>
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;">
+                        <span class="gb-badge-sm" style="color:var(--accent);">${escapeHtml(c.label || "历史回顾")}</span>
+                        <span style="font-size:11px;color:var(--fg-3);">${escapeHtml(c.date || "")}</span>
+                      </div>
+                      <div style="font-weight:600;font-size:12.5px;line-height:1.45;">${escapeHtml(c.title || "历史记录")}</div>
+                      <div class="gb-privacy-blur" style="font-size:11.5px;color:var(--fg-2);line-height:1.55;">${escapeHtml(c.excerpt || "")}</div>
+                    </button>`
+                  )
+                  .join("")}
+              </div>`
+            : `<div style="padding:12px 14px;border-radius:10px;background:var(--bg-1);border:1px dashed var(--bd);font-size:12px;color:var(--fg-3);">继续记录几天后，这里会映出你的时间对照</div>`
+        }
+      </div>
+
       <div class="gb-card" style="padding:12px 18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;font-size:12px;">
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
           <button type="button" id="today-go-feishu" class="gb-mini-btn">${icon("smartphone", 13)}<span>飞书：${feishuOn ? '<span style="color:#10B981;">● 已连接</span>' : "未连接 / 点此配置"}</span></button>
@@ -435,6 +465,12 @@ export function bindTodayView(ctx) {
   host.querySelector("#today-ask-diary")?.addEventListener("click", () => {
     if (diaryBot) selectThread(diaryBot.id, false, true);
     else showToast("⚠️ 暂无可用伙伴，请先新建或唤醒伙伴");
+  });
+  host.querySelectorAll("[data-otd-rel]").forEach((el) => {
+    el.addEventListener("click", () => openDrawerFor({ relPath: el.dataset.otdRel }));
+  });
+  host.querySelectorAll("[data-otd-snap]").forEach((el) => {
+    el.addEventListener("click", () => setView("atlas"));
   });
   host.querySelector("#today-open-board")?.addEventListener("click", () => openDrawerFor({ tab: "board" }));
   host.querySelector("#today-go-group")?.addEventListener("click", () => {
