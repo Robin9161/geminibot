@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { WORKSPACE_DIR } from "./drawer-store.mjs";
 import { createLogger } from "./lib/log.mjs";
+import { renameWithRetry } from "./lib/storage.mjs";
 
 const log = createLogger("secrets-store");
 const EMPTY_SECRETS = { feishuAppSecret: "", nasWebdavPass: "" };
@@ -67,7 +68,7 @@ export async function writeSecuredJsonFile(targetPath, payload, { execFileSyncFn
   try {
     await fs.writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: "utf-8", mode: 0o600 });
     await applyStrictPermissions(tmp, { execFileSyncFn });
-    await fs.rename(tmp, targetPath);
+    await renameWithRetry(tmp, targetPath);
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});
     throw err;

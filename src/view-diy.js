@@ -303,7 +303,8 @@ export function renderDiyView(state) {
         tab === "nas"
           ? (() => {
               const nc = studio.nasBackup || { mode: "webdav", schedule: "manual", webdavRemoteDir: "/GeminiBot" };
-              const nasEnv = state.nasEnv || { hasUgreenApp: false, mountedVolumes: [], workspacePath: "" };
+              const nasEnv = state.nasEnv || { hasUgreenApp: false, mountedVolumes: [], workspacePath: "", platform: "", hasRsync: true, hasSsh: true };
+              const sshDisabled = nasEnv.platform === "win32" && !nasEnv.hasRsync;
               const mode = nc.mode || "webdav";
               return `<div class="gb-card" style="display:flex;flex-direction:column;gap:16px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
@@ -323,16 +324,20 @@ export function renderDiyView(state) {
                     ${[
                       ["webdav", "globe", "WebDAV 远程直连", "外网/DDNS/Tailscale 直接增量同步（默认）"],
                       ["mount", "folder", "挂载盘或绿联同步目录", "支持 SMB 挂载盘 / 绿联云同步文件夹"],
-                      ["ssh", "lock", "SSH + rsync 极速镜像", "外网 Tailscale / SSH 端口免密高速同步"],
+                      ["ssh", "lock", "SSH + rsync 极速镜像", sshDisabled ? "Windows 需安装 rsync（WSL/MSYS2/cwRsync）后可用" : "外网 Tailscale / SSH 端口免密高速同步"],
                     ]
                       .map(
-                        ([mid, mIco, mLbl, mSub]) => `<button type="button" data-nas-mode="${mid}" style="padding:10px 12px;border-radius:11px;border:1px solid ${mode === mid ? "var(--accent)" : "var(--bd)"};background:${mode === mid ? "var(--accent-soft)" : "var(--bg-1)"};text-align:left;cursor:pointer;">
+                        ([mid, mIco, mLbl, mSub]) => {
+                          const isDisabled = mid === "ssh" && sshDisabled;
+                          return `<button type="button" data-nas-mode="${mid}" ${isDisabled ? "disabled" : ""} style="padding:10px 12px;border-radius:11px;border:1px solid ${mode === mid ? "var(--accent)" : "var(--bd)"};background:${mode === mid ? "var(--accent-soft)" : "var(--bg-1)"};text-align:left;cursor:${isDisabled ? "not-allowed" : "pointer"};opacity:${isDisabled ? "0.52" : "1"};">
                           <div class="gb-row-inline" style="font-size:12.5px;font-weight:700;">${icon(mIco, 14)}<span>${mLbl}</span></div>
                           <div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;">${mSub}</div>
-                        </button>`
+                        </button>`;
+                        }
                       )
                       .join("")}
                   </div>
+                  ${sshDisabled ? `<div style="margin-top:6px;font-size:11.5px;color:#F59E0B;">💡 当前 Windows 环境未检测到 <code>rsync</code>，已禁用「SSH + rsync」模式，建议使用「WebDAV」或「挂载盘/绿联云同步目录」（纯 Node 增量同步）。</div>` : ""}
                 </div>
 
                 ${
@@ -377,6 +382,13 @@ export function renderDiyView(state) {
                     <option value="6h" ${nc.schedule === "6h" ? "selected" : ""}>每 6 小时自动增量镜像</option>
                     <option value="daily" ${nc.schedule === "daily" ? "selected" : ""}>每日自动增量镜像</option>
                   </select>
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:4px;padding:9px 11px;border-radius:9px;background:var(--bg-1);border:1px solid var(--bd);">
+                  <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+                    <input type="checkbox" id="nas-exclude-threads" ${nc.excludeThreads ? "checked" : ""} /> 排除对话记录（threads/）
+                  </label>
+                  <div style="font-size:11.5px;color:var(--fg-2);">开启同步默认会备份本地全部对话记录（不加密）；如仅需同步日记、选题与画布文档，可勾选此项排除对话历史。</div>
                 </div>
 
                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -594,6 +606,7 @@ export function bindDiyView(ctx) {
       enabled: Boolean(host.querySelector("#nas-en")?.checked),
       mode,
       schedule: host.querySelector("#nas-sched")?.value || "manual",
+      excludeThreads: Boolean(host.querySelector("#nas-exclude-threads")?.checked),
     };
     if (mode === "webdav") {
       base.webdavUrl = host.querySelector("#nas-wd-url")?.value.trim() || "";
@@ -614,6 +627,7 @@ export function bindDiyView(ctx) {
   };
   host.querySelectorAll("[data-nas-mode]").forEach((b) =>
     b.addEventListener("click", async () => {
+      if (b.disabled) return;
       state.studio.nasBackup ||= {};
       state.studio.nasBackup.mode = b.dataset.nasMode;
       renderMain();

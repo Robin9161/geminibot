@@ -99,6 +99,28 @@ for (const file of jsFiles) {
   }
 }
 
+// f) Phase 2 数据可靠性规范：禁止 src/ 中在 storage.mjs 之外直接使用裸 fs.rename / renameSync 或绕过 withFileLock 直接引入 proper-lockfile
+for (const file of jsFiles) {
+  const rel = toPosixRel(file);
+  if (!rel.startsWith("src/") || rel === "src/lib/storage.mjs") continue;
+  const content = fs.readFileSync(file, "utf-8");
+  if (/\b(?:fs|fsSync|promises)\.rename\s*\(|\brenameSync\s*\(/.test(content)) {
+    errors.push(`[存储规范] ${rel} 禁止裸调用 rename/renameSync，请使用 src/lib/storage.mjs 的 renameWithRetry 或 atomicWrite*`);
+  }
+  if (/["']proper-lockfile["']/.test(content)) {
+    errors.push(`[锁规范] ${rel} 禁止直接引入 proper-lockfile，请统一使用 src/lib/storage.mjs 的 withFileLock`);
+  }
+}
+
+// g) Phase 2 NAS 安全规范：禁止 rsync 使用 --delete 危险参数
+{
+  const nasRel = "src/nas-sync.mjs";
+  const nasContent = fs.readFileSync(path.join(ROOT_DIR, nasRel), "utf-8");
+  if (/["']--delete["']/.test(nasContent)) {
+    errors.push(`[备份规范] ${nasRel} 禁止使用 rsync --delete，请改用 --backup --backup-dir 保留旧版本`);
+  }
+}
+
 if (errors.length) {
   console.error("❌ 静态检查未通过：\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);

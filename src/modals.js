@@ -412,13 +412,42 @@ export function renderModal(state) {
   }
   if (state.modal.kind === "health") {
     const hl = state.health || { overall: "ok", checks: [], missedRoutines: [] };
+    const recInfo = hl.recoveryInfo || state.recoveryInfo || null;
+    const isRec = Boolean(state.recoveryMode || hl.recoveryMode);
+    const backups = Array.isArray(recInfo?.backups) ? recInfo.backups : [];
     return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal" style="width:520px;">
+      <div class="gb-modal" style="width:540px;">
         <div class="gb-modal-head">
           <span>🩺 环境与状态检查</span>
           <button id="btn-m-close" class="gb-mini-btn">✕</button>
         </div>
         <div class="gb-modal-body">
+          ${
+            isRec && recInfo
+              ? `<div style="padding:11px 12px;border-radius:10px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:700;font-size:12.5px;color:#FCA5A5;">🛡️ 只读恢复模式已启动（禁止自动覆盖原数据）</div>
+                  <div style="font-size:11.5px;color:var(--fg-2);line-height:1.5;">
+                    损坏文件：<code>${escapeHtml(recInfo.filePath || "")}</code><br/>
+                    隔离副本：<code>${escapeHtml(recInfo.quarantinePath || "")}</code>
+                  </div>
+                  ${
+                    backups.length
+                      ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:2px;">
+                          <div style="font-size:11.5px;font-weight:600;">可用轮转备份（点击恢复）：</div>
+                          ${backups
+                            .map(
+                              (b) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:8px;background:var(--bg-1);border:1px solid var(--bd);font-size:11.5px;">
+                                <span><code>${escapeHtml(b.name)}</code> · ${Math.max(1, Math.round((b.size || 0) / 1024))} KB</span>
+                                <button type="button" class="gb-btn gb-btn-primary" data-restore-bak="${escapeHtml(b.name)}">恢复此备份</button>
+                              </div>`
+                            )
+                            .join("")}
+                        </div>`
+                      : `<div style="font-size:11.5px;color:var(--fg-3);">未发现可用的 <code>.bak.*</code> 轮转备份，请手动检查隔离副本文件。</div>`
+                  }
+                </div>`
+              : ""
+          }
           ${(hl.checks || [])
             .map(
               (c) => `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
@@ -729,10 +758,31 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   }
 
   if (state.modal.kind === "health") {
+    host.querySelectorAll("[data-restore-bak]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const backupName = btn.dataset.restoreBak;
+        if (!backupName) return;
+        const res = await app.callServerTool({
+          name: "app_health",
+          arguments: { action: "restore_backup", backupName },
+        });
+        const sc = res.structuredContent || {};
+        if (!sc.ok) {
+          showToast(`⚠️ 恢复失败：${sc.message || sc.error || "未知错误"}`);
+          return;
+        }
+        close();
+        await refreshBootstrap();
+        renderAll();
+        showToast(`✅ 已从 ${backupName} 恢复并解除只读保护`);
+      });
+    });
     host.querySelector("#m-hl-refresh")?.addEventListener("click", async () => {
       showToast("🩺 正在自检与刷新实时配额…");
       const res = await app.callServerTool({ name: "app_health", arguments: { action: "check", forceRefresh: true } });
       state.health = res.structuredContent?.health || state.health;
+      state.recoveryMode = Boolean(state.health?.recoveryMode);
+      state.recoveryInfo = state.health?.recoveryInfo || null;
       renderModalHost();
     });
     host.querySelector("#m-hl-missed")?.addEventListener("click", async () => {

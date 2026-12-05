@@ -35,6 +35,8 @@ const state = {
   feishuHasSecret: false,
   nasEnv: null,
   health: null,
+  recoveryMode: false,
+  recoveryInfo: null,
   privacyMode: false,
   pendingAtlasCount: 0,
   canvasDocs: [],
@@ -183,6 +185,8 @@ async function refreshBootstrap() {
   if (d.daemonStatus) state.daemonStatus = d.daemonStatus;
   if (d.nasInfo) state.nasEnv = d.nasInfo;
   if (d.health) state.health = d.health;
+  state.recoveryMode = Boolean(d.recoveryMode || d.health?.recoveryMode);
+  state.recoveryInfo = d.recoveryInfo || d.health?.recoveryInfo || null;
   applyStudioTheme();
 }
 
@@ -522,13 +526,31 @@ function renderSidebarDOM() {
   });
 }
 
+function renderRecoveryBannerHtml() {
+  if (!state.recoveryMode) return "";
+  const fileName = state.recoveryInfo?.filePath ? String(state.recoveryInfo.filePath).split(/[\\/]/).pop() : "store.json";
+  return `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;background:rgba(239,68,68,0.14);border-bottom:1px solid rgba(239,68,68,0.45);color:#FCA5A5;font-size:12.5px;">
+    <span>⚠️ 数据文件（<code>${escapeHtml(fileName)}</code>）解析异常，当前处于<strong>只读恢复模式</strong>（已保护损坏原件与历史备份）。</span>
+    <button id="btn-open-recovery" class="gb-btn gb-btn-primary" style="flex-shrink:0;">🩺 打开备份恢复</button>
+  </div>`;
+}
+
+function bindRecoveryBanner(host) {
+  host.querySelector("#btn-open-recovery")?.addEventListener("click", () => {
+    state.modal = { kind: "health" };
+    renderModalHost();
+  });
+}
+
 function renderMain() {
   const host = document.getElementById("gb-main-host");
   if (!host) return;
+  const recBanner = renderRecoveryBannerHtml();
   if (state.view === "chat" && getActiveEntity()) {
     const hasCanvas = Boolean(state.activeCanvasDoc);
     const chatColHtml = `
       <div class="gb-chat-col">
+        ${recBanner}
         <header class="gb-chat-header" id="gb-header-host"></header>
         <div id="gb-pipe-host"></div>
         <div class="gb-messages" id="gb-messages"><div class="gb-messages-inner" id="gb-messages-inner"></div></div>
@@ -539,6 +561,7 @@ function renderMain() {
     host.innerHTML = hasCanvas
       ? `<div class="gb-canvas-split">${chatColHtml}${renderCanvasPane(state)}</div>`
       : chatColHtml;
+    bindRecoveryBanner(host);
     const msgBox = host.querySelector("#gb-messages");
     msgBox.addEventListener("scroll", () => {
       if (isNearBottom()) { state.hasUnreadBelow = false; updateJumpBtn(); }
@@ -556,7 +579,8 @@ function renderMain() {
     return;
   }
 
-  host.innerHTML = `<div class="gb-stage-scroll" id="gb-stage-scroll"></div>`;
+  host.innerHTML = `${recBanner}<div class="gb-stage-scroll" id="gb-stage-scroll"></div>`;
+  bindRecoveryBanner(host);
   const sc = host.querySelector("#gb-stage-scroll");
   if (state.view === "today") {
     sc.innerHTML = renderTodayView(state);
