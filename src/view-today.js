@@ -146,12 +146,37 @@ export function renderTodayView(state) {
           cardsCfg.records !== false
             ? `<div class="gb-card" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
                 <div>
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:6px;flex-wrap:wrap;">
                     <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("bookOpen", 15)}<span>${escapeHtml(mods.records?.name || "日记与笔记")}</span></span>
-                    <span class="gb-badge-sm">共 ${state.counts.diaries || 0} 篇</span>
+                    <div style="display:flex;gap:5px;align-items:center;">
+                      ${
+                        latestDiary
+                          ? latestDiary.mood
+                            ? `<span class="gb-badge-sm" style="color:var(--accent);">自评 ${escapeHtml(String(latestDiary.mood))}/5</span>`
+                            : `<span class="gb-badge-sm">未自评</span>`
+                          : ""
+                      }
+                      <span class="gb-badge-sm">共 ${escapeHtml(String(state.counts.diaries || 0))} 篇</span>
+                    </div>
                   </div>
                   <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${escapeHtml(latestDiary?.title || "暂无近期日记")}</div>
                   <div class="gb-privacy-blur" style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${escapeHtml(latestDiary?.preview || "给「日记师」发两句口语原话，会自动留档并整理要点。")}</div>
+                  ${
+                    latestDiary?.relPath
+                      ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:10px;padding:6px 8px;border-radius:9px;background:var(--bg-1);border:1px solid var(--bd);">
+                          <span style="font-size:11px;color:var(--fg-2);">今日心情自评</span>
+                          <div style="display:flex;gap:4px;">
+                            ${[1, 2, 3, 4, 5]
+                              .map((n) => {
+                                const curMood = Number(latestDiary.mood);
+                                const isSel = Number.isInteger(curMood) && curMood === n;
+                                return `<button class="gb-mini-btn ${isSel ? "active" : ""}" style="padding:0 7px;height:22px;font-size:11px;${isSel ? "border-color:var(--accent);color:var(--accent);background:var(--accent-soft);" : ""}" data-today-mood="${n}" data-today-mood-rel="${escapeHtml(latestDiary.relPath)}" data-today-mood-cur="${escapeHtml(String(latestDiary.mood ?? ""))}">${n}</button>`;
+                              })
+                              .join("")}
+                          </div>
+                        </div>`
+                      : ""
+                  }
                 </div>
                 <div style="display:flex;gap:8px;border-top:1px solid var(--bd);padding-top:12px;">
                   <button id="today-read-diary" class="gb-btn" style="flex:1;">${icon("fileText", 14)}<span>看全文</span></button>
@@ -206,7 +231,7 @@ export function renderTodayView(state) {
 }
 
 export function bindTodayView(ctx) {
-  const { app, state, setView, selectThread, openBotArchiveCard, openCmd, openDrawerFor, showToast, refreshBootstrap } = ctx;
+  const { app, state, setView, renderMain, selectThread, openBotArchiveCard, openCmd, openDrawerFor, showToast, refreshBootstrap } = ctx;
   const host = document.getElementById("gb-stage-scroll");
   if (!host) return;
 
@@ -277,6 +302,32 @@ export function bindTodayView(ctx) {
   host.querySelector("#today-ask-topic")?.addEventListener("click", () => topicBot && selectThread(topicBot.id, false, true));
   host.querySelector("#today-read-diary")?.addEventListener("click", () => {
     openDrawerFor({ tab: "records", relPath: state.drawerIndex?.diaries?.[0]?.relPath });
+  });
+  host.querySelectorAll("[data-today-mood]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const n = Number(b.dataset.todayMood);
+      const cur = b.dataset.todayMoodCur ? Number(b.dataset.todayMoodCur) : null;
+      const nextMood = cur === n ? null : n;
+      try {
+        const res = await app.callServerTool({
+          name: "app_drawer",
+          arguments: { action: "set_diary_mood", relPath: b.dataset.todayMoodRel, mood: nextMood },
+        });
+        const sc = res?.structuredContent || {};
+        if (res?.isError || sc.ok === false) {
+          showToast("⚠️ " + (sc.message || sc.error || "保存情绪自评失败"));
+          return;
+        }
+        const idxRes = await app.callServerTool({ name: "app_drawer", arguments: { action: "index" } });
+        if (idxRes?.structuredContent) state.drawerIndex = idxRes.structuredContent;
+        await refreshBootstrap();
+        if (renderMain) renderMain();
+        else setView("today");
+        showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
+      } catch (err) {
+        showToast("⚠️ " + (err?.message || "保存情绪自评失败"));
+      }
+    });
   });
   host.querySelector("#today-ask-diary")?.addEventListener("click", () => diaryBot && selectThread(diaryBot.id, false, true));
   host.querySelector("#today-open-board")?.addEventListener("click", () => openDrawerFor({ tab: "board" }));

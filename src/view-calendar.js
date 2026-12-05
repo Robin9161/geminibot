@@ -10,6 +10,14 @@ const DOMAIN_COLORS = {
   board: "#F97316",
 };
 
+const MOOD_LABELS = {
+  1: "1 · 很糟",
+  2: "2 · 偏累",
+  3: "3 · 平稳",
+  4: "4 · 挺好",
+  5: "5 · 很棒",
+};
+
 export async function loadCalendarData({ app, state, renderMain }) {
   const [calRes, insRes] = await Promise.all([
     app.callServerTool({
@@ -24,7 +32,14 @@ export async function loadCalendarData({ app, state, renderMain }) {
   state.calData = calRes.structuredContent || null;
   state.insightsData = insRes.structuredContent?.insights || null;
   if (state.calData) {
-    const availDates = Object.keys(state.calData.days || {}).sort().reverse();
+    const availDates = [
+      ...new Set([
+        ...Object.keys(state.calData.days || {}),
+        ...Object.keys(state.calData.diaryMetaByDate || {}),
+      ]),
+    ]
+      .sort()
+      .reverse();
     if (!state.selectedCalDate || !state.selectedCalDate.startsWith(state.calData.yearMonth)) {
       state.selectedCalDate = availDates[0] || `${state.calData.yearMonth}-01`;
     }
@@ -33,41 +48,82 @@ export async function loadCalendarData({ app, state, renderMain }) {
 }
 
 function buildMoodSvg(curve = []) {
-  if (!curve.length) {
-    return `<div style="padding:22px;text-align:center;color:var(--fg-3);font-size:12px;">本月暂无足够活跃日生成趋势曲线</div>`;
+  const rated = curve.filter((p) => p.hasMood && Number.isInteger(Number(p.score)) && p.score >= 1 && p.score <= 5);
+  if (!rated.length) {
+    return `<div style="padding:22px;text-align:center;color:var(--fg-3);font-size:12px;">本月暂无情绪自评数据（在日记抽屉或日历单日卡点选 1–5 分后，这里将绘制真实情绪走势）</div>`;
   }
   const W = 540;
-  const H = 135;
-  const padX = 24;
-  const padY = 18;
+  const H = 150;
+  const padL = 32;
+  const padR = 20;
+  const padTop = 16;
+  const padBot = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padTop - padBot;
+
+  const yForScore = (s) => padTop + ((5 - s) / 4) * plotH;
   const pts = curve.map((p, idx) => {
-    const x = curve.length === 1 ? W / 2 : padX + (idx / (curve.length - 1)) * (W - padX * 2);
-    const y = padY + ((100 - p.score) / 80) * (H - padY * 2);
-    return { x: Math.round(x), y: Math.round(y), ...p };
+    const x = curve.length === 1 ? padL + plotW / 2 : padL + (idx / (curve.length - 1)) * plotW;
+    const valid = Boolean(p.hasMood && Number.isInteger(Number(p.score)) && p.score >= 1 && p.score <= 5);
+    const y = valid ? yForScore(Number(p.score)) : null;
+    return { x: Math.round(x), y: y === null ? null : Math.round(y), valid, ...p };
   });
-  const pathD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ");
-  const areaD = `${pathD} L${pts[pts.length - 1].x},${H - padY} L${pts[0].x},${H - padY} Z`;
+
+  // Build disconnected segments so unrated days NEVER interpolate fake scores
+  const segments = [];
+  let curSeg = [];
+  for (const p of pts) {
+    if (p.valid) {
+      curSeg.push(p);
+    } else if (curSeg.length) {
+      segments.push(curSeg);
+      curSeg = [];
+    }
+  }
+  if (curSeg.length) segments.push(curSeg);
+
+  const gridLines = [5, 4, 3, 2, 1]
+    .map((lvl) => {
+      const y = Math.round(yForScore(lvl));
+      return `<g>
+        <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--bd)" stroke-dasharray="2,3" stroke-width="1" />
+        <text x="${padL - 8}" y="${y + 3}" text-anchor="end" font-size="9.5" fill="var(--fg-3)">${lvl}</text>
+      </g>`;
+    })
+    .join("");
+
+  const pathHtml = segments
+    .filter((seg) => seg.length >= 2)
+    .map((seg) => {
+      const d = seg.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ");
+      return `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />`;
+    })
+    .join("");
 
   return `
-    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:145px;display:block;overflow:visible;">
-      <defs>
-        <linearGradient id="gbMoodFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.32" />
-          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
-        </linearGradient>
-      </defs>
-      <path d="${areaD}" fill="url(#gbMoodFill)" />
-      <path d="${pathD}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:156px;display:block;overflow:visible;">
+      ${gridLines}
+      ${pathHtml}
       ${pts
-        .map(
-          (p) => `<g>
-            <circle cx="${p.x}" cy="${p.y}" r="4" fill="var(--bg-0)" stroke="var(--accent)" stroke-width="2" />
-            <text x="${p.x}" y="${H - 2}" text-anchor="middle" font-size="9.5" fill="var(--fg-3)">${escapeHtml(p.date)}</text>
-            <title>${escapeHtml(p.fullDate)}: 活力 ${p.score} · ${p.count}条 (${escapeHtml(p.label)})</title>
-          </g>`
-        )
+        .map((p) => {
+          const dateTick = `<text x="${p.x}" y="${H - 4}" text-anchor="middle" font-size="9.5" fill="var(--fg-3)">${escapeHtml(p.date)}</text>`;
+          if (p.valid) {
+            return `<g>
+              <circle cx="${p.x}" cy="${p.y}" r="4.5" fill="var(--bg-0)" stroke="var(--accent)" stroke-width="2.2" />
+              ${dateTick}
+              <title>${escapeHtml(p.fullDate)}: 情绪自评 ${p.score}/5${p.label ? ` (${escapeHtml(p.label)})` : ""}</title>
+            </g>`;
+          }
+          const emptyY = H - padBot;
+          return `<g>
+            <circle cx="${p.x}" cy="${emptyY}" r="3" fill="var(--bg-0)" stroke="var(--fg-3)" stroke-width="1.2" stroke-dasharray="2,2" opacity="0.55" />
+            ${dateTick}
+            <title>${escapeHtml(p.fullDate)}: 无自评数据</title>
+          </g>`;
+        })
         .join("")}
     </svg>
+    <div style="font-size:11px;color:var(--fg-3);">仅绘制已填写 1–5 分情绪自评的日期（虚线空心点表示无自评数据，不作估算）</div>
   `;
 }
 
@@ -76,6 +132,7 @@ function renderInsightsPanel(state) {
   if (!ins) return `<div style="padding:30px;text-align:center;color:var(--fg-2);">正在统计本月数据…</div>`;
   const fn = ins.funnel || {};
   const maxRole = Math.max(1, ...(ins.roleStats || []).map((r) => r.count));
+  const narrErr = state.insightsNarrError;
 
   return `
     <div style="display:flex;flex-direction:column;gap:14px;">
@@ -88,11 +145,11 @@ function renderInsightsPanel(state) {
 
       <div class="gb-cal-split">
         <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;">
-          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>本月活跃度曲线</span></div>
+          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>本月情绪自评走势（1–5分）</span></div>
           ${buildMoodSvg(ins.moodCurve)}
         </div>
         <div class="gb-card" style="display:flex;flex-direction:column;gap:10px;">
-          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("kanban", 15)}<span>选题进度分布</span></div>
+          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("kanban", 15)}<span>本月选题进度分布</span></div>
           ${[
             ["待写", fn.todo || 0, "#94A3B8"],
             ["进行中", fn.drafting || 0, "#F59E0B"],
@@ -111,7 +168,7 @@ function renderInsightsPanel(state) {
 
       <div class="gb-cal-split">
         <div class="gb-card" style="display:flex;flex-direction:column;gap:9px;">
-          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("hash", 15)}<span>本月常用关键词</span></div>
+          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("hash", 15)}<span>本月记录关键词（仅个人记录域）</span></div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
             ${
               (ins.keywords || []).length
@@ -136,15 +193,20 @@ function renderInsightsPanel(state) {
         </div>
       </div>
 
-      <div class="gb-card" style="border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));display:flex;flex-direction:column;gap:10px;">
+      <div class="gb-card" style="border-color:${narrErr ? "rgba(239,68,68,0.5)" : "color-mix(in srgb,var(--accent) 45%,var(--bd))"};display:flex;flex-direction:column;gap:10px;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("compass", 15)}<span>月度小结</span></div>
           <button id="ins-gen-narr" class="gb-btn gb-btn-primary" ${state.insNarrLoading ? "disabled" : ""}>
-            ${icon(state.insNarrLoading ? "clock" : state.insightsNarrative ? "refresh" : "sparkles", 14)}<span>${state.insNarrLoading ? "正在整理月度小结…" : state.insightsNarrative ? "重新整理" : "生成本月小结"}</span>
+            ${icon(state.insNarrLoading ? "clock" : state.insightsNarrative || narrErr ? "refresh" : "sparkles", 14)}<span>${state.insNarrLoading ? "正在整理月度小结…" : narrErr ? "重试" : state.insightsNarrative ? "重新整理" : "生成本月小结"}</span>
           </button>
         </div>
         ${
-          state.insightsNarrative
+          narrErr
+            ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.35);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                <div style="font-size:12.5px;color:#F87171;">小结整理失败（未套用假模板）：${escapeHtml(narrErr)}</div>
+                <button id="ins-narr-retry" class="gb-mini-btn" style="color:#F87171;border-color:rgba(239,68,68,0.45);">重试</button>
+              </div>`
+            : state.insightsNarrative
             ? `<div style="font-size:13px;line-height:1.75;white-space:pre-wrap;color:var(--fg-1);">${escapeHtml(state.insightsNarrative)}</div>`
             : `<div style="font-size:12px;color:var(--fg-3);">点右上角按钮，把本月的日记、简报和复盘串起来做个小结。</div>`
         }
@@ -194,8 +256,10 @@ export function renderCalendarView(state) {
 
   const cells = buildMonthGrid(cd.yearMonth);
   const dayItems = cd.days?.[state.selectedCalDate] || [];
+  const dayDiary = cd.diaryMetaByDate?.[state.selectedCalDate] || null;
   const uStats = cd.unreadStats || { count: 0, daysCount: 0 };
   const digest = state.calDigest;
+  const digestErr = state.calDigestError;
 
   const subTab = state.calSubView || "calendar";
 
@@ -244,12 +308,17 @@ export function renderCalendarView(state) {
             <div style="font-size:12px;color:var(--fg-2);margin-top:2px;">不用一条条翻记录，点右侧按钮直接总结近几天的重点和待办。</div>
           </div>
           <button id="cal-gen-digest" class="gb-btn gb-btn-primary" ${state.calDigestLoading ? "disabled" : ""}>
-            ${icon(state.calDigestLoading ? "clock" : digest ? "refresh" : "sparkles", 14)}<span>${state.calDigestLoading ? "正在整理近期记录…" : digest ? "重新总结" : "帮我总结一下"}</span>
+            ${icon(state.calDigestLoading ? "clock" : digest || digestErr ? "refresh" : "sparkles", 14)}<span>${state.calDigestLoading ? "正在整理近期记录…" : digestErr ? "重试" : digest ? "重新总结" : "帮我总结一下"}</span>
           </button>
         </div>
 
         ${
-          digest
+          digestErr
+            ? `<div style="padding:12px 15px;border-top:1px solid rgba(239,68,68,0.35);background:rgba(239,68,68,0.06);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                <div style="font-size:12.5px;color:#F87171;">总结未能生成（未展示虚假兜底卡片）：${escapeHtml(digestErr)}</div>
+                <button id="cal-digest-retry" class="gb-mini-btn" style="color:#F87171;border-color:rgba(239,68,68,0.45);">重试</button>
+              </div>`
+            : digest
             ? `<div style="padding:14px 15px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:12px;">
                 <div class="gb-grid-3">
                   ${(digest.trends || [])
@@ -286,13 +355,17 @@ export function renderCalendarView(state) {
               .map((c) => {
                 if (!c.date) return `<div style="min-height:74px;border-radius:10px;border:1px dashed var(--bd);opacity:0.35;"></div>`;
                 const list = cd.days?.[c.date] || [];
+                const dMeta = cd.diaryMetaByDate?.[c.date] || null;
                 const isSel = state.selectedCalDate === c.date;
                 const hasUnread = list.some((x) => x.unread);
                 const domains = [...new Set(list.map((x) => x.domain))];
                 return `<button class="gb-cal-cell ${isSel ? "sel" : ""}" data-cal-day="${escapeHtml(c.date)}">
                   <div style="width:100%;display:flex;justify-content:space-between;align-items:center;">
                     <span style="font-size:12px;font-weight:700;">${c.dayNum}</span>
-                    ${hasUnread ? `<span style="width:7px;height:7px;border-radius:99px;background:var(--accent);"></span>` : ""}
+                    <div style="display:flex;gap:4px;align-items:center;">
+                      ${dMeta?.mood ? `<span style="font-size:10px;color:var(--accent);font-weight:700;">${dMeta.mood}分</span>` : ""}
+                      ${hasUnread ? `<span style="width:7px;height:7px;border-radius:99px;background:var(--accent);"></span>` : ""}
+                    </div>
                   </div>
                   ${
                     list.length
@@ -319,6 +392,23 @@ export function renderCalendarView(state) {
             </div>
             <span class="gb-badge-sm">${dayItems.length} 条记录</span>
           </div>
+          ${
+            dayDiary
+              ? `<div style="padding:8px 10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:6px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <span style="font-size:11.5px;font-weight:600;color:var(--fg-2);">当天情绪自评 (1–5)</span>
+                    <span style="font-size:11px;color:${dayDiary.mood ? "var(--accent)" : "var(--fg-3)"};">${dayDiary.mood ? escapeHtml(MOOD_LABELS[dayDiary.mood] || `${dayDiary.mood}分`) : "未自评"}</span>
+                  </div>
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    ${[1, 2, 3, 4, 5]
+                      .map(
+                        (n) => `<button class="gb-pill-btn ${dayDiary.mood === n ? "active" : ""}" style="height:25px;padding:0 9px;font-size:11px;" data-cal-mood="${n}" data-cal-mood-rel="${escapeHtml(dayDiary.relPath)}" data-cal-mood-cur="${dayDiary.mood ?? ""}" title="${escapeHtml(MOOD_LABELS[n])}">${n}</button>`
+                      )
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
           ${
             dayItems.length
               ? dayItems
@@ -363,27 +453,44 @@ export function bindCalendarView(ctx) {
       renderMain();
     })
   );
-  host.querySelector("#ins-gen-narr")?.addEventListener("click", async () => {
+  const runNarrative = async () => {
     state.insNarrLoading = true;
+    state.insightsNarrError = "";
     renderMain();
     try {
       const res = await app.callServerTool({
         name: "app_insights",
         arguments: { action: "narrative", yearMonth: state.calMonth },
       });
-      state.insightsData = res.structuredContent?.insights || state.insightsData;
-      state.insightsNarrative = res.structuredContent?.narrative || "";
-      showToast("✨ 已整理完成本月小结");
+      const sc = res.structuredContent || {};
+      if (sc.insights) state.insightsData = sc.insights;
+      if (sc.ok === false || sc.degraded || !sc.narrative) {
+        state.insightsNarrError = sc.error || "月度小结生成失败";
+        state.insightsNarrative = "";
+        showToast("⚠️ " + state.insightsNarrError);
+      } else {
+        state.insightsNarrError = "";
+        state.insightsNarrative = sc.narrative;
+        showToast("✨ 已整理完成本月小结");
+      }
+    } catch (err) {
+      state.insightsNarrError = err?.message || "月度小结请求异常";
+      state.insightsNarrative = "";
+      showToast("⚠️ " + state.insightsNarrError);
     } finally {
       state.insNarrLoading = false;
       renderMain();
     }
-  });
+  };
+  host.querySelector("#ins-gen-narr")?.addEventListener("click", runNarrative);
+  host.querySelector("#ins-narr-retry")?.addEventListener("click", runNarrative);
 
   host.querySelector("#cal-month-sel")?.addEventListener("change", (e) => {
     state.calMonth = e.target.value;
     state.calDigest = null;
+    state.calDigestError = "";
     state.insightsNarrative = "";
+    state.insightsNarrError = "";
     loadCalendarData(ctx);
   });
   host.querySelectorAll("[data-cal-filt]").forEach((b) => {
@@ -404,8 +511,10 @@ export function bindCalendarView(ctx) {
     await loadCalendarData(ctx);
     showToast("✓ 已标记为已读");
   });
-  host.querySelector("#cal-gen-digest")?.addEventListener("click", async () => {
+
+  const runDigest = async () => {
     state.calDigestLoading = true;
+    state.calDigestError = "";
     renderMain();
     try {
       const items = Object.values(state.calData?.days || {}).flat().slice(0, 20);
@@ -413,12 +522,44 @@ export function bindCalendarView(ctx) {
         name: "app_calendar",
         arguments: { action: "catchup_digest", items, rangeLabel: `${state.calMonth} 近期总结` },
       });
-      state.calDigest = res.structuredContent?.digest || null;
-      showToast("✨ 已帮你总结好了！");
+      const sc = res.structuredContent || {};
+      if (sc.ok === false || sc.degraded || !sc.digest) {
+        state.calDigestError = sc.error || "跨天总结生成失败";
+        state.calDigest = null;
+        showToast("⚠️ " + state.calDigestError);
+      } else {
+        state.calDigestError = "";
+        state.calDigest = sc.digest;
+        showToast("✨ 已帮你总结好了！");
+      }
+    } catch (err) {
+      state.calDigestError = err?.message || "跨天总结请求异常";
+      state.calDigest = null;
+      showToast("⚠️ " + state.calDigestError);
     } finally {
       state.calDigestLoading = false;
       renderMain();
     }
+  };
+  host.querySelector("#cal-gen-digest")?.addEventListener("click", runDigest);
+  host.querySelector("#cal-digest-retry")?.addEventListener("click", runDigest);
+
+  host.querySelectorAll("[data-cal-mood]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const n = Number(b.dataset.calMood);
+      const cur = b.dataset.calMoodCur ? Number(b.dataset.calMoodCur) : null;
+      const nextMood = cur === n ? null : n;
+      const res = await app.callServerTool({
+        name: "app_drawer",
+        arguments: { action: "set_diary_mood", relPath: b.dataset.calMoodRel, mood: nextMood },
+      });
+      if (res.structuredContent?.ok === false) {
+        showToast("⚠️ " + (res.structuredContent?.message || "保存情绪自评失败"));
+        return;
+      }
+      await loadCalendarData(ctx);
+      showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除当天情绪自评");
+    });
   });
   host.querySelectorAll("[data-dig-pin]").forEach((b) => {
     b.addEventListener("click", async () => {

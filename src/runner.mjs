@@ -1277,9 +1277,11 @@ ${inputPayload}${attLine}
   };
 }
 
-export async function generateCatchupDigest({ items, rangeLabel = "近期未读" }) {
+export async function generateCatchupDigest({ items, rangeLabel = "近期未读", runAgyStreamFn = runAgyStream }) {
   if (!items || !items.length) {
     return {
+      ok: true,
+      empty: true,
       rangeLabel,
       trends: [],
       pulse: "当前时间段暂无记录需要补课。",
@@ -1293,27 +1295,31 @@ export async function generateCatchupDigest({ items, rangeLabel = "近期未读"
 
   const prompt = `以下是用户「${rangeLabel}」期间多角色产生的未读与历史工作台记录：\n${compact}\n\n请帮用户浓缩成一张无需爬楼的「跨日补课精华卡」，只返回严格合法的 JSON（不要 markdown 代码块，不要多余解释），格式如下：\n{"trends":[{"title":"1句话提炼跨天最重要的变化或主题（28字内）","source":"涉及日期与角色","actionTitle":"建议收入看板的行动标题"}],"pulse":"2~3句综合总结这段时间个人节奏、状态或待办推进卡点","keywords":["关键词1","关键词2","关键词3","关键词4"]}\n注意：trends 输出 2~3 条。`;
 
+  let failureReason = "";
   try {
     const sysCwd = await ensureSystemWorkDir();
-    const res = await runAgyStream({ prompt, modelId: "gemini-4-neon-low", cwd: sysCwd });
-    const jsonMatch = res.response.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
+    const res = await runAgyStreamFn({ prompt, modelId: "gemini-4-neon-low", cwd: sysCwd });
+    const rawResp = String(res?.response || "").trim();
+    const cleanedResp = rawResp.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const jsonMatch = cleanedResp.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      failureReason = "模型未返回有效的 JSON 跨日总结";
+    } else {
       const parsed = JSON.parse(jsonMatch[0]);
-      if (Array.isArray(parsed.trends)) {
-        return { rangeLabel, ...parsed };
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.trends)) {
+        return { ok: true, rangeLabel, ...parsed };
       }
+      failureReason = "模型返回的跨日总结缺少 trends 数组";
     }
-  } catch {}
+  } catch (err) {
+    failureReason = err?.message || "生成跨日总结失败";
+  }
 
   return {
+    ok: false,
+    degraded: true,
+    error: failureReason || "跨日总结生成失败",
     rangeLabel,
-    trends: items.slice(0, 3).map((it) => ({
-      title: it.headline,
-      source: `${it.date} · ${it.roleName}`,
-      actionTitle: it.headline,
-    })),
-    pulse: `共跨 ${items.length} 条记录（主要集中在 ${items[items.length - 1]?.date} 至 ${items[0]?.date}），建议先处理未读早报与近期记录中的高优切入点。`,
-    keywords: [...new Set(items.map((x) => x.roleName).filter(Boolean))].slice(0, 4),
   };
 }
 

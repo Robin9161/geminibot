@@ -31,6 +31,7 @@ import {
   saveDrawerDoc,
   searchReferenceSnippets,
   searchWorkspaceDocs,
+  setDiaryMood,
   updateTopicCard,
 } from "./drawer-store.mjs";
 import {
@@ -72,6 +73,7 @@ import {
   generateAtlasProposal,
   generateMonthlyNarrative,
   loadPersonaAtlas,
+  markAtlasAutoProposeDate,
   savePersonaAtlas,
 } from "./persona-store.mjs";
 import { INDUSTRY_PACKS, MODEL_CATALOG, PRESET_TEMPLATES } from "./presets.mjs";
@@ -450,9 +452,12 @@ setInterval(async () => {
     try {
       const atlas = await loadPersonaAtlas(store);
       if (atlas.lastAutoProposeDate !== date && !atlas.pendingProposal) {
-        const nextAtlas = await generateAtlasProposal({ store, threads, runAgyStream });
-        nextAtlas.lastAutoProposeDate = date;
-        await savePersonaAtlas(nextAtlas);
+        const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
+        if (propRes?.ok) {
+          await markAtlasAutoProposeDate(store, date);
+        } else {
+          log.warn("周日人物志自动洞察提案生成降级，跳过更新 lastAutoProposeDate", { error: propRes?.error });
+        }
       }
     } catch (err) {
       log.warn("周日人物志自动洞察提案生成失败", { error: err });
@@ -1026,7 +1031,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_drawer") {
-    const { action, relPath, content, query, topicId, artifactId, status, data = {} } = args;
+    const { action, relPath, date, mood, content, query, topicId, artifactId, status, data = {} } = args;
     if (!["index", "read", "search", "ref_search", "artifacts_list"].includes(action)) {
       assertWritableMode();
     }
@@ -1048,7 +1053,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       } catch (err) {
         return {
           content: [{ type: "text", text: err.message }],
-          structuredContent: { ok: false, error: "FORBIDDEN_PATH", message: err.message },
+          structuredContent: { ok: false, error: err?.code === "READ_ONLY" ? "READ_ONLY" : "FORBIDDEN_PATH", message: err.message },
+          isError: true,
+        };
+      }
+    }
+    if (action === "set_diary_mood") {
+      try {
+        return ok(await setDiaryMood({ relPath, date, mood }));
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "SET_MOOD_FAILED", message: err.message },
           isError: true,
         };
       }
@@ -1110,8 +1126,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ? items
         : (await loadTimeline()).filter((x) => x.unread).slice(0, 20);
       const fallbackItems = srcItems.length ? srcItems : (await loadTimeline()).slice(0, 12);
-      const digest = await generateCatchupDigest({ items: fallbackItems, rangeLabel: rangeLabel || "近期精选汇总" });
-      return ok({ ok: true, digest });
+      const digestRes = await generateCatchupDigest({ items: fallbackItems, rangeLabel: rangeLabel || "近期精选汇总" });
+      if (digestRes?.ok === false || digestRes?.degraded) {
+        return ok({
+          ok: false,
+          degraded: true,
+          error: digestRes.error || "跨天总结生成失败",
+          digest: null,
+        });
+      }
+      return ok({ ok: true, digest: digestRes });
     }
   }
 
@@ -1224,7 +1248,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, atlas: await loadPersonaAtlas(store) });
     }
     if (action === "propose") {
-      return ok({ ok: true, atlas: await generateAtlasProposal({ store, threads, runAgyStream }) });
+      const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
+      return ok(propRes);
     }
     if (action === "apply") {
       return ok({ ok: true, atlas: await applyAtlasProposal(store, args) });
@@ -1272,8 +1297,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   if (name === "app_insights") {
     const insights = await computeMonthlyInsights({ yearMonth: args.yearMonth, store });
     if (args.action === "narrative") {
-      const narrative = await generateMonthlyNarrative({ insights, runAgyStream });
-      return ok({ ok: true, insights, narrative });
+      const narRes = await generateMonthlyNarrative({ insights, runAgyStream });
+      if (narRes && typeof narRes === "object") {
+        return ok({
+          ok: Boolean(narRes.ok),
+          ...(narRes.degraded ? { degraded: true } : {}),
+          ...(narRes.error ? { error: narRes.error } : {}),
+          insights,
+          narrative: narRes.narrative ?? null,
+        });
+      }
+      return ok({ ok: Boolean(narRes), insights, narrative: narRes || null });
     }
     return ok({ ok: true, insights });
   }

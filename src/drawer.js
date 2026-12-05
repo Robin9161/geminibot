@@ -26,6 +26,7 @@ export async function openDrawer({ app, state, renderDrawerDOM }, { tab, relPath
     state.drawerRelPath = "__inline__";
     state.drawerText = rawOverride;
     state.drawerParsedDiary = null;
+    state.drawerReadOnly = false;
     state.drawerEditing = false;
     renderDrawerDOM();
     return;
@@ -45,6 +46,7 @@ export async function openDrawer({ app, state, renderDrawerDOM }, { tab, relPath
       ).structuredContent;
       state.drawerText = doc?.text || "";
       state.drawerParsedDiary = doc?.parsedDiary || null;
+      state.drawerReadOnly = Boolean(doc?.readOnly);
     }
   }
   renderDrawerDOM();
@@ -78,21 +80,39 @@ export function renderDrawerInner(state, activeBot) {
       ...(idx.diaries || []).map((d) => ({ rel: d.relPath, label: d.date ? d.date.slice(5) : d.fileName })),
       { rel: "diaries/日记总汇编.md", label: "总汇编" },
     ];
+    const isReadOnly = Boolean(state.drawerReadOnly);
     const hasDual = Boolean(state.drawerParsedDiary?.verbatim);
+    const canMoodRate = !isReadOnly && Boolean(state.drawerRelPath?.startsWith("diaries/entries/"));
+    const curMood = state.drawerParsedDiary?.mood ?? null;
+    const MOOD_TEXTS = { 1: "1 很糟", 2: "2 偏累", 3: "3 平稳", 4: "4 挺好", 5: "5 很棒" };
     subBar = `
       <div class="gb-timeline-strip">
         ${chips.map((c) => `<button class="gb-day-chip ${c.rel === state.drawerRelPath ? "active" : ""}" data-drel="${escapeHtml(c.rel)}">${escapeHtml(c.label)}</button>`).join("")}
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
         <div class="gb-seg" style="width:auto;">
-          <button class="gb-seg-btn ${state.diaryViewMode !== "verbatim" && !state.drawerEditing ? "active" : ""}" data-dmode="polished">整理稿</button>
+          <button class="gb-seg-btn ${state.diaryViewMode !== "verbatim" && (!state.drawerEditing || isReadOnly) ? "active" : ""}" data-dmode="polished">${isReadOnly ? "只读汇总" : "整理稿"}</button>
           ${hasDual ? `<button class="gb-seg-btn ${state.diaryViewMode === "verbatim" && !state.drawerEditing ? "active" : ""}" data-dmode="verbatim">我的原话</button>` : ""}
-          <button class="gb-seg-btn ${state.drawerEditing ? "active" : ""}" data-dmode="edit">编辑</button>
+          ${isReadOnly ? "" : `<button class="gb-seg-btn ${state.drawerEditing ? "active" : ""}" data-dmode="edit">编辑</button>`}
         </div>
-        ${state.drawerEditing ? `<button id="btn-d-save" class="gb-mini-btn" style="color:var(--accent)">保存</button>` : ""}
-      </div>`;
+        ${isReadOnly ? `<span class="gb-badge-sm">只读按需生成</span>` : state.drawerEditing ? `<button id="btn-d-save" class="gb-mini-btn" style="color:var(--accent)">保存</button>` : ""}
+      </div>
+      ${
+        canMoodRate
+          ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 9px;border-radius:9px;background:var(--bg-2);border:1px solid var(--bd);">
+              <span style="font-size:11.5px;color:var(--fg-2);">情绪自评</span>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                ${[1, 2, 3, 4, 5]
+                  .map(
+                    (n) => `<button class="gb-mini-btn ${curMood === n ? "active" : ""}" style="${curMood === n ? "border-color:var(--accent);color:var(--accent);background:var(--accent-soft);" : ""}padding:0 7px;height:24px;font-size:11px;" data-drawer-mood="${n}" title="${MOOD_TEXTS[n]}">${n}</button>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }`;
 
-    if (state.drawerEditing) {
+    if (state.drawerEditing && !isReadOnly) {
       bodyHtml = `<textarea id="gb-d-editor" class="gb-input" style="height:calc(100vh - 210px);font-family:monospace;">${escapeHtml(state.drawerText)}</textarea>`;
     } else if (hasDual && state.diaryViewMode === "verbatim") {
       const pd = state.drawerParsedDiary;
@@ -284,13 +304,43 @@ export function bindDrawerDOM({ app, state, activeBot, renderDrawerDOM, dispatch
   host.querySelectorAll("[data-drel]").forEach((b) => b.addEventListener("click", () => openDrawer({ app, state, renderDrawerDOM }, { tab: state.drawerTab, relPath: b.dataset.drel })));
   host.querySelectorAll("[data-dmode]").forEach((b) => b.addEventListener("click", () => {
     const m = b.dataset.dmode;
-    if (m === "edit") state.drawerEditing = true;
-    else { state.drawerEditing = false; state.diaryViewMode = m; }
+    if (m === "edit") {
+      if (state.drawerReadOnly) return;
+      state.drawerEditing = true;
+    } else {
+      state.drawerEditing = false;
+      state.diaryViewMode = m;
+    }
     renderDrawerDOM();
   }));
+  host.querySelectorAll("[data-drawer-mood]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!state.drawerRelPath || state.drawerReadOnly) return;
+      const n = Number(b.dataset.drawerMood);
+      const cur = state.drawerParsedDiary?.mood ?? null;
+      const nextMood = cur === n ? null : n;
+      const res = await app.callServerTool({
+        name: "app_drawer",
+        arguments: { action: "set_diary_mood", relPath: state.drawerRelPath, mood: nextMood },
+      });
+      const sc = res.structuredContent || {};
+      if (sc.ok === false) {
+        showToast("⚠️ " + (sc.message || "保存情绪自评失败"));
+        return;
+      }
+      state.drawerIndex = null;
+      await openDrawer({ app, state, renderDrawerDOM }, { tab: state.drawerTab, relPath: state.drawerRelPath });
+      showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
+    })
+  );
   host.querySelector("#btn-d-save")?.addEventListener("click", async () => {
+    if (state.drawerReadOnly) return showToast("只读汇总视图不允许覆盖保存");
     const val = host.querySelector("#gb-d-editor")?.value ?? "";
-    await app.callServerTool({ name: "app_drawer", arguments: { action: "save", relPath: state.drawerRelPath, content: val } });
+    const res = await app.callServerTool({ name: "app_drawer", arguments: { action: "save", relPath: state.drawerRelPath, content: val } });
+    if (res.structuredContent?.ok === false) {
+      showToast("⚠️ " + (res.structuredContent?.message || "保存失败"));
+      return;
+    }
     state.drawerEditing = false;
     await openDrawer({ app, state, renderDrawerDOM }, { tab: state.drawerTab, relPath: state.drawerRelPath });
     showToast("已保存修改");
