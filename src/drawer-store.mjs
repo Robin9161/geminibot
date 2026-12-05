@@ -8,6 +8,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
+import { isWithinRealRoot } from "./lib/kb-security.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
 import { addCalendarDays, getLocalDate, getLocalDayOfWeek, getLocalNow, getLocalWeekday } from "./lib/time.mjs";
@@ -130,8 +131,14 @@ export async function readDrawerDoc(relPath) {
     for (const d of diaries) {
       const raw = await fs.readFile(d.absPath, "utf-8").catch(() => "");
       if (!raw.trim()) continue;
-      const { body } = parseDiaryFrontmatter(raw);
-      if (body.trim()) sections.push(body.trim());
+      const { frontmatter, body } = parseDiaryFrontmatter(raw);
+      if (body.trim()) {
+        sections.push(
+          frontmatter.private
+            ? `> 🔒 仅本地私密（不送模型）\n\n${body.trim()}`
+            : body.trim()
+        );
+      }
     }
     const text = sections.length
       ? `# 日记总汇编（只读自动汇总）\n\n> 按日期倒序自动汇集共 ${sections.length} 篇日记；如需编辑或记录情绪自评，请切换至对应单日日记。\n\n---\n\n${sections.join("\n\n---\n\n")}\n`
@@ -147,7 +154,14 @@ export async function readDrawerDoc(relPath) {
     return { relPath: normRel, absPath: fp, text: cleanBody, parsedDiary: null, readOnly: true };
   }
   const parsedDiary = lowerRel.startsWith("diaries/entries/") ? splitDiarySections(text) : null;
-  return { relPath: normRel, absPath: fp, text, parsedDiary, readOnly: false };
+  return {
+    relPath: normRel,
+    absPath: fp,
+    text,
+    parsedDiary,
+    private: Boolean(parsedDiary?.private),
+    readOnly: false,
+  };
 }
 
 export async function saveDrawerDoc(relPath, content) {
@@ -393,6 +407,234 @@ export async function setDiaryMood({ relPath = null, date = null, mood = null } 
       frontmatter: nextFm,
     };
   });
+}
+
+/**
+ * 切换单篇日记的仅本地私密（private: true|false）标记并立即刷新索引。
+ */
+export async function setDiaryPrivate(
+  { relPath = null, date = null, isPrivate = true } = {},
+  { workspaceDir = getWorkspaceDir() } = {}
+) {
+  let normRel;
+  let fallbackDate = "";
+  if (relPath && String(relPath).trim()) {
+    normRel = validateDrawerRelPath(relPath, { forSave: true });
+    if (!normRel.toLowerCase().startsWith("diaries/entries/")) {
+      throw new Error("仅允许为 diaries/entries/ 下的单篇日记设置私密状态");
+    }
+    fallbackDate = normRel.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || "";
+  } else if (date && String(date).trim()) {
+    const cleanDate = String(date).trim().replace(/\//g, "-");
+    if (!isStrictCalendarDate(cleanDate)) {
+      throw new Error(`无效的日记日期：${date}`);
+    }
+    fallbackDate = cleanDate;
+    normRel = `diaries/entries/${cleanDate}.md`;
+  } else {
+    throw new Error("需要提供日记路径 relPath 或日期 date");
+  }
+
+  const nextPrivate = Boolean(isPrivate);
+  const fp = await safeResolveReal(normRel, workspaceDir);
+  const res = await withFileLock(fp, async () => {
+    let raw;
+    try {
+      raw = await fs.readFile(fp, "utf-8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        throw new Error(`未找到日记文件：${normRel}`);
+      }
+      throw err;
+    }
+
+    const parsed = parseDiaryFrontmatter(raw);
+    const body = parsed.body.replace(/^\r?\n+/, "");
+    const existingTags = parsed.hasFrontmatter && parsed.frontmatter.tags.length
+      ? parsed.frontmatter.tags
+      : parseInlineBodyTags(body);
+    const nextFm = {
+      date: parsed.frontmatter.date || fallbackDate || getLocalDate(),
+      tags: existingTags,
+      mood: parsed.hasFrontmatter ? parsed.frontmatter.mood : null,
+      private: nextPrivate,
+      sources: parsed.frontmatter.sources || [],
+    };
+    const nextText = `${serializeDiaryFrontmatter(nextFm)}\n\n${body.trimEnd()}\n`;
+    await atomicWriteText(fp, nextText);
+    return {
+      ok: true,
+      relPath: normRel,
+      date: nextFm.date,
+      private: nextFm.private,
+      frontmatter: nextFm,
+    };
+  });
+
+  await syncWorkspaceIndex({ workspaceDir }).catch(() => {});
+  return res;
+}
+
+/**
+ * 递归获取当前标记为 private: true 的日记相对路径集合（跳过符号链接与隐藏目录），供全链路提示词零泄漏过滤。
+ */
+export async function getPrivateDiaryRelPaths(workspaceDir = getWorkspaceDir()) {
+  const out = new Set();
+  const baseAbs = safeResolve("diaries/entries", workspaceDir);
+  const baseStat = await fs.lstat(baseAbs).catch(() => null);
+  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    return out;
+  }
+  const realRoot = await fs.realpath(baseAbs).catch(() => null);
+  if (!realRoot) return out;
+
+  const walk = async (dirAbs, relPrefix, depth) => {
+    if (depth > 8) return;
+    const ents = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+    for (const ent of ents) {
+      if (!ent.name || ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
+      const full = path.join(dirAbs, ent.name);
+      const relInside = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        const realSub = await fs.realpath(full).catch(() => null);
+        if (!isWithinRealRoot(realSub, realRoot)) continue;
+        await walk(full, relInside, depth + 1);
+        continue;
+      }
+      if (!ent.isFile() || !ent.name.toLowerCase().endsWith(".md")) continue;
+      const st = await fs.lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      const realFile = await fs.realpath(full).catch(() => null);
+      if (!isWithinRealRoot(realFile, realRoot)) continue;
+      const raw = await fs.readFile(realFile, "utf-8").catch(() => null);
+      if (raw === null) continue;
+      const { hasFrontmatter, frontmatter } = parseDiaryFrontmatter(raw);
+      if (hasFrontmatter && frontmatter?.private) {
+        out.add(`diaries/entries/${relInside}`);
+      }
+    }
+  };
+
+  await walk(realRoot, "", 0);
+  return out;
+}
+
+export function normalizeRelPathCmp(relPath) {
+  const cleaned = String(relPath || "").trim().replace(/\\/g, "/");
+  if (!cleaned) return "";
+  const normalized = path.posix
+    .normalize(cleaned)
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
+  return normalized === "." ? "" : normalized;
+}
+
+function matchPrivateDiaryToken(rawToken, privateSet) {
+  const raw = String(rawToken || "").trim();
+  if (!raw) return false;
+  const direct = normalizeRelPathCmp(raw);
+  if (direct && privateSet.has(direct)) return true;
+  if (raw.startsWith("diary:file:")) {
+    const stripped = normalizeRelPathCmp(raw.slice("diary:file:".length));
+    if (stripped && privateSet.has(stripped)) return true;
+  } else if (raw.startsWith("diary:")) {
+    const stripped = normalizeRelPathCmp(raw.slice("diary:".length));
+    if (stripped && privateSet.has(stripped)) return true;
+  }
+  return false;
+}
+
+export function isPrivateDiaryRef(refOrRel, privateSet) {
+  if (!privateSet || privateSet.size === 0 || !refOrRel) return false;
+  if (typeof refOrRel === "string") {
+    return matchPrivateDiaryToken(refOrRel, privateSet);
+  }
+  if (matchPrivateDiaryToken(refOrRel.relPath, privateSet)) return true;
+  if (matchPrivateDiaryToken(refOrRel.id, privateSet)) return true;
+  return false;
+}
+
+export function extractPrivateDiaryDates(privateSet) {
+  const dates = new Set();
+  if (!privateSet || privateSet.size === 0) return dates;
+  for (const rel of privateSet) {
+    const m = String(rel || "").match(/(\d{4}-\d{2}-\d{2})/);
+    if (m) dates.add(m[1]);
+  }
+  return dates;
+}
+
+function collectHiddenThreadMsgIndices(bot, list, privateSet, privateDates = null) {
+  const hiddenIdx = new Set();
+  if (!Array.isArray(list) || !list.length || !privateSet || privateSet.size === 0) {
+    return hiddenIdx;
+  }
+
+  const dates = privateDates || extractPrivateDiaryDates(privateSet);
+  const isDiaryBot = bot?.drawerKind === "diary";
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    const cards = Array.isArray(m.cards) ? m.cards : [];
+    const cardHitsPrivate = cards.some((c) => isPrivateDiaryRef(c, privateSet));
+    let diaryTurnPrivate = false;
+    if (isDiaryBot) {
+      const hasExplicitPublicCard = cards.length > 0 && !cardHitsPrivate;
+      if (m.ts) {
+        const msgDate = getLocalDate(new Date(m.ts));
+        if (dates.has(msgDate)) {
+          diaryTurnPrivate = true;
+        }
+      } else if (!hasExplicitPublicCard) {
+        diaryTurnPrivate = true;
+      }
+    }
+    if (cardHitsPrivate || diaryTurnPrivate) {
+      hiddenIdx.add(i);
+      if (i > 0 && list[i - 1]?.sender === "user") {
+        hiddenIdx.add(i - 1);
+      }
+      if (m.sender === "user" && i + 1 < list.length && list[i + 1]?.sender === "bot") {
+        hiddenIdx.add(i + 1);
+      }
+    }
+  }
+  return hiddenIdx;
+}
+
+/**
+ * 过滤掉涉及私密日记的回合（私密回复卡片及紧邻关联用户提示），供历史上下文复用。
+ */
+export function filterSafeThreadMessages(bot, messages, privateSet, privateDates = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length || !privateSet || privateSet.size === 0) return list;
+  const hiddenIdx = collectHiddenThreadMsgIndices(bot, list, privateSet, privateDates);
+  if (!hiddenIdx.size) return list;
+  return list.filter((_, idx) => !hiddenIdx.has(idx));
+}
+
+/**
+ * 倒序寻找最近一条不涉及私密日记的消息，排除命中 privateSet 的卡片及 diary 角色的同日私密问答对。
+ */
+export function pickSafeRecentThreadMsg(bot, messages, privateSet, privateDates = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return { msg: null, hasHidden: false };
+
+  if (!privateSet || privateSet.size === 0) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.text) return { msg: list[i], hasHidden: false };
+    }
+    return { msg: null, hasHidden: false };
+  }
+
+  const hiddenIdx = collectHiddenThreadMsgIndices(bot, list, privateSet, privateDates);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!hiddenIdx.has(i) && list[i]?.text) {
+      return { msg: list[i], hasHidden: hiddenIdx.size > 0 };
+    }
+  }
+  return { msg: null, hasHidden: hiddenIdx.size > 0 };
 }
 
 export function splitDiarySections(raw) {
@@ -1161,6 +1403,7 @@ export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
         date: d.date,
         title: d.title,
         mood: d.mood ?? null,
+        private: Boolean(d.private),
       };
     }
   }
@@ -1485,6 +1728,7 @@ async function searchWorkspaceDocsFallback(query, workspaceDir = getWorkspaceDir
           relPath: doc.relPath,
           title: doc.title,
           group: doc.group,
+          private: Boolean(doc.private),
           snippet: text.slice(start, start + 140).replace(/\s+/g, " "),
         });
         if (results.length >= 36) break;
@@ -1523,6 +1767,7 @@ export async function searchWorkspaceDocs(
         snippet: r.snippet,
         kind: r.kind,
         date: r.date,
+        private: Boolean(r.private || r.meta?.private),
         score: r.score,
       }));
   } catch (err) {
@@ -1548,15 +1793,18 @@ async function searchReferenceSnippetsFallback(query = "", workspaceDir = getWor
       snippet: a.content.slice(0, 120),
       fullText: a.content.slice(0, 1500),
     })),
-    ...diaries.slice(0, 18).map((d) => ({
-      id: d.relPath,
-      kind: "记录",
-      label: d.title,
-      date: d.date,
-      snippet: d.preview,
-      fullText: d.preview,
-      relPath: d.relPath,
-    })),
+    ...diaries
+      .filter((d) => !d.private)
+      .slice(0, 18)
+      .map((d) => ({
+        id: d.relPath,
+        kind: "记录",
+        label: d.title,
+        date: d.date,
+        snippet: d.preview,
+        fullText: d.preview,
+        relPath: d.relPath,
+      })),
     ...dailyReports.slice(0, 15).map((d) => ({
       id: d.relPath,
       kind: "简报",
@@ -1601,9 +1849,12 @@ export async function searchReferenceSnippets(query = "", { workspaceDir = getWo
       query: raw,
       kinds: ["artifact", "diary", "brief", "digest", "decision", "topic", "archive"],
       limit: 12,
+      excludePrivate: true,
       workspaceDir,
     });
-    return out.results.map((r) => {
+    return out.results
+      .filter((r) => !r.private && !r.meta?.private)
+      .map((r) => {
       const refId = r.meta?.artifactId || r.meta?.topicId || (r.relPath && !r.relPath.startsWith("state/") ? r.relPath : r.docId);
       const isDrawerDoc = Boolean(r.relPath && !r.relPath.startsWith("state/"));
       return {

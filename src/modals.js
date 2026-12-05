@@ -1,8 +1,22 @@
 import { AVATAR_GALLERY, renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
+import { detectModelPool } from "./lib/quota-core.mjs";
 import { callTool } from "./ui/api.js";
-import { closeConfirmDialog, openConfirmDialog } from "./ui/common.js";
+import {
+  attachFocusTrap,
+  closeConfirmDialog,
+  getFocusableElements,
+  manageDialogFocus,
+  openConfirmDialog,
+} from "./ui/common.js";
 import { escapeHtml, sanitizeHexColor } from "./ui/markdown.js";
+
+const MODEL_POOL_LABELS = { gemini: "Gemini", claude: "Claude", gpt: "GPT", other: "Custom" };
+
+function formatModelPoolBadge(m) {
+  const pool = m?.pool && MODEL_POOL_LABELS[m.pool] ? m.pool : detectModelPool(m?.id);
+  return MODEL_POOL_LABELS[pool] || "Custom";
+}
 
 function compressUploadToJpeg(file) {
   return new Promise((resolve, reject) => {
@@ -127,7 +141,7 @@ export function renderModal(state) {
       name: orig.name || "",
       avatarId: orig.avatarId || "gal_coder",
       avatarDataUrl: orig.avatarDataUrl || null,
-      speciesLabel: orig.speciesLabel || "潮玩新伙伴",
+      speciesLabel: orig.speciesLabel || "AI 伙伴",
       statusQuote: orig.statusQuote || "「随时在工位待命，把你想推进的事务丢过来吧。」",
       color: orig.color || "#E87D3E",
       tagline: orig.tagline || "",
@@ -232,9 +246,9 @@ export function renderModal(state) {
 
           <div class="gb-form-model" style="padding:10px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
             <div>
-              <span class="gb-field-label">🧠 使用模型（Gemini 4 与 Claude 5.5）</span>
+              <span class="gb-field-label">🧠 使用模型（支持 Gemini / Claude / GPT / 自定义模型）</span>
               <select id="m-bot-model" class="gb-input">
-                ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${d.modelId === m.id ? "selected" : ""}>${escapeHtml(m.label)} · ${escapeHtml(m.pool === "claude" ? "Claude" : "Gemini")}</option>`).join("")}
+                ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${d.modelId === m.id ? "selected" : ""}>${escapeHtml(m.label)} · ${escapeHtml(formatModelPoolBadge(m))}</option>`).join("")}
               </select>
             </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;padding:7px 8px;cursor:pointer;">
@@ -329,7 +343,7 @@ export function renderModal(state) {
                 ${isEdit ? `<button type="button" id="btn-rt-now" class="gb-mini-btn" style="color:var(--accent)">▶️ 立即试跑</button>` : ""}
               </div>
             </div>
-            <input id="m-rt-prompt" class="gb-input" style="margin-top:6px;font-size:12px;" value="${escapeHtml(d.routinePrompt)}" placeholder="留空按默认动作执行，也可自定义每日例行指令…" />
+            <input id="m-rt-prompt" class="gb-input" style="margin-top:6px;font-size:12px;" value="${escapeHtml(d.routinePrompt)}" placeholder="${orig.routine?.kind === "morning_brief" ? "留空则按「DIY → 早报关注主题 (briefFocus)」生成，未配置主题时将自动跳过" : "留空按默认动作执行，也可自定义每日例行指令…"}" />
           </div>
         </div>
         <div class="gb-modal-foot" style="flex-wrap:wrap;">
@@ -539,78 +553,14 @@ export function renderModal(state) {
   return modalHtml + confirmHtml;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function getFocusableElements(container) {
-  if (!container) return [];
-  return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((el) => {
-    if (el.disabled) return false;
-    if (el.getAttribute("aria-hidden") === "true") return false;
-    return true;
-  });
-}
-
-function attachFocusTrap(dialogEl, onEscape) {
-  if (!dialogEl) return;
-  dialogEl.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onEscape?.();
-      return;
-    }
-    if (e.key !== "Tab") return;
-    const focusables = getFocusableElements(dialogEl);
-    if (!focusables.length) {
-      e.preventDefault();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = dialogEl.ownerDocument?.activeElement;
-    if (e.shiftKey) {
-      if (!dialogEl.contains(active) || active === first) {
-        e.preventDefault();
-        last.focus();
-      }
-    } else if (!dialogEl.contains(active) || active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  });
-}
-
-const hostFocusTracker = new WeakMap();
-
 export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBootstrap, selectThread, setView, showToast }) {
   const host = document.getElementById("gb-modal-host");
   if (!host) return;
 
   const hasAnyDialog = Boolean(state?.modal || state?.confirmDialog);
-  let tracker = hostFocusTracker.get(host);
-  if (!tracker) {
-    tracker = { returnEl: null, lastDialogSig: "" };
-    hostFocusTracker.set(host, tracker);
-  }
-
   if (!hasAnyDialog) {
-    const ret = tracker.returnEl;
-    tracker.returnEl = null;
-    tracker.lastDialogSig = "";
-    if (ret && ret.isConnected && typeof ret.focus === "function") {
-      try {
-        ret.focus();
-      } catch {}
-    }
+    manageDialogFocus(host, false, "");
     return;
-  }
-
-  if (!tracker.returnEl) {
-    const active = document.activeElement;
-    if (active && !host.contains(active)) {
-      tracker.returnEl = active;
-    }
   }
 
   const closeModal = () => {
@@ -648,12 +598,12 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
 
     const confirmDialogEl = confirmMask.querySelector('[role="dialog"]');
     attachFocusTrap(confirmDialogEl, cancelConfirm);
-    const sig = `confirm:${dlg.title}`;
-    if (tracker.lastDialogSig !== sig) {
-      tracker.lastDialogSig = sig;
-      const focusTarget = confirmMask.querySelector("#gb-confirm-cancel") || getFocusableElements(confirmDialogEl)[0];
-      focusTarget?.focus();
-    }
+    manageDialogFocus(
+      host,
+      true,
+      `confirm:${dlg.title}`,
+      () => confirmMask.querySelector("#gb-confirm-cancel") || getFocusableElements(confirmDialogEl)[0]
+    );
   }
 
   if (!state.modal) return;
@@ -670,15 +620,13 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   }
 
   const curModalSig = `${state.modal.kind}:${state.modal.botId || state.modal.groupId || ""}`;
-  if (!confirmMask && tracker.lastDialogSig !== curModalSig) {
-    tracker.lastDialogSig = curModalSig;
-    if (state.modal.kind === "cmd") {
-      host.querySelector("#m-cmd-in")?.focus();
-    } else {
+  if (!confirmMask) {
+    manageDialogFocus(host, true, curModalSig, () => {
+      if (state.modal.kind === "cmd") return host.querySelector("#m-cmd-in");
       const focusables = getFocusableElements(modalDialogEl);
       const firstInput = modalDialogEl?.querySelector("input:not([type=hidden]), select, textarea");
-      (firstInput || focusables[0])?.focus();
-    }
+      return firstInput || focusables[0];
+    });
   }
 
   if (state.modal.kind === "cmd") {
@@ -800,7 +748,7 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
           name: p.name,
           avatarId: p.avatarId || "gal_coder",
           avatarDataUrl: null,
-          speciesLabel: p.speciesLabel || "潮玩新伙伴",
+          speciesLabel: p.speciesLabel || "AI 伙伴",
           color: p.color,
           tagline: p.tagline,
           drawerKind: p.drawerKind,

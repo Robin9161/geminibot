@@ -18,9 +18,10 @@ import {
 } from "./common.js";
 import { renderFloatPop, renderInputDOM } from "./composer.js";
 import { escapeHtml } from "./markdown.js";
+import { bindOnboardingModal, dismissOnboarding, renderOnboardingModal, shouldShowOnboarding } from "./onboarding.js";
 
 /**
- * 挂载应用顶层容器骨架（含侧栏、主舞台、抽屉、弹窗与 aria-live Toast）。
+ * 挂载应用顶层容器骨架（含侧栏、主舞台、抽屉、弹窗、首次引导与 aria-live Toast）。
  */
 export function mountShell() {
   const root = document.getElementById("app");
@@ -33,8 +34,23 @@ export function mountShell() {
       <div id="gb-drawer-host" style="display:contents;"></div>
     </div>
     <div id="gb-modal-host"></div>
+    <div id="gb-onboarding-host"></div>
     <div id="gb-toast" class="gb-toast" role="status" aria-live="polite" aria-atomic="true"></div>
   `;
+}
+
+export function renderOnboardingHost(ctx) {
+  const host = document.getElementById("gb-onboarding-host");
+  if (!host) return;
+  const { app, state, renderAll, refreshBootstrap, showToast: notify = showToast } = ctx;
+  host.innerHTML = renderOnboardingModal(state);
+  bindOnboardingModal({
+    app,
+    state,
+    renderAll: renderAll || (() => renderMainView(ctx)),
+    refreshBootstrap,
+    showToast: notify,
+  });
 }
 
 function renderRecoveryBannerHtml(state) {
@@ -329,12 +345,14 @@ export function renderDrawerHost(ctx) {
  * 注册全局快捷键（隐私遮罩、Cmd/Ctrl+K 命令面板、Escape 逐层关闭浮层）。
  */
 export function bindGlobalShortcuts({
+  app = null,
   state,
   renderAll,
   renderModalHost,
   renderDrawerDOM,
   renderHeaderDOM,
   renderSidebarDOM,
+  refreshBootstrap = null,
   getChatCtx,
 }) {
   document.addEventListener("keydown", (e) => {
@@ -348,6 +366,7 @@ export function bindGlobalShortcuts({
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
+      if (shouldShowOnboarding(state)) return;
       state.modal = { kind: "cmd", query: "", selIdx: 0 };
       renderModalHost();
       return;
@@ -359,6 +378,11 @@ export function bindGlobalShortcuts({
           closeConfirmDialog(state, renderModalHost);
           onCancel?.();
         }
+        return;
+      }
+      if (shouldShowOnboarding(state)) {
+        e.preventDefault();
+        void dismissOnboarding({ app, state, renderAll, refreshBootstrap, showToast });
         return;
       }
       if (state.modal) {

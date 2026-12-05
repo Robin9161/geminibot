@@ -283,7 +283,7 @@ export function renderTodayView(state) {
                 <span style="color:var(--fg-2);font-size:12.5px;">不想挑人就直接写一句，自动分给合适的伙伴</span>
               </div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                <input id="today-cap-in" class="gb-input" style="flex:1 1 200px;min-width:0;" value="${escapeHtml(state.todayCaptureDraft || "")}" placeholder="记一句灵感、想法或待办，回车发送（例如：对比今年桌面端 AI 工具的变化）…" />
+                <input id="today-cap-in" class="gb-input" style="flex:1 1 200px;min-width:0;" value="${escapeHtml(state.todayCaptureDraft || "")}" placeholder="记一句灵感、想法或待办，回车发送（例如：今天完成了一次关键取舍，先记下复盘要点）…" />
                 <button type="button" id="today-cap-send" class="gb-btn gb-btn-primary" style="flex-shrink:0;">${icon("send", 13)}<span>发送</span></button>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">

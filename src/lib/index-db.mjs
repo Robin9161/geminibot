@@ -4,6 +4,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_IMPORT_FILES,
+  computeKbRootHash,
+  isWithinRealRoot,
+  normalizePathCmp,
+  validateSafeKbRoot,
+} from "./kb-security.mjs";
 import { createLogger } from "./log.mjs";
 import { renameWithRetry } from "./storage.mjs";
 import { getLocalDate } from "./time.mjs";
@@ -32,11 +40,13 @@ const SCHEMA_SQL = `
     size_bytes INTEGER NOT NULL DEFAULT 0,
     source_group TEXT NOT NULL DEFAULT '',
     meta_json TEXT NOT NULL DEFAULT '{}',
+    is_private INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_docs_kind_date ON docs(kind, date);
   CREATE INDEX IF NOT EXISTS idx_docs_rel_path ON docs(rel_path);
   CREATE INDEX IF NOT EXISTS idx_docs_kind ON docs(kind);
+  CREATE INDEX IF NOT EXISTS idx_docs_private ON docs(is_private);
 
   CREATE TABLE IF NOT EXISTS sync_meta (
     key TEXT PRIMARY KEY,
@@ -78,19 +88,8 @@ function resolveWorkspaceDir(workspaceDir) {
   return path.resolve(raw || path.join(os.homedir(), "GeminiBot-Workspace"));
 }
 
-function normalizeCacheKey(dirPath) {
-  const resolved = path.resolve(dirPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function isWithinRealRoot(candidateReal, rootReal) {
-  if (!candidateReal || !rootReal) return false;
-  if (process.platform === "win32") {
-    const c = candidateReal.toLowerCase();
-    const r = rootReal.toLowerCase();
-    return c === r || c.startsWith(r + path.sep);
-  }
-  return candidateReal === rootReal || candidateReal.startsWith(rootReal + path.sep);
+function normalizeCacheKey(dirPath, platform = process.platform) {
+  return normalizePathCmp(dirPath, platform);
 }
 
 export function getIndexDbPath(workspaceDir) {
@@ -130,7 +129,14 @@ function configureAndEnsureSchema(db) {
     throw err;
   }
   db.exec(SCHEMA_SQL);
-  db.prepare("SELECT doc_id FROM docs LIMIT 1").all();
+  const cols = db.prepare("PRAGMA table_info(docs)").all().map((c) => c.name);
+  if (!cols.includes("is_private")) {
+    db.exec("ALTER TABLE docs ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_docs_private ON docs(is_private)");
+    // 强制重扫既有日记以补齐 is_private 标记
+    db.exec("UPDATE docs SET mtime_ms = 0 WHERE kind = 'diary'");
+  }
+  db.prepare("SELECT doc_id, is_private FROM docs LIMIT 1").all();
   db.prepare("SELECT doc_id FROM docs_fts LIMIT 1").all();
 }
 
@@ -298,7 +304,7 @@ function stripFrontmatter(raw) {
 }
 
 function extractSimpleFrontmatterFields(fmText) {
-  const out = { date: "", tags: [], level: "", period: "", mood: null, sources: [] };
+  const out = { date: "", tags: [], level: "", period: "", mood: null, sources: [], private: false };
   if (!fmText) return out;
   const lines = fmText.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -309,6 +315,7 @@ function extractSimpleFrontmatterFields(fmText) {
     if (key === "date" && /^\d{4}-\d{2}-\d{2}/.test(val)) out.date = val.slice(0, 10);
     else if (key === "level") out.level = val;
     else if (key === "period") out.period = val;
+    else if (key === "private") out.private = /^(true|1|yes)$/i.test(val);
     else if (key === "mood") {
       const n = Number(val);
       if (Number.isInteger(n) && n >= 1 && n <= 5) out.mood = n;
@@ -380,50 +387,60 @@ async function walkMarkdownFiles(rootDir, baseRelPrefix, wsRealRoot, { recursive
   return found;
 }
 
-function computeKbRootHash(normalizedKey) {
-  return crypto.createHash("sha256").update(normalizedKey).digest("hex").slice(0, 12);
-}
-
 async function collectKbEntries(kbDirs = []) {
   const entries = [];
   const syncedRoots = [];
+  const seenRoots = new Set();
 
   for (const rawDir of kbDirs || []) {
-    const rawStr = String(rawDir || "").trim();
-    if (!rawStr) continue;
-    const expanded = path.resolve(rawStr.replace(/^~(?=$|[\\/])/, os.homedir()));
-    const rootStat = await fs.lstat(expanded).catch(() => null);
-    if (!rootStat || !rootStat.isDirectory()) continue;
-    const realRoot = await fs.realpath(expanded).catch(() => null);
-    if (!realRoot) continue;
-    const rootHash = computeKbRootHash(normalizeCacheKey(realRoot));
+    const rootCheck = await validateSafeKbRoot(rawDir);
+    if (!rootCheck.ok) {
+      log.warn("collectKbEntries skipped unsafe root", {
+        rawDir: String(rawDir || "").slice(0, 120),
+        error: rootCheck.error,
+      });
+      continue;
+    }
+    const { realRoot, rootHash } = rootCheck;
+    if (seenRoots.has(rootHash)) continue;
+    seenRoots.add(rootHash);
     syncedRoots.push({ realRoot, rootHash });
 
+    let acceptedForRoot = 0;
     const walk = async (dirAbs, relPrefix, depth) => {
-      if (depth > 2) return;
+      if (depth > 6 || acceptedForRoot >= DEFAULT_MAX_IMPORT_FILES) return;
       const ents = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+      ents.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of ents) {
-        if (!ent.name || ent.name.startsWith(".")) continue;
+        if (acceptedForRoot >= DEFAULT_MAX_IMPORT_FILES) break;
+        if (!ent.name || ent.name.startsWith(".") || ent.name.toLowerCase() === "node_modules") continue;
         if (ent.isSymbolicLink()) continue;
         const full = path.join(dirAbs, ent.name);
         const relInside = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
         if (ent.isDirectory()) {
-          if (depth >= 2) continue;
+          if (depth >= 6) continue;
           const realSub = await fs.realpath(full).catch(() => null);
           if (!isWithinRealRoot(realSub, realRoot)) continue;
           await walk(full, relInside, depth + 1);
-        } else if (ent.isFile() && /\.(md|txt)$/i.test(ent.name)) {
-          entries.push({
-            docId: `kb:${rootHash}:${relInside}`,
-            kind: "kb",
-            group: "知识库",
-            relPath: relInside,
-            absPath: full,
-            fileName: ent.name,
-            kbDir: realRoot,
-            kbHash: rootHash,
-          });
+          continue;
         }
+        if (!ent.isFile() || !/\.(md|txt)$/i.test(ent.name)) continue;
+        const st = await fs.lstat(full).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        const realFile = await fs.realpath(full).catch(() => null);
+        if (!isWithinRealRoot(realFile, realRoot)) continue;
+        if (st.size > DEFAULT_MAX_FILE_BYTES) continue;
+        acceptedForRoot += 1;
+        entries.push({
+          docId: `kb:${rootHash}:${relInside}`,
+          kind: "kb",
+          group: "知识库",
+          relPath: relInside,
+          absPath: full,
+          fileName: ent.name,
+          kbDir: realRoot,
+          kbHash: rootHash,
+        });
       }
     };
     await walk(realRoot, "", 0);
@@ -608,6 +625,7 @@ export async function syncWorkspaceIndex({
       const title = extractTitleFromMarkdown(body, item.fileName);
       const date = extractDateFromText(item.fileName || item.relPath, fm.date || fm.period);
       const searchableBody = fm.tags.length ? `${body}\n[标签: ${fm.tags.join(" ")}]` : body;
+      const isPrivate = item.kind === "diary" && Boolean(fm.private) ? 1 : 0;
       const metaObj = item.kind === "kb"
         ? { kbDir: item.kbDir, kbHash: item.kbHash, fileName: item.fileName, absPath: item.absPath }
         : {
@@ -616,6 +634,7 @@ export async function syncWorkspaceIndex({
             ...(fm.level ? { level: fm.level } : {}),
             ...(fm.period ? { period: fm.period } : {}),
             ...(fm.sources.length ? { sources: fm.sources } : {}),
+            ...(isPrivate ? { private: true } : {}),
           };
 
       pendingUpserts.push({
@@ -629,6 +648,7 @@ export async function syncWorkspaceIndex({
         sizeBytes: item.sizeBytes,
         group: item.group,
         metaJson: JSON.stringify(metaObj),
+        isPrivate,
         updatedAt: nowTs,
       });
     }
@@ -888,8 +908,8 @@ export async function syncWorkspaceIndex({
 
   if (hasMutations) {
     const upsertStmt = db.prepare(`
-      INSERT INTO docs (doc_id, kind, rel_path, title, date, body, mtime_ms, size_bytes, source_group, meta_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO docs (doc_id, kind, rel_path, title, date, body, mtime_ms, size_bytes, source_group, meta_json, is_private, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(doc_id) DO UPDATE SET
         kind = excluded.kind,
         rel_path = excluded.rel_path,
@@ -900,6 +920,7 @@ export async function syncWorkspaceIndex({
         size_bytes = excluded.size_bytes,
         source_group = excluded.source_group,
         meta_json = excluded.meta_json,
+        is_private = excluded.is_private,
         updated_at = excluded.updated_at
     `);
     const deleteStmt = db.prepare("DELETE FROM docs WHERE doc_id = ?");
@@ -931,6 +952,7 @@ export async function syncWorkspaceIndex({
           u.sizeBytes,
           u.group,
           u.metaJson,
+          u.isPrivate ? 1 : 0,
           u.updatedAt
         );
         synced += 1;
@@ -985,21 +1007,115 @@ function parseMetaJsonSafe(str) {
   }
 }
 
-async function normalizeAuthorizedKbDirs(kbDirs) {
+async function normalizeAuthorizedKbDirs(kbDirs, platform = process.platform) {
   if (!Array.isArray(kbDirs) || !kbDirs.length) return [];
   const byHash = new Map();
   for (const rawDir of kbDirs) {
     const s = String(rawDir || "").trim();
     if (!s) continue;
-    const expanded = path.resolve(s.replace(/^~(?=$|[\\/])/, os.homedir()));
-    const real = await fs.realpath(expanded).catch(() => expanded);
-    const key = normalizeCacheKey(real);
-    const rootHash = computeKbRootHash(key);
+    let targetPath;
+    if (s.startsWith("/") && platform !== "win32" && platform !== process.platform) {
+      targetPath = path.posix.resolve(s);
+    } else {
+      const expanded = path.resolve(s.replace(/^~(?=$|[\\/])/, os.homedir()));
+      targetPath = await fs.realpath(expanded).catch(() => expanded);
+    }
+    const key = normalizeCacheKey(targetPath, platform);
+    const rootHash = computeKbRootHash(key, platform);
     if (!byHash.has(rootHash)) {
       byHash.set(rootHash, { key, rootHash });
     }
   }
   return [...byHash.values()];
+}
+
+/**
+ * 只读批量将外部扫描到的知识库文档写入 SQLite FTS5 索引（绝不回写源目录）。
+ */
+export async function upsertKbEntriesReadOnly({
+  workspaceDir,
+  realRoot,
+  rootHash,
+  entries = [],
+} = {}) {
+  const { db } = await openIndexDb(workspaceDir);
+  const prefix = `kb:${rootHash}:`;
+  const existingKbRows = db
+    .prepare("SELECT doc_id FROM docs WHERE kind = 'kb' AND doc_id LIKE ? ESCAPE '\\'")
+    .all(`${prefix}%`);
+  const nextIds = new Set(entries.map((e) => e.docId));
+  const deletes = existingKbRows.filter((r) => !nextIds.has(r.doc_id)).map((r) => r.doc_id);
+
+  const upsertStmt = db.prepare(`
+    INSERT INTO docs (doc_id, kind, rel_path, title, date, body, mtime_ms, size_bytes, source_group, meta_json, is_private, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    ON CONFLICT(doc_id) DO UPDATE SET
+      kind = excluded.kind,
+      rel_path = excluded.rel_path,
+      title = excluded.title,
+      date = excluded.date,
+      body = excluded.body,
+      mtime_ms = excluded.mtime_ms,
+      size_bytes = excluded.size_bytes,
+      source_group = excluded.source_group,
+      meta_json = excluded.meta_json,
+      is_private = 0,
+      updated_at = excluded.updated_at
+  `);
+  const deleteStmt = db.prepare("DELETE FROM docs WHERE doc_id = ?");
+  const metaSetStmt = db.prepare(`
+    INSERT INTO sync_meta (key, value_text, mtime_ms, size_bytes)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value_text = excluded.value_text,
+      mtime_ms = excluded.mtime_ms,
+      size_bytes = excluded.size_bytes
+  `);
+
+  const nowTs = Date.now();
+  let synced = 0;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const id of deletes) {
+      deleteStmt.run(id);
+    }
+    for (const item of entries) {
+      const { frontmatterText, body } = stripFrontmatter(item.raw);
+      const fm = extractSimpleFrontmatterFields(frontmatterText);
+      const title = extractTitleFromMarkdown(body, item.fileName);
+      const date = extractDateFromText(item.fileName || item.relPath, fm.date || fm.period);
+      const searchableBody = fm.tags.length ? `${body}\n[标签: ${fm.tags.join(" ")}]` : body;
+      const metaObj = {
+        kbDir: item.kbDir,
+        kbHash: item.kbHash,
+        fileName: item.fileName,
+        absPath: item.absPath,
+      };
+      upsertStmt.run(
+        item.docId,
+        "kb",
+        item.relPath,
+        title,
+        date,
+        searchableBody,
+        item.mtimeMs,
+        item.sizeBytes,
+        item.group || "知识库",
+        JSON.stringify(metaObj),
+        nowTs
+      );
+      synced += 1;
+    }
+    metaSetStmt.run(`kb:${rootHash}`, String(realRoot || ""), nowTs, 0);
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw err;
+  }
+
+  return { synced, deleted: deletes.length };
 }
 
 /**
@@ -1060,8 +1176,10 @@ export async function searchAll({
   kbDirs = null,
   limit = 36,
   includeThreads = false,
+  excludePrivate = false,
   autoSync = false,
   workspaceDir,
+  platform = process.platform,
 } = {}) {
   const { db, workspaceDir: wsDir } = await openIndexDb(workspaceDir);
 
@@ -1073,7 +1191,7 @@ export async function searchAll({
     if (!hasInit && !hasDocs) {
       await syncWorkspaceIndex({ workspaceDir: wsDir, kbDirs, includeThreads });
     } else if (Array.isArray(kbDirs) && kbDirs.length) {
-      const authEntries = await normalizeAuthorizedKbDirs(kbDirs);
+      const authEntries = await normalizeAuthorizedKbDirs(kbDirs, platform);
       let missingKb = false;
       for (const a of authEntries) {
         if (!db.prepare("SELECT 1 FROM sync_meta WHERE key = ? LIMIT 1").get(`kb:${a.rootHash}`)) {
@@ -1100,7 +1218,7 @@ export async function searchAll({
     ? kinds.split(",").map((k) => k.trim()).filter(Boolean)
     : null;
 
-  const authEntries = await normalizeAuthorizedKbDirs(kbDirs);
+  const authEntries = await normalizeAuthorizedKbDirs(kbDirs, platform);
   const authKbSet = new Set(authEntries.map((a) => a.key));
   const allowKb = authEntries.length > 0;
   const kbWhereOr = allowKb ? authEntries.map(() => "d.doc_id LIKE ? ESCAPE '\\'").join(" OR ") : "";
@@ -1147,6 +1265,9 @@ export async function searchAll({
     whereClauses.push("d.source_group = ?");
     params.push(String(sourceGroup));
   }
+  if (excludePrivate) {
+    whereClauses.push("COALESCE(d.is_private, 0) = 0");
+  }
 
   // SQL 层已完成授权 kbDir 前缀隔离，可直接精确 LIMIT
   const sqlLimit = effLimit;
@@ -1161,7 +1282,7 @@ export async function searchAll({
       ftsParams.push(pat, pat);
     }
     const sql = `
-      SELECT d.doc_id, d.kind, d.rel_path, d.title, d.date, d.body, d.source_group, d.meta_json, d.mtime_ms,
+      SELECT d.doc_id, d.kind, d.rel_path, d.title, d.date, d.body, d.source_group, d.meta_json, d.is_private, d.mtime_ms,
              bm25(docs_fts, 0.0, 0.0, 3.0, 1.0) AS score
       FROM docs_fts
       JOIN docs d ON d.rowid = docs_fts.rowid
@@ -1180,7 +1301,7 @@ export async function searchAll({
     }
     const firstPat = `%${escapeLikePattern(parsedTerms.likeTerms[0])}%`;
     const sql = `
-      SELECT d.doc_id, d.kind, d.rel_path, d.title, d.date, d.body, d.source_group, d.meta_json, d.mtime_ms,
+      SELECT d.doc_id, d.kind, d.rel_path, d.title, d.date, d.body, d.source_group, d.meta_json, d.is_private, d.mtime_ms,
              CASE WHEN d.title LIKE ? ESCAPE '\\' THEN -2.0 ELSE -1.0 END AS score
       FROM docs d
       WHERE ${likeWhere.join(" AND ")}
@@ -1193,8 +1314,10 @@ export async function searchAll({
   const results = [];
   for (const r of rows) {
     const meta = parseMetaJsonSafe(r.meta_json);
+    const isPriv = Boolean(r.is_private || meta.private);
+    if (excludePrivate && isPriv) continue;
     if (r.kind === "kb") {
-      const kbRoot = meta.kbDir ? (process.platform === "win32" ? String(meta.kbDir).toLowerCase() : String(meta.kbDir)) : "";
+      const kbRoot = meta.kbDir ? normalizeCacheKey(String(meta.kbDir), platform) : "";
       if (!allowKb || !kbRoot || !authKbSet.has(kbRoot)) continue;
     }
     results.push({
@@ -1204,6 +1327,7 @@ export async function searchAll({
       title: r.title,
       date: r.date,
       group: r.source_group,
+      private: isPriv,
       snippet: buildMatchSnippet(r.body, r.title, parsedTerms.allTerms),
       score: Number(r.score ?? 0),
       meta,

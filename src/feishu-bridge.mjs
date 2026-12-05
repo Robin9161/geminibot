@@ -6,7 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import { addTopicCard, getLocalDate, getLocalNow, getWorkspaceDir, listMdFiles, loadTopicCards } from "./drawer-store.mjs";
+import {
+  addTopicCard,
+  extractPrivateDiaryDates,
+  getLocalDate,
+  getLocalNow,
+  getPrivateDiaryRelPaths,
+  getWorkspaceDir,
+  listMdFiles,
+  loadTopicCards,
+  pickSafeRecentThreadMsg,
+} from "./drawer-store.mjs";
 import { atomicWriteJson } from "./lib/storage.mjs";
 import { syncToNas } from "./nas-sync.mjs";
 import { getFeishuPairPath, writeSecuredJsonFile } from "./secrets-store.mjs";
@@ -703,14 +713,17 @@ export function buildControlPanelCard(store, { notice = "" } = {}) {
   };
 }
 
-async function buildTodayBriefCard(store, threads = {}) {
+export async function buildTodayBriefCard(store, threads = {}, { workspaceDir = getWorkspaceDir() } = {}) {
   const today = getLocalDate();
-  const [diaries, reports, topics] = await Promise.all([
-    listMdFiles("diaries/entries", true).catch(() => []),
-    listMdFiles("topics/daily", true).catch(() => []),
-    loadTopicCards().catch(() => []),
+  const [diaries, reports, topics, privateSet] = await Promise.all([
+    listMdFiles("diaries/entries", true, { workspaceDir }).catch(() => []),
+    listMdFiles("topics/daily", true, { workspaceDir }).catch(() => []),
+    loadTopicCards({ workspaceDir }).catch(() => []),
+    getPrivateDiaryRelPaths(workspaceDir).catch(() => new Set()),
   ]);
-  const todayDiary = diaries.find((d) => d.date === today) || diaries[0];
+  const privateDates = extractPrivateDiaryDates(privateSet);
+  const publicDiaries = diaries.filter((d) => !d.private && !privateSet.has(d.relPath));
+  const todayDiary = publicDiaries.find((d) => d.date === today) || publicDiaries[0];
   const latestReport = reports.find((r) => r.date === today) || reports[0];
   const todoTopics = (topics || []).filter((c) => !["done", "published"].includes(c.status)).slice(0, 4);
 
@@ -728,8 +741,10 @@ async function buildTodayBriefCard(store, threads = {}) {
   const activeBots = getActiveBots(store);
   const recentReplies = activeBots
     .map((b) => {
-      const m = (threads[b.id] || []).slice(-1)[0];
-      return m?.text ? `- **${b.name}**：${String(m.text).replace(/\s+/g, " ").slice(0, 48)}` : "";
+      const { msg, hasHidden } = pickSafeRecentThreadMsg(b, threads[b.id] || [], privateSet, privateDates);
+      if (msg?.text) return `- **${b.name}**：${String(msg.text).replace(/\s+/g, " ").slice(0, 48)}`;
+      if (hasHidden) return `- **${b.name}**：近期有未公开的私密记录`;
+      return "";
     })
     .filter(Boolean)
     .slice(0, 3);
@@ -1343,6 +1358,7 @@ export async function dispatchFeishuMessage({
     threads["feishu-master"] = threads["feishu-master"].slice(-80);
   }
   await persistThread?.("feishu-master");
+  await persistStore?.();
 
   const quickSwitchBots = ["选题师", "日记师", "反思师"]
     .map((n) => activeBots.find((b) => b.name === n))

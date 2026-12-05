@@ -1,7 +1,21 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { buildAgySpawnSpec, getAgyEnv, resolveAgyBin } from "./agy.mjs";
-import { getLocalDate } from "./time.mjs";
+import { detectModelPool } from "./quota-core.mjs";
+
+export {
+  checkDailyBudgetLimit,
+  DEFAULT_BACKGROUND_MODEL,
+  detectModelPool,
+  getEffectiveModelCatalog,
+  isLowTierModel,
+  LOW_TIER_MODELS,
+  recordModelUsage,
+  resolveBackgroundModel,
+  summarizeQuotaBreakdown,
+  syncBudgetPauseState,
+  VALID_TASK_TYPES,
+} from "./quota-core.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -122,14 +136,6 @@ function isPoolExhausted(weekly, fiveHour) {
   );
 }
 
-function detectModelPool(modelId) {
-  const s = String(modelId || "").toLowerCase();
-  if (s.includes("gemini")) return "gemini";
-  if (s.includes("claude")) return "claude";
-  if (/(?:gpt|openai|\bo[134](?:$|[-_]))/.test(s)) return "gpt";
-  return "other";
-}
-
 /**
  * 双池智能路由决策：
  * - 仅在 autoFallback 开启、quotaKnown === true 且快照未过期（< 180s）时才会自动切换；
@@ -208,44 +214,4 @@ export function resolveEffectiveModel({
   }
 
   return { modelId: requested, autoSwitched: false };
-}
-
-/**
- * 精确按模型族分类记录调用统计（gemini / claude / gpt / other）。
- */
-export function recordModelUsage({ store, bot, modelId } = {}) {
-  if (!store?.studio || !bot) return;
-  store.studio.modelRouting ||= {
-    autoFallback: true,
-    geminiThreshold: 20,
-    fallbackModel: "claude-sonnet-5-5-medium",
-    usageStats: {},
-  };
-  store.studio.modelRouting.usageStats ||= {};
-  const st = (store.studio.modelRouting.usageStats[bot.id] ||= {
-    botName: bot.name,
-    calls: 0,
-    geminiCalls: 0,
-    claudeCalls: 0,
-    gptCalls: 0,
-    otherCalls: 0,
-    lastModel: modelId || "",
-    lastUsed: "",
-  });
-
-  st.botName = bot.name;
-  st.calls = Number(st.calls || 0) + 1;
-  st.geminiCalls = Number(st.geminiCalls || 0);
-  st.claudeCalls = Number(st.claudeCalls || 0);
-  st.gptCalls = Number(st.gptCalls || 0);
-  st.otherCalls = Number(st.otherCalls || 0);
-
-  const pool = detectModelPool(modelId);
-  if (pool === "gemini") st.geminiCalls += 1;
-  else if (pool === "claude") st.claudeCalls += 1;
-  else if (pool === "gpt") st.gptCalls += 1;
-  else st.otherCalls += 1;
-
-  st.lastModel = modelId || "";
-  st.lastUsed = getLocalDate();
 }

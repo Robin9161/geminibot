@@ -712,6 +712,7 @@ export function renderCalendarView(state) {
                   <div style="width:100%;display:flex;justify-content:space-between;align-items:center;">
                     <span style="font-size:12px;font-weight:700;">${c.dayNum}</span>
                     <div style="display:flex;gap:4px;align-items:center;">
+                      ${dMeta?.private ? `<span style="font-size:10px;" title="🔒 私密（不送模型）">🔒</span>` : ""}
                       ${dMeta?.mood ? `<span style="font-size:10px;color:var(--accent);font-weight:700;">${dMeta.mood}分</span>` : ""}
                       ${hasUnread ? `<span style="width:7px;height:7px;border-radius:99px;background:var(--accent);"></span>` : ""}
                     </div>
@@ -753,6 +754,12 @@ export function renderCalendarView(state) {
                         (n) => `<button type="button" class="gb-pill-btn ${dayDiary.mood === n ? "active" : ""}" style="height:25px;padding:0 9px;font-size:11px;" data-cal-mood="${n}" data-cal-mood-rel="${escapeHtml(dayDiary.relPath)}" data-cal-mood-cur="${dayDiary.mood ?? ""}" title="${escapeHtml(MOOD_LABELS[n])}">${n}</button>`
                       )
                       .join("")}
+                  </div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px dashed var(--bd);">
+                    <span style="font-size:11px;color:${dayDiary.private ? "#F59E0B" : "var(--fg-2)"};font-weight:${dayDiary.private ? "600" : "400"};">${dayDiary.private ? "🔒 私密（仅本地可读，不送模型）" : "🔓 可参与反思与摘要"}</span>
+                    <button type="button" id="btn-cal-toggle-private" class="gb-mini-btn" data-cal-private="${dayDiary.private ? "0" : "1"}" data-cal-private-rel="${escapeHtml(dayDiary.relPath)}">
+                      ${dayDiary.private ? "设为可参与反思摘要" : "🔒 仅本地私密（不送模型）"}
+                    </button>
                   </div>
                 </div>`
               : ""
@@ -962,9 +969,16 @@ export function bindCalendarView(ctx) {
     state.calDigestError = "";
     renderMain();
     try {
+      const metaByDate = state.calData?.diaryMetaByDate || {};
+      const isPrivateEntry = (x) => {
+        if (!x) return true;
+        if (x.private) return true;
+        const dm = metaByDate[x.date];
+        return Boolean(dm?.private && (!x.relPath || x.relPath === dm.relPath || x.kind === "diary"));
+      };
       const monthUnread = Object.values(state.calData?.days || {})
         .flat()
-        .filter((x) => x && x.unread === true)
+        .filter((x) => x && x.unread === true && !isPrivateEntry(x))
         .slice(0, 20);
       const reqArgs = monthUnread.length
         ? { action: "catchup_digest", items: monthUnread, rangeLabel: `${state.calMonth} 未读总结` }
@@ -975,9 +989,12 @@ export function bindCalendarView(ctx) {
         state.calDigestError = res.error || sc.error || "跨天总结生成失败";
         state.calDigest = null;
         showToast("⚠️ " + state.calDigestError);
-      } else if (sc.empty) {
+      } else if (sc.empty || sc.digest?.empty) {
         state.calDigestError = "";
-        state.calDigest = { empty: true, message: sc.message || "当前没有未读条目，无需生成补课总结" };
+        state.calDigest = {
+          empty: true,
+          message: sc.message || sc.digest?.message || "当前没有可公开汇总的未读条目",
+        };
         showToast(state.calDigest.message);
       } else if (!sc.digest) {
         state.calDigestError = "跨天总结生成失败";
@@ -1025,6 +1042,20 @@ export function bindCalendarView(ctx) {
       if (!res.ok) return;
       await loadCalendarData(ctx);
       showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除当天情绪自评");
+    });
+  });
+  host.querySelectorAll("[data-cal-private]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const nextPriv = b.dataset.calPrivate === "1";
+      const res = await callTool(
+        app,
+        "app_drawer",
+        { action: "set_diary_private", relPath: b.dataset.calPrivateRel, private: nextPriv },
+        { actionLabel: "更新日记私密状态", showToast }
+      );
+      if (!res.ok) return;
+      await loadCalendarData(ctx);
+      showToast(nextPriv ? "🔒 已设为仅本地私密（不送模型/摘要）" : "🔓 已设为可参与反思摘要");
     });
   });
   host.querySelectorAll("[data-dig-pin]").forEach((b) => {

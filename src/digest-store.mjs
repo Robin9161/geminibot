@@ -12,16 +12,12 @@ import {
 import { buildBudgetedPrompt, runAgyStream } from "./lib/agy.mjs";
 import { syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
+import { recordModelUsage, resolveBackgroundModel, syncBudgetPauseState } from "./lib/quota.mjs";
 import { atomicWriteText, withFileLock } from "./lib/storage.mjs";
 
 const log = createLogger("digest-store");
 
 export const DIGEST_LEVELS = ["daily", "weekly", "monthly", "yearly"];
-const LOW_TIER_MODELS = new Set([
-  "gemini-4-neon-low",
-  "gemini-4-carbon-low",
-  "claude-sonnet-5-5-low",
-]);
 
 const PERIOD_REGEX = {
   daily: /^\d{4}-\d{2}-\d{2}$/,
@@ -207,6 +203,7 @@ async function collectPeriodSources(level, period, workspaceDir) {
           const raw = await fs.readFile(fileAbs, "utf-8").catch(() => "");
           if (!raw.trim()) continue;
           const { frontmatter, body } = parseDiaryFrontmatter(raw);
+          if (frontmatter.private) continue;
           const dateStr =
             ent.name.match(/(\d{4}-\d{2}-\d{2})/)?.[1] ||
             (frontmatter.date && /^\d{4}-\d{2}-\d{2}$/.test(frontmatter.date) ? frontmatter.date : "");
@@ -331,12 +328,32 @@ export async function generatePeriodDigest({
   period = null,
   store = null,
   modelId = "gemini-4-neon-low",
+  isAuto = false,
   runAgyStreamFn = runAgyStream,
   workspaceDir = getWorkspaceDir(),
 } = {}) {
   const resolvedPeriod = period ? String(period).trim() : getDefaultDigestPeriod(String(level || "").trim().toLowerCase());
   const { level: validLevel, period: validPeriod, relPath } = resolveDigestRelPath(level, resolvedPeriod);
   const absPath = await safeResolveReal(relPath, workspaceDir);
+
+  const today = getLocalDate();
+  if (store) {
+    const budgetSync = syncBudgetPauseState(store, {
+      today,
+      isBackground: Boolean(isAuto),
+    });
+    if (!budgetSync.check.allowed) {
+      return {
+        ok: false,
+        skipped: true,
+        pausedByBudget: Boolean(budgetSync.paused),
+        reason: "BUDGET_LIMIT_REACHED",
+        level: validLevel,
+        period: validPeriod,
+        error: budgetSync.check.reason,
+      };
+    }
+  }
 
   const sourcesList = await collectPeriodSources(validLevel, validPeriod, workspaceDir);
   if (!sourcesList.length) {
@@ -351,8 +368,7 @@ export async function generatePeriodDigest({
   }
 
   // 严格强制低档模型，绝不悄悄升配高消耗模型
-  const requested = String(modelId || "").trim();
-  const enforcedModelId = LOW_TIER_MODELS.has(requested) ? requested : "gemini-4-neon-low";
+  const enforcedModelId = resolveBackgroundModel(store, modelId);
 
   const maxPerItem = validLevel === "yearly" ? 320 : validLevel === "monthly" ? 450 : 900;
   const untrustedSources = sourcesList
@@ -390,6 +406,16 @@ export async function generatePeriodDigest({
       modelId: enforcedModelId,
       cwd: sysCwd,
     });
+    if (store) {
+      recordModelUsage({
+        store,
+        bot: { id: "_system", name: "多级摘要" },
+        modelId: enforcedModelId,
+        taskType: "digest",
+        isBackground: true,
+        nowDate: today,
+      });
+    }
     if (res?.ok === false && !res?.response) {
       throw new Error(res.error || "摘要模型调用失败");
     }

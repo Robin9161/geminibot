@@ -62,7 +62,9 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   state.sections = d.sections || [];
   state.presets = d.presets || [];
   state.industryPacks = d.industryPacks || {};
+  if (Array.isArray(d.rolePacks)) state.rolePacks = d.rolePacks;
   state.models = d.models || [];
+  if (d.quotaSummary !== undefined) state.quotaSummary = d.quotaSummary;
   state.studio = d.studio || {};
   state.activeJobs = d.activeJobs || {};
   if (d.counts) state.counts = d.counts;

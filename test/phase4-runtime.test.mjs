@@ -1367,7 +1367,7 @@ setTimeout(() => {
         drawerKind: "topic",
         routine: { enabled: true, time: "10:00", kind: "morning_brief", lastRunDate: "" },
       };
-      const store = { studio: { vacationMode: false }, bots: [bot] };
+      const store = { studio: { vacationMode: false, briefFocus: "科技与产品动态" }, bots: [bot] };
       const activeJobs = new Map();
 
       const scheduler = createRoutineScheduler({
