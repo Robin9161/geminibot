@@ -131,7 +131,7 @@ function renderTodayDecisionTracker(state) {
                   const isRevOpen = state.todayReviewOpenId === d.id;
                   return `<div data-today-due-card="${escapeHtml(d.id)}" style="padding:11px 12px;border-radius:11px;background:var(--bg-1);border:1px solid ${isOverdue ? "rgba(239,68,68,0.4)" : "var(--bd)"};display:flex;flex-direction:column;gap:8px;">
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
-                      <div style="min-width:0;flex:1;">
+                      <div style="min-width:0;flex:1 1 200px;">
                         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                           <span class="gb-badge-sm">${escapeHtml(DEC_KIND_LABELS[d.kind] || d.kind)}</span>
                           <span style="font-weight:700;font-size:13px;">${escapeHtml(d.title)}</span>

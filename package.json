@@ -1,7 +1,7 @@
 {
   "name": "geminibot-studio",
-  "version": "6.0.0-dev",
-  "description": "Multi-role AI personal studio with local Markdown workspace, Living Persona Atlas, Co-Writing Canvas, Feishu Master Orchestrator, and NAS mirror backup.",
+  "version": "6.0.0",
+  "description": "Local-first multi-role AI companion inside Antigravity using your built-in quota: reflective journaling, SQLite FTS5 long-term memory, decision calibration, Feishu remote bot, and NAS backup.",
   "private": false,
   "type": "module",
   "license": "MIT",
