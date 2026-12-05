@@ -82,21 +82,14 @@ for (const file of jsFiles) {
   }
 }
 
-// e) 禁止 process.env.HOME
-// TODO(Phase 4): 完成跨平台路径解析改造后，移除 persona-store.mjs 中的 process.env.HOME 基线豁免。
-const ENV_HOME_BASELINE = new Map([["src/persona-store.mjs", 1]]);
+// e) 禁止 process.env.HOME（全仓零容忍，必须使用 os.homedir()）
 for (const file of jsFiles) {
   const rel = toPosixRel(file);
   if (rel === "scripts/lint.mjs") continue;
   const content = fs.readFileSync(file, "utf-8");
   const matches = content.match(/\bprocess\.env\.HOME\b/g) || [];
   if (!matches.length) continue;
-  const allowed = ENV_HOME_BASELINE.get(rel);
-  if (allowed === undefined) {
-    errors.push(`[跨平台规范] ${rel} 禁止使用 process.env.HOME，请使用 os.homedir()（共 ${matches.length} 处）`);
-  } else if (matches.length > allowed) {
-    errors.push(`[跨平台规范] ${rel} 中 process.env.HOME 数量 (${matches.length}) 超出 Phase 4 前基线 (${allowed})`);
-  }
+  errors.push(`[跨平台规范] ${rel} 禁止使用 process.env.HOME，请使用 os.homedir()（共 ${matches.length} 处）`);
 }
 
 // f) Phase 2 数据可靠性规范：禁止 src/ 中在 storage.mjs 之外直接使用裸 fs.rename / renameSync 或绕过 withFileLock 直接引入 proper-lockfile

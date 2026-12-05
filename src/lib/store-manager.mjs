@@ -22,6 +22,7 @@ import {
   rotateBackups,
   withFileLock,
 } from "./storage.mjs";
+import { isValidTimezone, setConfiguredTimezone } from "./time.mjs";
 
 const log = createLogger("store-manager");
 
@@ -109,7 +110,7 @@ export function createStarterStore({
           "你是用户的专属「日记师」。擅长在完整保留用户原话质感的前提下，按「整理版」和「原话记录」双栏沉淀每日思考，严格区分已发生事实、猜测与计划。",
         styleSamples: [],
         kbDirs: [],
-        craftMemories: [],
+        memories: [],
         updatedAt: now,
         lastPreview: "随时把零碎想法发给我，我会帮你原文留档并提炼要点。",
       },
@@ -129,7 +130,7 @@ export function createStarterStore({
           "你是用户的专属「选题师」。擅长联网核验一手动态、结合用户审美边界提出反常识或高价值切入点，并协助录入选题看板。",
         styleSamples: [],
         kbDirs: [],
-        craftMemories: [],
+        memories: [],
         updatedAt: now,
         lastPreview: "有新灵感或想调研的主题，随时丢给我帮你拆解。",
       },
@@ -149,7 +150,7 @@ export function createStarterStore({
           "你是用户的专属「反思师」。只陪用户做客观事实拆解、暴露隐含假设与盲区，不催进度、不灌鸡汤、不评判人格。",
         styleSamples: [],
         kbDirs: [],
-        craftMemories: [],
+        memories: [],
         updatedAt: now,
         lastPreview: "遇到拿不准的决定或卡点，我们一起把变量摊开来看。",
       },
@@ -169,7 +170,7 @@ export function createStarterStore({
           "你是用户的专属「写作助手」。擅长把散落的选题和手记组织成有钩子、有依据、去 AI 腔的成稿，并配合协同画布局部精修。",
         styleSamples: [],
         kbDirs: [],
-        craftMemories: [],
+        memories: [],
         updatedAt: now,
         lastPreview: "定好选题后交给我，我们直接在协同画布上一起磨稿。",
       },
@@ -273,6 +274,14 @@ export function createStoreManager({
     store.groups ||= [];
     store.sections ||= [];
     store.studio ||= {};
+    const loadedTz = typeof store.studio.timezone === "string" ? store.studio.timezone.trim() : "";
+    if (loadedTz && isValidTimezone(loadedTz)) {
+      store.studio.timezone = loadedTz;
+      setConfiguredTimezone(loadedTz);
+    } else {
+      delete store.studio.timezone;
+      setConfiguredTimezone("");
+    }
     store.studio.feishu = { ...defaultFeishuConfig, ...(store.studio.feishu || {}) };
     delete store.studio.feishu.appSecret;
     store.studio.nasBackup = { ...defaultNasConfig, ...(store.studio.nasBackup || {}) };
@@ -314,6 +323,15 @@ export function createStoreManager({
         const disk = await readJsonStrictFn(storePath, { validate: isStoreShape });
         lastStoreMtime = st.mtimeMs;
         lastStoreSize = st.size;
+        store.studio ||= {};
+        const diskTz = typeof disk?.studio?.timezone === "string" ? disk.studio.timezone.trim() : "";
+        if (diskTz && isValidTimezone(diskTz)) {
+          store.studio.timezone = diskTz;
+          setConfiguredTimezone(diskTz);
+        } else {
+          delete store.studio.timezone;
+          setConfiguredTimezone("");
+        }
         if (disk?.studio?.feishu) {
           store.studio ||= {};
           store.studio.feishu = { ...defaultFeishuConfig, ...disk.studio.feishu };

@@ -1,15 +1,18 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import { addTopicCard, getBeijingDate, getBeijingNow, getWorkspaceDir, listMdFiles, loadTopicCards, WORKSPACE_DIR } from "./drawer-store.mjs";
+import { addTopicCard, getLocalDate, getLocalNow, getWorkspaceDir, listMdFiles, loadTopicCards } from "./drawer-store.mjs";
 import { atomicWriteJson } from "./lib/storage.mjs";
 import { syncToNas } from "./nas-sync.mjs";
 import { getFeishuPairPath, writeSecuredJsonFile } from "./secrets-store.mjs";
 import { runBotDmTurn, runMasterOrchestratorTurn } from "./runner.mjs";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_FEISHU_CONFIG = {
   enabled: false,
@@ -219,11 +222,46 @@ function shouldSendRejectNotice(openId, nowFn = Date.now) {
 }
 
 const DAEMON_LABEL = "com.geminibot.feishu-daemon";
-const PLIST_PATH = path.join(os.homedir(), "Library/LaunchAgents", `${DAEMON_LABEL}.plist`);
-const DAEMON_BIN =
-  process.env.GEMINIBOT_DAEMON_BIN ||
-  path.join(os.homedir(), ".gemini/config/plugins/geminibot/bin/feishu-daemon.mjs");
-const getDaemonStatusPath = () => path.join(getWorkspaceDir(), "state/.daemon-status.json");
+export const WIN_DAEMON_TASK_NAME = "GeminiBotDaemon";
+
+/**
+ * 动态定位飞书后台守护进程入口：
+ * 优先级：GEMINIBOT_DAEMON_BIN -> ANTIGRAVITY_PLUGIN_DIR/bin/feishu-daemon.mjs -> 入口同级或 ../bin/feishu-daemon.mjs -> ~/.gemini/config/plugins/geminibot/bin/feishu-daemon.mjs
+ */
+export function resolveDaemonBin({
+  env = process.env,
+  existsSync = fsSync.existsSync,
+  homedir = os.homedir(),
+  entryDir = MODULE_DIR,
+} = {}) {
+  if (env?.GEMINIBOT_DAEMON_BIN && String(env.GEMINIBOT_DAEMON_BIN).trim()) {
+    return String(env.GEMINIBOT_DAEMON_BIN).trim();
+  }
+  const pluginDir = env?.ANTIGRAVITY_PLUGIN_DIR && String(env.ANTIGRAVITY_PLUGIN_DIR).trim();
+  const candidates = [];
+  if (pluginDir) {
+    candidates.push(path.join(pluginDir, "bin", "feishu-daemon.mjs"));
+  }
+  candidates.push(
+    path.resolve(entryDir, "feishu-daemon.mjs"),
+    path.resolve(entryDir, "../bin/feishu-daemon.mjs"),
+    path.join(homedir, ".gemini", "config", "plugins", "geminibot", "bin", "feishu-daemon.mjs")
+  );
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+function getPlistPath(homedir = os.homedir()) {
+  return path.join(homedir, "Library", "LaunchAgents", `${DAEMON_LABEL}.plist`);
+}
+
+function getWinLaunchCmdPath(workspaceDir = getWorkspaceDir()) {
+  return path.join(workspaceDir, "state", "feishu-daemon-launch.cmd");
+}
+
+const getDaemonStatusPath = (workspaceDir = getWorkspaceDir()) => path.join(workspaceDir, "state", ".daemon-status.json");
 
 const bridge = {
   state: "disconnected",
@@ -245,11 +283,32 @@ function isPidAlive(pid) {
   }
 }
 
-export function getDaemonStatus() {
-  const installed = fsSync.existsSync(PLIST_PATH);
+export function getDaemonStatus({
+  platform = process.platform,
+  execFileSyncFn = execFileSync,
+  existsSync = fsSync.existsSync,
+  workspaceDir = getWorkspaceDir(),
+  homedir = os.homedir(),
+} = {}) {
+  let installed = false;
+  if (platform === "darwin") {
+    installed = existsSync(getPlistPath(homedir));
+  } else if (platform === "win32") {
+    try {
+      execFileSyncFn("schtasks", ["/Query", "/TN", WIN_DAEMON_TASK_NAME], {
+        stdio: "pipe",
+        windowsHide: true,
+        timeout: 3000,
+      });
+      installed = true;
+    } catch {
+      installed = false;
+    }
+  }
+
   let statusObj = null;
   try {
-    statusObj = JSON.parse(fsSync.readFileSync(getDaemonStatusPath(), "utf-8"));
+    statusObj = JSON.parse(fsSync.readFileSync(getDaemonStatusPath(workspaceDir), "utf-8"));
   } catch {}
   const running = Boolean(statusObj?.pid && isPidAlive(statusObj.pid) && Date.now() - Number(statusObj.ts || 0) < 90_000);
   return {
@@ -264,7 +323,7 @@ export function getDaemonStatus() {
 }
 
 export async function writeDaemonHeartbeat({ feishuState, lastError = "" } = {}) {
-  const { date, hhmm } = getBeijingNow();
+  const { date, hhmm } = getLocalNow();
   const payload = {
     pid: process.pid,
     ts: Date.now(),
@@ -276,21 +335,73 @@ export async function writeDaemonHeartbeat({ feishuState, lastError = "" } = {})
   await atomicWriteJson(getDaemonStatusPath(), payload);
 }
 
-export async function installFeishuDaemon() {
-  if (process.platform !== "darwin") {
+export async function installFeishuDaemon({
+  platform = process.platform,
+  execFileSyncFn = execFileSync,
+  spawnFn = spawn,
+  workspaceDir = getWorkspaceDir(),
+  daemonBin = null,
+  nodeBin = process.execPath,
+  homedir = os.homedir(),
+  waitMs = 900,
+} = {}) {
+  const resolvedDaemonBin = daemonBin || resolveDaemonBin({ homedir });
+
+  if (platform === "win32") {
+    const launchCmdPath = getWinLaunchCmdPath(workspaceDir);
+    for (const p of [workspaceDir, nodeBin, resolvedDaemonBin, launchCmdPath]) {
+      if (/[\r\n"]/.test(String(p || ""))) {
+        throw new Error("Windows 守护脚本路径不能包含引号或换行符");
+      }
+    }
+    const escBatch = (v) => String(v).replace(/%/g, "%%");
+    await fs.mkdir(path.dirname(launchCmdPath), { recursive: true });
+    const cmdContent = [
+      "@echo off",
+      "chcp 65001 >nul",
+      `set "GEMINIBOT_WORKSPACE=${escBatch(workspaceDir)}"`,
+      `"${escBatch(nodeBin)}" "${escBatch(resolvedDaemonBin)}"`,
+      "",
+    ].join("\r\n");
+    await fs.writeFile(launchCmdPath, cmdContent, "utf-8");
+
+    const trArg = /[\s&()^%;,!<>|]/.test(launchCmdPath) ? `"${launchCmdPath}"` : launchCmdPath;
+    execFileSyncFn(
+      "schtasks",
+      ["/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_DAEMON_TASK_NAME, "/TR", trArg],
+      { stdio: "pipe", windowsHide: true, timeout: 5000 }
+    );
+
+    const child = spawnFn(nodeBin, [resolvedDaemonBin], {
+      cwd: workspaceDir,
+      env: { ...process.env, GEMINIBOT_WORKSPACE: workspaceDir },
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    child?.unref?.();
+
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    return getDaemonStatus({ platform, execFileSyncFn, workspaceDir, homedir });
+  }
+
+  if (platform !== "darwin") {
     return {
       installed: false,
       running: false,
       unsupported: true,
-      message: "开机常驻 LaunchAgent 仅支持 macOS；Linux / Windows 请用 pm2 或后台进程运行 bin/feishu-daemon.mjs。",
+      message: "开机自启服务仅自动支持 macOS (LaunchAgent) 与 Windows (计划任务)；Linux 等系统请使用 systemd --user 或 pm2 运行 bin/feishu-daemon.mjs。",
     };
   }
+
+  const plistPath = getPlistPath(homedir);
   const uid = process.getuid();
-  await fs.mkdir(path.dirname(PLIST_PATH), { recursive: true });
-  const nodeBin = process.execPath;
+  await fs.mkdir(path.dirname(plistPath), { recursive: true });
   const pathEnv = [
-    path.dirname(process.execPath),
-    path.join(os.homedir(), ".local/bin"),
+    path.dirname(nodeBin),
+    path.join(homedir, ".local/bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",
@@ -308,35 +419,67 @@ export async function installFeishuDaemon() {
   <key>ProgramArguments</key>
   <array>
     <string>${nodeBin}</string>
-    <string>${DAEMON_BIN}</string>
+    <string>${resolvedDaemonBin}</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>WorkingDirectory</key><string>${WORKSPACE_DIR}</string>
+  <key>WorkingDirectory</key><string>${workspaceDir}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>${pathEnv}</string>
-    <key>GEMINIBOT_WORKSPACE</key><string>${WORKSPACE_DIR}</string>
+    <key>GEMINIBOT_WORKSPACE</key><string>${workspaceDir}</string>
   </dict>
   <key>StandardOutPath</key><string>${logOut}</string>
   <key>StandardErrorPath</key><string>${logErr}</string>
 </dict>
 </plist>
 `;
-  await fs.writeFile(PLIST_PATH, plist, "utf-8");
-  try { execFileSync("/bin/launchctl", ["bootout", `gui/${uid}`, PLIST_PATH], { stdio: "ignore" }); } catch {}
-  execFileSync("/bin/launchctl", ["bootstrap", `gui/${uid}`, PLIST_PATH], { stdio: "pipe" });
-  await new Promise((r) => setTimeout(r, 900));
-  return getDaemonStatus();
+  await fs.writeFile(plistPath, plist, "utf-8");
+  try { execFileSyncFn("/bin/launchctl", ["bootout", `gui/${uid}`, plistPath], { stdio: "ignore" }); } catch {}
+  execFileSyncFn("/bin/launchctl", ["bootstrap", `gui/${uid}`, plistPath], { stdio: "pipe" });
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  return getDaemonStatus({ platform, execFileSyncFn, workspaceDir, homedir });
 }
 
-export async function uninstallFeishuDaemon() {
-  if (process.platform !== "darwin") return getDaemonStatus();
+export async function uninstallFeishuDaemon({
+  platform = process.platform,
+  execFileSyncFn = execFileSync,
+  workspaceDir = getWorkspaceDir(),
+  homedir = os.homedir(),
+} = {}) {
+  const statusPath = getDaemonStatusPath(workspaceDir);
+
+  if (platform === "win32") {
+    try {
+      execFileSyncFn("schtasks", ["/Delete", "/F", "/TN", WIN_DAEMON_TASK_NAME], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 4000,
+      });
+    } catch {}
+    try {
+      const statusObj = JSON.parse(fsSync.readFileSync(statusPath, "utf-8"));
+      if (statusObj?.pid && Number(statusObj.pid) !== process.pid && isPidAlive(statusObj.pid)) {
+        process.kill(Number(statusObj.pid), "SIGTERM");
+      }
+    } catch {}
+    await fs.unlink(getWinLaunchCmdPath(workspaceDir)).catch(() => {});
+    await fs.unlink(statusPath).catch(() => {});
+    return getDaemonStatus({ platform, execFileSyncFn, workspaceDir, homedir });
+  }
+
+  if (platform !== "darwin") {
+    return getDaemonStatus({ platform, execFileSyncFn, workspaceDir, homedir });
+  }
+
+  const plistPath = getPlistPath(homedir);
   const uid = process.getuid();
-  try { execFileSync("/bin/launchctl", ["bootout", `gui/${uid}`, PLIST_PATH], { stdio: "ignore" }); } catch {}
-  await fs.unlink(PLIST_PATH).catch(() => {});
-  await fs.unlink(getDaemonStatusPath()).catch(() => {});
-  return getDaemonStatus();
+  try { execFileSyncFn("/bin/launchctl", ["bootout", `gui/${uid}`, plistPath], { stdio: "ignore" }); } catch {}
+  await fs.unlink(plistPath).catch(() => {});
+  await fs.unlink(statusPath).catch(() => {});
+  return getDaemonStatus({ platform, execFileSyncFn, workspaceDir, homedir });
 }
 
 export function getFeishuStatus(cfg = {}, { ignoreDaemon = false } = {}) {
@@ -561,7 +704,7 @@ export function buildControlPanelCard(store, { notice = "" } = {}) {
 }
 
 async function buildTodayBriefCard(store, threads = {}) {
-  const today = getBeijingDate();
+  const today = getLocalDate();
   const [diaries, reports, topics] = await Promise.all([
     listMdFiles("diaries/entries", true).catch(() => []),
     listMdFiles("topics/daily", true).catch(() => []),
@@ -1090,6 +1233,7 @@ export async function dispatchFeishuMessage({
       getViewingThreadId,
       botId: targetBot.id,
       userText: promptText,
+      userMsgId: uMsg.id,
       effort: "low",
       attachments,
       isUntrustedInput: true,
@@ -1107,9 +1251,10 @@ export async function dispatchFeishuMessage({
   };
 
   // 2. Explicit @角色名
-  const atMatch = clean.match(/^@([^\s@，。！？,.:;]+)\s*([\s\S]*)/);
+  const atMatch = clean.match(/^@([^\s@，。！？,.:;：；、]+)\s*([\s\S]*)/);
   if (atMatch) {
-    const atBot = activeBots.find((b) => b.name === atMatch[1] || b.name.includes(atMatch[1]));
+    const sortedActive = [...activeBots].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+    const atBot = sortedActive.find((b) => b.name === atMatch[1] || atMatch[1].startsWith(b.name));
     if (atBot) {
       const bodyText = (atMatch[2] || "").trim();
       if (!bodyText) {
@@ -1335,7 +1480,7 @@ export function createFeishuEventHandlers({
           return;
         }
 
-        const { date, hhmm } = getBeijingNow(nowFn());
+        const { date, hhmm } = getLocalNow(nowFn());
         bridge.lastMessageAt = `${date} ${hhmm}`;
 
         // 3) 按发送者滑动窗口限流（默认每分钟 6 条）

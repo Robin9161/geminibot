@@ -8,7 +8,7 @@ import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
-import { getBeijingDate, getBeijingNow, getWorkspaceDir } from "./drawer-store.mjs";
+import { getLocalDate, getLocalNow, getWorkspaceDir } from "./drawer-store.mjs";
 import { createLogger } from "./lib/log.mjs";
 import {
   atomicWriteBuffer,
@@ -72,10 +72,10 @@ function getManifestPath(workspaceDir = getWorkspaceDir()) {
   return path.join(workspaceDir, "state/.nas-sync-manifest.json");
 }
 
-export function getIsoWeekLabel(dateStr = getBeijingDate()) {
+export function getIsoWeekLabel(dateStr = getLocalDate()) {
   const parts = String(dateStr || "").split("-").map(Number);
   if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-    return getIsoWeekLabel(getBeijingDate());
+    return getIsoWeekLabel(getLocalDate());
   }
   const [y, m, d] = parts;
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -526,7 +526,7 @@ function parseRsyncCount(stdout) {
   return count;
 }
 
-export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false, todayDate = getBeijingDate(), workspaceDir = getWorkspaceDir() } = {}) {
+export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false, todayDate = getLocalDate(), workspaceDir = getWorkspaceDir() } = {}) {
   const args = [
     "-az",
     "--backup",
@@ -868,7 +868,7 @@ async function putWebdavWithRetry(putUrl, buf, auth, { maxRetries = 3, baseDelay
 export async function syncToNas(cfg = {}) {
   const mode = cfg.mode || "webdav";
   const wsDir = getWorkspaceDir();
-  const { date: todayDate, hhmm } = getBeijingNow();
+  const { date: todayDate, hhmm } = getLocalNow();
   const nowStr = `${todayDate} ${hhmm}`;
   const weekLabel = getIsoWeekLabel(todayDate);
   const excludeThreads = Boolean(cfg.excludeThreads);

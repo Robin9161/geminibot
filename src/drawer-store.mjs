@@ -9,6 +9,9 @@ import os from "node:os";
 import path from "node:path";
 import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
+import { getLocalDate, getLocalDayOfWeek, getLocalNow, getLocalWeekday } from "./lib/time.mjs";
+
+export { getLocalNow, getLocalDate, getLocalWeekday, getLocalDayOfWeek };
 
 const log = createLogger("drawer-store");
 const DIARY_COMPILATION_REL = "diaries/日记总汇编.md";
@@ -162,18 +165,16 @@ export function wrapUntrusted(source, name, content) {
   return `<untrusted source="${safeSrc}" name="${safeName}">\n${escapeUntrustedText(content)}\n</untrusted>`;
 }
 
-export function getBeijingNow(tsMs = Date.now()) {
-  const iso = new Date(tsMs + 8 * 3600 * 1000).toISOString();
-  return { date: iso.slice(0, 10), hhmm: iso.slice(11, 16), yearMonth: iso.slice(0, 7) };
+export function getBeijingNow(tsMs = Date.now(), tz) {
+  return getLocalNow(tsMs, tz);
 }
 
-export function getBeijingDate(tsMs = Date.now()) {
-  return getBeijingNow(tsMs).date;
+export function getBeijingDate(tsMs = Date.now(), tz) {
+  return getLocalDate(tsMs, tz);
 }
 
 export function getBeijingWeekday(dateStr) {
-  const d = new Date(`${dateStr}T12:00:00Z`);
-  return "周" + ["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()];
+  return getLocalWeekday(dateStr);
 }
 
 function isStrictCalendarDate(dateStr) {
@@ -184,9 +185,9 @@ function isStrictCalendarDate(dateStr) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-export function normalizeValidDateStr(rawDate, fallbackDate = getBeijingDate()) {
+export function normalizeValidDateStr(rawDate, fallbackDate = getLocalDate()) {
   const fbRaw = typeof fallbackDate === "string" ? fallbackDate.trim().replace(/\//g, "-") : "";
-  const fb = isStrictCalendarDate(fbRaw) ? fbRaw : getBeijingDate();
+  const fb = isStrictCalendarDate(fbRaw) ? fbRaw : getLocalDate();
   const trimmed = String(rawDate ?? "").trim();
   if (!trimmed) {
     log.warn("日期字符串为空，已回退有效日期", { rawDate, fallback: fb });
@@ -300,7 +301,7 @@ export function serializeDiaryFrontmatter(meta = {}) {
   const tags = [...new Set((Array.isArray(meta.tags) ? meta.tags : []).map((t) => String(t || "").trim()).filter(Boolean))];
   const sources = [...new Set((Array.isArray(meta.sources) ? meta.sources : []).map((s) => String(s || "").trim()).filter(Boolean))];
   const rawDate = String(meta.date || "").trim().replace(/\//g, "-");
-  const dateStr = isStrictCalendarDate(rawDate) ? rawDate : getBeijingDate();
+  const dateStr = isStrictCalendarDate(rawDate) ? rawDate : getLocalDate();
   const moodNum = Number(meta.mood);
   const moodVal = meta.mood !== null && meta.mood !== undefined && Number.isInteger(moodNum) && moodNum >= 1 && moodNum <= 5 ? moodNum : null;
   const isPriv = Boolean(meta.private);
@@ -362,7 +363,7 @@ export async function setDiaryMood({ relPath = null, date = null, mood = null } 
       ? parsed.frontmatter.tags
       : parseInlineBodyTags(body);
     const nextFm = {
-      date: parsed.frontmatter.date || fallbackDate || getBeijingDate(),
+      date: parsed.frontmatter.date || fallbackDate || getLocalDate(),
       tags: existingTags,
       mood: normalizedMood,
       private: Boolean(parsed.frontmatter.private),
@@ -489,7 +490,7 @@ export async function addTopicCard({ title, category = "1分钟思考口播", no
     linkedCanvasId: "",
     linkedArtifactId: "",
     metrics: null,
-    createdAt: getBeijingDate(),
+    createdAt: getLocalDate(),
   };
   await mutateTopicCards((cards) => {
     cards.unshift(item);
@@ -522,28 +523,67 @@ export async function updateTopicCard(topicId, patch = {}) {
   });
 }
 
-/* ---------- Craft Memories Normalization (#8) ---------- */
+/* ---------- Craft Memories Normalization (#8 & Phase 4) ---------- */
+export function appendCraftMemory(bot, text, { source = "chat", status = "active", limit = 40 } = {}) {
+  if (!bot || typeof bot !== "object") return null;
+  const cleanText = String(text ?? "").trim().slice(0, 500);
+  if (!cleanText) return null;
+
+  bot.memories = Array.isArray(bot.memories) ? bot.memories : [];
+  const exists = bot.memories.some((x) => (typeof x === "string" ? x.trim() : String(x?.text || "").trim()) === cleanText);
+  if (exists) return null;
+
+  const entry = {
+    id: `cm-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+    text: cleanText,
+    createdAt: getLocalDate(),
+    source: String(source || "chat").trim().slice(0, 40) || "chat",
+    status: status === "inactive" || status === "archived" ? status : "active",
+  };
+
+  bot.memories.push(entry);
+  const maxLimit = Math.max(1, Number(limit || 40));
+  if (bot.memories.length > maxLimit) {
+    bot.memories = bot.memories.slice(bot.memories.length - maxLimit);
+  }
+  return entry;
+}
+
 export function normalizeCraftMemories(memories = []) {
-  const today = getBeijingDate();
-  return (Array.isArray(memories) ? memories : []).map((m, idx) => {
-    if (typeof m === "string") {
-      return { id: `cm-${idx}`, text: m, createdAt: "", expiresAt: null, expired: false, kind: "long" };
-    }
-    const expiresAt = m?.expiresAt || null;
-    return {
-      id: m?.id || `cm-${idx}`,
-      text: String(m?.text || "").trim(),
-      createdAt: m?.createdAt || "",
-      expiresAt,
-      expired: Boolean(expiresAt && expiresAt < today),
-      kind: expiresAt ? "short" : m?.kind || "long",
-    };
-  }).filter((m) => m.text);
+  const today = getLocalDate();
+  return (Array.isArray(memories) ? memories : [])
+    .map((m, idx) => {
+      if (typeof m === "string") {
+        return {
+          id: `cm-${idx}`,
+          text: m,
+          createdAt: "",
+          expiresAt: null,
+          expired: false,
+          kind: "long",
+          source: "legacy",
+          status: "active",
+        };
+      }
+      const expiresAt = m?.expiresAt || null;
+      const st = m?.status === "inactive" || m?.status === "archived" ? m.status : "active";
+      return {
+        id: m?.id || `cm-${idx}`,
+        text: String(m?.text || "").trim(),
+        createdAt: m?.createdAt || "",
+        expiresAt,
+        expired: Boolean(expiresAt && expiresAt < today),
+        kind: expiresAt ? "short" : m?.kind || "long",
+        source: m?.source || "chat",
+        status: st,
+      };
+    })
+    .filter((m) => m.text);
 }
 
 export function formatActiveCraftMemories(memories = []) {
   return normalizeCraftMemories(memories)
-    .filter((m) => !m.expired)
+    .filter((m) => !m.expired && m.status === "active")
     .map((m) => m.text);
 }
 
@@ -556,7 +596,7 @@ export async function saveAttachment({ name = "file.bin", mime = "application/oc
 
   const sha8 = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 8);
   const safeName = path.basename(String(name || "attachment")).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, "_").slice(0, 64) || "file";
-  const ym = getBeijingNow().yearMonth;
+  const ym = getLocalNow().yearMonth;
   const relPath = `attachments/${ym}/${sha8}-${safeName}`;
   const absPath = await safeResolveReal(relPath);
   await fs.mkdir(path.dirname(absPath), { recursive: true });
@@ -900,7 +940,7 @@ export function getTimelineDir(workspaceDir = getWorkspaceDir()) {
 }
 
 export function getTimelineMonthPath(yearMonth, workspaceDir = getWorkspaceDir()) {
-  const ym = /^\d{4}-\d{2}$/.test(String(yearMonth || "")) ? String(yearMonth) : getBeijingNow().yearMonth;
+  const ym = /^\d{4}-\d{2}$/.test(String(yearMonth || "")) ? String(yearMonth) : getLocalNow().yearMonth;
   return path.join(getTimelineDir(workspaceDir), `${ym}.json`);
 }
 
@@ -921,7 +961,7 @@ function unwrapTimeline(raw) {
 
 function extractYearMonth(dateStr) {
   const s = String(dateStr || "").trim();
-  return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : getBeijingNow().yearMonth;
+  return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : getLocalNow().yearMonth;
 }
 
 function sortTimelineDesc(list) {
@@ -1040,7 +1080,7 @@ export async function saveTimeline(items, { workspaceDir = getWorkspaceDir() } =
 }
 
 export async function appendTimelineEntry(entry, { workspaceDir = getWorkspaceDir() } = {}) {
-  const { date, hhmm } = getBeijingNow();
+  const { date, hhmm } = getLocalNow();
   const norm = {
     id: entry.id || `tl-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
     date: entry.date || date,
@@ -1075,7 +1115,7 @@ export async function appendTimelineEntry(entry, { workspaceDir = getWorkspaceDi
 
 export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
   const [all, diaries] = await Promise.all([loadTimeline(), listMdFiles("diaries/entries", true)]);
-  const ym = yearMonth || getBeijingNow().yearMonth;
+  const ym = yearMonth || getLocalNow().yearMonth;
   const monthsSet = new Set(all.map((x) => String(x.date || "").slice(0, 7)).filter(Boolean));
   for (const d of diaries) {
     if (d.date && /^\d{4}-\d{2}/.test(d.date)) monthsSet.add(d.date.slice(0, 7));
@@ -1207,7 +1247,7 @@ export async function addArtifact({ title, category = "成稿沉淀", content = 
     sourceRoleId,
     sourceRoleName,
     sourceThreadId,
-    createdAt: getBeijingDate(),
+    createdAt: getLocalDate(),
     ts: Date.now(),
   };
   return withFileLock(artPath, async () => {
@@ -1618,7 +1658,7 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
       const attrs = unmaskCode(m[1] || "");
       const body = unmaskCode(m[2] || "").trim();
       const dateMatch = attrs.match(/date\s*=\s*"([^"]*)"/i);
-      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getBeijingDate()) : getBeijingDate();
+      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getLocalDate()) : getLocalDate();
       const rawTagList = (attrs.match(/tags\s*=\s*"([^"]+)"/i)?.[1] || "日常记录")
         .split(/[,，·\s]+/)
         .map((t) => t.trim())
@@ -1627,7 +1667,7 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
       const tags = tagList.map((t) => `\`${t}\``).join(" · ");
       const relPath = `diaries/entries/${dt}.md`;
       const fp = safeResolve(relPath);
-      const wd = getBeijingWeekday(dt);
+      const wd = getLocalWeekday(dt);
       const verbatim = String(rawUserInput || "").trim().replace(/\n/g, "\n> ");
       const incomingSources = Array.isArray(ctx.sources) ? ctx.sources : [];
       await withFileLock(fp, async () => {
@@ -1706,7 +1746,7 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
     for (const m of [...cleanText.matchAll(dailyRe)]) {
       const attrs = unmaskCode(m[1] || "");
       const dateMatch = attrs.match(/date\s*=\s*"([^"]*)"/i);
-      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getBeijingDate()) : getBeijingDate();
+      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getLocalDate()) : getLocalDate();
       const body = unmaskCode(m[2] || "").trim();
       const relPath = `topics/daily/热点日报-${dt}.md`;
       const fp = safeResolve(relPath);

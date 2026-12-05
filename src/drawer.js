@@ -1,5 +1,6 @@
 import { bindRemoteImageButtons, escapeHtml, renderMd } from "./ui/markdown.js";
 import { icon } from "./icons.js";
+import { getLocalDate, isValidTimezone } from "./lib/time.mjs";
 
 export { escapeHtml };
 
@@ -220,7 +221,8 @@ export function renderDrawerInner(state, activeBot) {
           .join("")
       : `<div style="text-align:center;color:var(--fg-2);padding:26px;">暂无成品沉淀<br/><span style="font-size:11px;">在任意对话气泡或流水线成稿点「存成品」即可收入</span></div>`;
   } else if (tab === "memories") {
-    const todayIso = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const tz = state.studio?.timezone && isValidTimezone(state.studio.timezone) ? state.studio.timezone : undefined;
+    const todayIso = getLocalDate(Date.now(), tz);
     const mems = activeBot?.memories || [];
     const pendingMems = activeBot?.pendingMemories || [];
     subBar = `<div style="font-size:11.5px;color:var(--fg-2);">「${escapeHtml(activeBot?.name || "当前角色")}」职能专属记忆（只记录本职责口味与合作默契）：</div>
@@ -456,8 +458,17 @@ export function bindDrawerDOM({ app, state, activeBot, renderDrawerDOM, dispatch
     let item = memIn.value.trim();
     if (expVal !== "long") {
       const days = Number(expVal);
-      const expDate = new Date(Date.now() + 8 * 3600 * 1000 + days * 86400 * 1000).toISOString().slice(0, 10);
-      item = { id: `cm-${Date.now()}`, text: item, expiresAt: expDate, kind: "short" };
+      const tz = state.studio?.timezone && isValidTimezone(state.studio.timezone) ? state.studio.timezone : undefined;
+      const expDate = getLocalDate(Date.now() + days * 86400 * 1000, tz);
+      item = {
+        id: `cm-${Date.now()}`,
+        text: item,
+        createdAt: getLocalDate(Date.now(), tz),
+        expiresAt: expDate,
+        kind: "short",
+        source: "drawer",
+        status: "active",
+      };
     }
     const next = [...(activeBot.memories || []), item];
     await app.callServerTool({ name: "app_manage_bot", arguments: { action: "update_memories", botId: activeBot.id, data: { memories: next } } });

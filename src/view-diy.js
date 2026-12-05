@@ -1,5 +1,19 @@
 import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
+
+const TIMEZONE_PRESETS = [
+  ["", "跟随系统时区"],
+  ["Asia/Shanghai", "Asia/Shanghai (UTC+8 中国标准时间)"],
+  ["Asia/Tokyo", "Asia/Tokyo (UTC+9 日本标准时间)"],
+  ["Asia/Singapore", "Asia/Singapore (UTC+8 新加坡时间)"],
+  ["Asia/Hong_Kong", "Asia/Hong_Kong (UTC+8 香港时间)"],
+  ["Europe/London", "Europe/London (伦敦时间)"],
+  ["Europe/Berlin", "Europe/Berlin (中欧时间)"],
+  ["America/New_York", "America/New_York (美东时间)"],
+  ["America/Los_Angeles", "America/Los_Angeles (美西时间)"],
+  ["UTC", "UTC (协调世界时)"],
+];
 
 const ACCENT_PRESETS = [
   ["#E87D3E", "rgba(232, 125, 62, 0.14)", "rgba(232, 125, 62, 0.36)", "琥珀暖橙"],
@@ -58,6 +72,29 @@ export function renderDiyView(state) {
                       </button>`
                     ).join("")}
                   </div>
+                </div>
+              </div>
+
+              <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                <div>
+                  <div class="gb-field-label" style="margin-bottom:2px;">工作室时区（定时任务、日志与时间线按此格式化）</div>
+                  <div style="font-size:11.5px;color:var(--fg-2);">当前宿主系统时区：<code>${escapeHtml(getSystemTimezone())}</code></div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <select id="diy-timezone" class="gb-input" style="width:270px;">
+                    ${(() => {
+                      const curTz = typeof studio.timezone === "string" && isValidTimezone(studio.timezone) ? studio.timezone.trim() : "";
+                      const hasPreset = TIMEZONE_PRESETS.some(([val]) => val === curTz);
+                      const opts = [...TIMEZONE_PRESETS];
+                      if (curTz && !hasPreset) opts.push([curTz, `${curTz} (自定义)`]);
+                      return opts
+                        .map(([val, lbl]) => {
+                          const label = val === "" ? `${lbl}（${getSystemTimezone()}）` : lbl;
+                          return `<option value="${escapeHtml(val)}" ${curTz === val ? "selected" : ""}>${escapeHtml(label)}</option>`;
+                        })
+                        .join("");
+                    })()}
+                  </select>
                 </div>
               </div>
 
@@ -162,7 +199,11 @@ export function renderDiyView(state) {
                     <button id="diy-refresh-usage" class="gb-mini-btn">${icon("refresh", 12)}<span>刷新额度</span></button>
                   </div>
                   ${
-                    usage?.ok
+                    usage?.ok && usage.mode === "local_counter" && !usage.quotaKnown
+                      ? `<div style="padding:12px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);color:var(--fg-2);font-size:12px;">
+                          <strong>本地计数模式：</strong>${escapeHtml(usage.note || "当前 CLI 未返回远端配额明细，以下仅展示本地调用统计。")}
+                        </div>`
+                      : usage?.ok
                       ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
                           <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
                             <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Gemini 4 额度</strong><span>本周剩余 ${usage.geminiWeekly ?? "--"}%</span></div>
@@ -172,10 +213,10 @@ export function renderDiyView(state) {
                           <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
                             <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Claude 5.5 额度</strong><span style="color:#10B981;">本周剩余 ${usage.claudeWeekly ?? "--"}%</span></div>
                             <div style="height:6px;border-radius:99px;background:var(--bg-3);overflow:hidden;"><div style="height:100%;width:${usage.claudeWeekly ?? 0}%;background:#10B981;"></div></div>
-                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">独立额度（适合写日记、改文章）</div>
+                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.claudeFiveHour ?? "--"}%（适合写日记、改文章）</div>
                           </div>
                         </div>`
-                      : `<div style="padding:12px;border-radius:10px;background:var(--bg-1);color:var(--fg-2);font-size:12px;">点右上角「刷新额度」查看当前可用余量。</div>`
+                      : `<div style="padding:12px;border-radius:10px;background:var(--bg-1);color:var(--fg-2);font-size:12px;">${usage?.error ? `读取配额失败：${escapeHtml(usage.error)}` : "点右上角「刷新额度」查看当前可用余量。"}</div>`
                   }
                 </div>
 
@@ -199,7 +240,7 @@ export function renderDiyView(state) {
                       ? `<div style="padding-top:8px;border-top:1px dashed var(--bd);">
                           <div class="gb-row-inline" style="font-size:11.5px;font-weight:600;color:var(--fg-2);margin-bottom:6px;">${icon("barChart", 13)}<span>各角色模型调用统计</span></div>
                           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                            ${stats.slice(0, 6).map((st) => `<span class="gb-badge-sm">${escapeHtml(st.botName)} · 共${st.calls}次 (G:${st.geminiCalls}/C:${st.claudeCalls})</span>`).join("")}
+                            ${stats.slice(0, 6).map((st) => `<span class="gb-badge-sm">${escapeHtml(st.botName)} · 共${st.calls || 0}次 (G:${st.geminiCalls || 0}/C:${st.claudeCalls || 0}${st.gptCalls ? `/GPT:${st.gptCalls}` : ""}${st.otherCalls ? `/他:${st.otherCalls}` : ""})</span>`).join("")}
                           </div>
                         </div>`
                       : ""
@@ -279,7 +320,7 @@ export function renderDiyView(state) {
 
                 <div style="padding:14px 16px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
                   <div>
-                    <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("cpu", 15)}<span>macOS 开机后台运行（LaunchAgent）</span></div>
+                    <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("cpu", 15)}<span>开机自动驻留后台服务（macOS LaunchAgent / Windows 计划任务）</span></div>
                     <div style="font-size:12px;color:var(--fg-2);margin-top:3px;">开启后，关掉 Antigravity 也能收发手机飞书消息和定时备份到 NAS（当前：${dm.running ? `● 运行中 PID ${dm.pid}` : dm.installed ? "○ 已安装等待启动" : "未开启"}）。</div>
                   </div>
                   <div style="display:flex;gap:8px;">
@@ -364,7 +405,7 @@ export function renderDiyView(state) {
                       </div>`
                     : mode === "mount"
                     ? `<div style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
-                        <div><span class="gb-field-label">目标路径（访达 SMB 挂载如 <code>/Volumes/Home/GeminiBot</code>，或「绿联云」客户端同步文件夹）</span><input id="nas-mp" class="gb-input" value="${escapeHtml(nc.mountPath || "")}" placeholder="/Volumes/Home/GeminiBot" /></div>
+                        <div><span class="gb-field-label">目标路径（macOS SMB 如 <code>/Volumes/Home/GeminiBot</code>，Windows 映射盘如 <code>Z:\\GeminiBot</code>，或「绿联云」同步文件夹）</span><input id="nas-mp" class="gb-input" value="${escapeHtml(nc.mountPath || "")}" placeholder="/Volumes/Home/GeminiBot 或 Z:\\GeminiBot" /></div>
                         ${nasEnv.mountedVolumes?.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11px;align-items:center;"><span style="color:var(--fg-3);">检测到当前已挂载：</span>${nasEnv.mountedVolumes.map((v) => `<button type="button" class="gb-mini-btn" data-pick-vol="${escapeHtml(v)}/GeminiBot">${escapeHtml(v)}</button>`).join("")}</div>` : ""}
                       </div>`
                     : `<div style="display:grid;grid-template-columns:1.3fr 1fr 0.6fr 1.2fr;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
@@ -458,6 +499,20 @@ export function bindDiyView(ctx) {
     });
   });
 
+  host.querySelector("#diy-timezone")?.addEventListener("change", async (e) => {
+    const res = await app.callServerTool({
+      name: "app_studio_config",
+      arguments: { action: "update_studio", data: { timezone: e.target.value } },
+    });
+    if (res.structuredContent?.ok === false) {
+      showToast(`⚠️ ${res.structuredContent.message || "时区设置无效"}`);
+      return;
+    }
+    await refreshBootstrap();
+    renderAll();
+    showToast(e.target.value ? `✓ 已切换时区为 ${e.target.value}` : "✓ 已恢复为跟随系统时区");
+  });
+
   host.querySelectorAll("[data-apply-pack]").forEach((b) => {
     b.addEventListener("click", async () => {
       await app.callServerTool({ name: "app_studio_config", arguments: { action: "apply_industry_pack", packId: b.dataset.applyPack } });
@@ -513,10 +568,10 @@ export function bindDiyView(ctx) {
   });
 
   host.querySelector("#diy-refresh-usage")?.addEventListener("click", async () => {
-    const r = await app.callServerTool({ name: "app_studio_config", arguments: { action: "get_usage" } });
+    const r = await app.callServerTool({ name: "app_studio_config", arguments: { action: "get_usage", force: true } });
     state.quotaUsage = r.structuredContent;
     renderMain();
-    showToast("✓ 已刷新双池配额");
+    showToast(r.structuredContent?.mode === "local_counter" ? "✓ 已切换为本地计数模式" : "✓ 已刷新双池配额");
   });
 
   host.querySelector("#diy-fb-th")?.addEventListener("input", (e) => {
