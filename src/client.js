@@ -23,7 +23,7 @@ import { sendText as composerSendText } from "./ui/composer.js";
 import { bindGlobalShortcuts, mountShell, openCanvasDocFlow, openDrawer, renderDrawerHost, renderMainView } from "./ui/shell.js";
 import { renderSidebarDOM } from "./ui/sidebar.js";
 import { createInitialState, setThreadDraft } from "./ui/state.js";
-import { loadAtlasData } from "./view-atlas.js";
+import { loadAtlasData, loadAtlasDecisionsData } from "./view-atlas.js";
 import { loadCalendarData } from "./view-calendar.js";
 
 const app = new App({ name: "GeminiBot Studio", version: APP_VERSION }, {});
@@ -136,7 +136,13 @@ function setView(v) {
   }
   renderAll();
   if (v === "calendar") void loadCalendarData({ app, state, renderMain });
-  else if (v === "atlas") void loadAtlasData({ app, state, renderMain });
+  else if (v === "atlas") {
+    void loadAtlasData({ app, state, renderMain }).then(() => {
+      if (!state.decisionsOverview && !state.decisionsError && state.view === "atlas") {
+        void loadAtlasDecisionsData({ app, state, renderMain });
+      }
+    });
+  }
 }
 
 async function openCanvasDoc(opts = {}) {

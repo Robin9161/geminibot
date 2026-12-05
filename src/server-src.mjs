@@ -72,6 +72,7 @@ import {
   compareMonthsInsights,
   computeAtlasEvolution,
   computeMonthlyInsights,
+  detectMonthlyRecurringBlockers,
   generateAtlasProposal,
   generateMonthlyNarrative,
   getOnThisDayMemories,
@@ -81,6 +82,17 @@ import {
   saveAtlasSnapshot,
   savePersonaAtlas,
 } from "./persona-store.mjs";
+import {
+  checkAndPushDecisionReminders,
+  computeCalibrationMetrics,
+  computeCommitmentStats,
+  computeWordsVsActions,
+  createDecisionRecord,
+  getDecisionRecord,
+  getDueReviewItems,
+  listDecisionRecords,
+  reviewDecisionRecord,
+} from "./decision-store.mjs";
 import { generatePeriodDigest, listDigests, readDigest } from "./digest-store.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { INDUSTRY_PACKS, MODEL_CATALOG, PRESET_TEMPLATES } from "./presets.mjs";
@@ -144,6 +156,60 @@ function syncRefs() {
   threads = storeMgr.getThreads();
   secrets = storeMgr.getSecrets();
   setConfiguredTimezone(store?.studio?.timezone);
+}
+
+async function buildDecisionSummary() {
+  const records = await listDecisionRecords();
+  const calibration = computeCalibrationMetrics(records);
+  const commitmentStats = computeCommitmentStats(records);
+  const due = getDueReviewItems(records);
+  return {
+    totalCount: records.length,
+    dueCount: due.dueItems.length,
+    eveCount: due.commitmentEveItems.length,
+    upcomingCount: due.upcomingItems.length,
+    dueItems: due.dueItems,
+    commitmentEveItems: due.commitmentEveItems,
+    upcomingItems: due.upcomingItems,
+    calibration,
+    commitmentStats,
+  };
+}
+
+async function buildDecisionsOverviewPayload({ months = 2 } = {}) {
+  const [records, atlas, topics] = await Promise.all([
+    listDecisionRecords(),
+    loadPersonaAtlas(store).catch(() => null),
+    loadTopicCards().catch(() => []),
+  ]);
+  const calibration = computeCalibrationMetrics(records);
+  const commitmentStats = computeCommitmentStats(records);
+  const due = getDueReviewItems(records);
+  const wordsVsActions = await computeWordsVsActions({
+    atlas,
+    records,
+    topics,
+    userProfile: store?.studio?.userProfile || null,
+    months,
+  });
+  return {
+    records,
+    calibration,
+    commitmentStats,
+    due,
+    wordsVsActions,
+    decisionSummary: {
+      totalCount: records.length,
+      dueCount: due.dueItems.length,
+      eveCount: due.commitmentEveItems.length,
+      upcomingCount: due.upcomingItems.length,
+      dueItems: due.dueItems,
+      commitmentEveItems: due.commitmentEveItems,
+      upcomingItems: due.upcomingItems,
+      calibration,
+      commitmentStats,
+    },
+  };
 }
 
 async function buildHealthReport({ forceRefreshUsage = false } = {}) {
@@ -238,9 +304,18 @@ async function processServerInbox() {
 async function ensureServerLeaseAndInbox() {
   if (storeMgr.isRecoveryMode()) return;
   await writeServerHeartbeat().catch((err) => log.warn("写入 server 状态失败", { error: err }));
-  await acquireWriterLease({ owner: "server", pid: process.pid }).catch((err) =>
-    log.warn("获取 server 写入租约失败", { error: err })
-  );
+  const leaseRes = await acquireWriterLease({ owner: "server", pid: process.pid }).catch((err) => {
+    log.warn("获取 server 写入租约失败", { error: err });
+    return { ok: false, error: err?.message || "LEASE_ERROR" };
+  });
+  if (!leaseRes?.ok) {
+    log.warn("未能持有 server 写入租约，跳过本轮 inbox 消费", {
+      reason: leaseRes?.reason || null,
+      holder: leaseRes?.lease?.owner || null,
+      error: leaseRes?.error || "LEASE_BUSY",
+    });
+    return;
+  }
   await processServerInbox();
 }
 
@@ -409,11 +484,39 @@ setInterval(() => {
 // Weekly Sunday auto-reflection for Living Self-Atlas & Lightweight NAS mirror scheduler
 let lastNasAutoCheckMs = 0;
 let lastSundayCheckDate = "";
+let decisionReminderBusy = false;
 setInterval(async () => {
   if (storeMgr.isRecoveryMode()) return;
   const checkNowMs = Date.now();
   const { date, hhmm } = getLocalNow(checkNowMs);
   const localDay = getLocalDayOfWeek(checkNowMs);
+
+  if (!decisionReminderBusy && store.studio?.feishu?.enabled && !store.studio?.vacationMode) {
+    decisionReminderBusy = true;
+    try {
+      const leaseRes = await acquireWriterLease({ owner: "server", pid: process.pid }).catch((err) => {
+        log.warn("检查决策/承诺到期提醒前获取写入租约异常", { error: err });
+        return { ok: false, error: err?.message || "LEASE_ERROR" };
+      });
+      if (leaseRes?.ok) {
+        await checkAndPushDecisionReminders({
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+          today: date,
+        });
+      } else {
+        log.warn("未持有 server 写入租约，跳过本轮决策/承诺提醒推送", {
+          reason: leaseRes?.reason || null,
+          holder: leaseRes?.lease?.owner || null,
+        });
+      }
+    } catch (err) {
+      log.warn("决策/承诺到期提醒推送检查异常", { error: err });
+    } finally {
+      decisionReminderBusy = false;
+    }
+  }
   if (!store.studio?.vacationMode && localDay === 0 && hhmm >= "20:00" && lastSundayCheckDate !== date) {
     lastSundayCheckDate = date;
     try {
@@ -534,7 +637,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!storeMgr.isRecoveryMode()) {
       await syncExternalStoreChanges({ includeThreads: false });
     }
-    const [idx, canvasDocs, atlas, onThisDay] = await Promise.all([
+    const [idx, canvasDocs, atlas, onThisDay, decisionSummary] = await Promise.all([
       getDrawerIndex().catch((err) => {
         log.warn("读取抽屉索引失败", { error: err });
         return { counts: {}, topics: [], docs: [] };
@@ -550,6 +653,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       getOnThisDayMemories().catch((err) => {
         log.warn("读取历史记忆回响失败", { error: err });
         return [];
+      }),
+      buildDecisionSummary().catch((err) => {
+        log.warn("读取复盘账本摘要失败", { error: err });
+        return null;
       }),
     ]);
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
@@ -568,6 +675,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       unreadTimelineCount: idx.counts?.unreadTimeline || 0,
       pendingAtlasCount: atlas?.pendingProposal?.changes?.length || 0,
       onThisDay,
+      decisionSummary,
       feishuStatus,
       daemonStatus: getDaemonStatus(),
       nasInfo,
@@ -775,6 +883,54 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       await persistStore();
       return ok({ ok: true, entry, memories: b.memories });
+    }
+    if (action === "confirm_decision" || action === "dismiss_decision") {
+      assertWritableMode();
+      let list = threads[threadId];
+      if (!Array.isArray(list) || !list.some((x) => x && x.id === msgId)) {
+        const loaded = await readThread(threadId, { limit: 300 }).catch(() => ({ messages: [] }));
+        if (Array.isArray(loaded.messages) && loaded.messages.length) {
+          threads[threadId] = loaded.messages;
+          list = loaded.messages;
+        }
+      }
+      const msg = (list || []).find((x) => x && x.id === msgId);
+      const pendingList = Array.isArray(msg?.pendingDecisions) ? msg.pendingDecisions : [];
+      const pd = pendingList.find((d) => d && d.id === args.decisionId);
+      if (!msg || !pd) {
+        return ok({ ok: false, error: "DECISION_NOT_FOUND", message: "未找到对应的待确认决策/承诺卡片" });
+      }
+      if (action === "dismiss_decision") {
+        pd.status = "dismissed";
+        await patchThreadMessage(threadId, msgId, { pendingDecisions: msg.pendingDecisions });
+        return ok({ ok: true, pendingDecision: pd, msg });
+      }
+      if (pd.status === "confirmed") {
+        const existingRec = await getDecisionRecord(pd.decisionRecordId || pd.relPath).catch(() => null);
+        return ok({ ok: true, alreadyConfirmed: true, record: existingRec, pendingDecision: pd, msg });
+      }
+      try {
+        const record = await createDecisionRecord({
+          kind: args.kind || pd.kind || "decision",
+          title: args.title || pd.title,
+          confidencePct: args.confidencePct !== undefined && args.confidencePct !== null ? args.confidencePct : pd.confidencePct,
+          reviewAt: args.reviewAt || pd.reviewAt,
+          body: args.rationale !== undefined && args.rationale !== null ? args.rationale : pd.rationale || "",
+          sourceThreadId: threadId,
+          sourceMsgId: msgId,
+        });
+        pd.status = "confirmed";
+        pd.relPath = record.relPath;
+        pd.decisionRecordId = record.id;
+        pd.kind = record.kind;
+        pd.title = record.title;
+        pd.confidencePct = record.confidencePct;
+        pd.reviewAt = record.reviewAt;
+        await patchThreadMessage(threadId, msgId, { pendingDecisions: msg.pendingDecisions });
+        return ok({ ok: true, record, pendingDecision: pd, msg });
+      } catch (err) {
+        return ok({ ok: false, error: "INVALID_DECISION_INPUT", message: err?.message || "记入复盘账本失败" });
+      }
     }
   }
 
@@ -1295,8 +1451,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const { action } = args;
     if (!["get", "snapshots"].includes(action)) assertWritableMode();
     if (action === "get") {
-      const [atlas, snapshots] = await Promise.all([loadPersonaAtlas(store), listAtlasSnapshots()]);
-      return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
+      const [atlas, snapshots, decOverview] = await Promise.all([
+        loadPersonaAtlas(store),
+        listAtlasSnapshots(),
+        buildDecisionsOverviewPayload({ months: 2 }).catch(() => null),
+      ]);
+      return ok({
+        ok: true,
+        atlas,
+        snapshots,
+        evolution: computeAtlasEvolution(snapshots),
+        ...(decOverview ? { decisionsOverview: decOverview } : {}),
+      });
     }
     if (action === "snapshots") {
       const snapshots = await listAtlasSnapshots();
@@ -1310,6 +1476,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "propose") {
       const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
       return ok(propRes);
+    }
+    if (action === "detect_patterns") {
+      const patRes = await detectMonthlyRecurringBlockers({
+        store,
+        threads,
+        yearMonth: args.yearMonth || getLocalNow().yearMonth,
+        minCount: args.minCount ?? 3,
+      });
+      const snapshots = await listAtlasSnapshots();
+      return ok({ ...patRes, snapshots, evolution: computeAtlasEvolution(snapshots) });
     }
     if (action === "apply") {
       const atlas = await applyAtlasProposal(store, args);
@@ -1386,6 +1562,53 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (action === "on_this_day") {
       return ok({ ok: true, onThisDay: await getOnThisDayMemories({ baseDate: date || getLocalDate() }) });
+    }
+    if (action === "decisions_overview") {
+      return ok({ ok: true, ...(await buildDecisionsOverviewPayload({ months: args.months ?? 2 })) });
+    }
+    if (action === "words_vs_actions") {
+      const [atlas, topics] = await Promise.all([
+        loadPersonaAtlas(store).catch(() => null),
+        loadTopicCards().catch(() => []),
+      ]);
+      const wordsVsActions = await computeWordsVsActions({
+        atlas,
+        topics,
+        userProfile: store?.studio?.userProfile || null,
+        months: args.months ?? 2,
+      });
+      return ok({ ok: true, wordsVsActions });
+    }
+    if (action === "decision_create") {
+      assertWritableMode();
+      try {
+        const record = await createDecisionRecord({
+          kind: args.kind || "decision",
+          title: args.title,
+          confidencePct: args.confidencePct,
+          reviewAt: args.reviewAt,
+          body: args.body ?? args.rationale ?? "",
+          tags: args.tags || [],
+        });
+        return ok({ ok: true, record, ...(await buildDecisionsOverviewPayload({ months: args.months ?? 2 })) });
+      } catch (err) {
+        return ok({ ok: false, error: "INVALID_DECISION_INPUT", message: err?.message || "创建复盘记录失败" });
+      }
+    }
+    if (action === "decision_review") {
+      assertWritableMode();
+      try {
+        const record = await reviewDecisionRecord(args.decisionId || args.relPath, {
+          ...(args.status !== undefined && args.status !== null ? { status: args.status } : {}),
+          ...(args.outcome !== undefined ? { outcome: args.outcome } : {}),
+          ...(args.outcomeNote !== undefined && args.outcomeNote !== null ? { outcomeNote: args.outcomeNote } : {}),
+          ...(args.deviationNote !== undefined && args.deviationNote !== null ? { deviationNote: args.deviationNote } : {}),
+          ...(args.reviewedAt !== undefined && args.reviewedAt !== null ? { reviewedAt: args.reviewedAt } : {}),
+        });
+        return ok({ ok: true, record, ...(await buildDecisionsOverviewPayload({ months: args.months ?? 2 })) });
+      } catch (err) {
+        return ok({ ok: false, error: "DECISION_REVIEW_FAILED", message: err?.message || "复盘更新失败" });
+      }
     }
     const insights = await computeMonthlyInsights({ yearMonth, store });
     if (action === "narrative") {

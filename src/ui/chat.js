@@ -29,6 +29,11 @@ function buildCommittedSig(state) {
     const m = msgs[i];
     const sBot = m.botId ? botById(state, m.botId) : null;
     const pmCount = Array.isArray(sBot?.pendingMemories) ? sBot.pendingMemories.length : 0;
+    const decSig = Array.isArray(m.pendingDecisions)
+      ? m.pendingDecisions
+          .map((d) => `${d?.id || ""}:${d?.status || "pending"}:${d?.confidencePct ?? ""}:${d?.reviewAt || ""}:${d?.relPath || ""}`)
+          .join(",")
+      : "";
     parts.push(
       [
         m.id || i,
@@ -41,6 +46,7 @@ function buildCommittedSig(state) {
         state.expandedMagIds?.has(m.id) ? "E" : "",
         state.altComparingIds?.has(m.id) ? "C" : "",
         pmCount,
+        decSig,
         i >= msgs.length - 2 ? "R" : "",
       ].join(":")
     );
@@ -623,6 +629,50 @@ export function renderMessagesDOM(ctx) {
                   </div>`;
                 })
                 .join("")}
+              ${(Array.isArray(m.pendingDecisions) ? m.pendingDecisions : [])
+                .map((pd) => {
+                  if (!pd || typeof pd !== "object") return "";
+                  const decKindLabels = { decision: "决策", prediction: "预测", commitment: "承诺" };
+                  const kBadge = decKindLabels[pd.kind] || "决策";
+                  const did = pd.id || "";
+                  if (pd.status === "confirmed") {
+                    return `<div class="gb-decision-card confirmed" data-dec-card="${escapeHtml(did)}">
+                      <div class="gb-decision-head">
+                        <span class="gb-badge-sm" style="color:#10B981;border-color:rgba(16,185,129,0.4);">✅ 已记入复盘账本 · ${escapeHtml(kBadge)}</span>
+                        <span style="font-size:11.5px;color:var(--fg-3);">置信 ${escapeHtml(String(pd.confidencePct ?? 70))}% · 复盘 ${escapeHtml(pd.reviewAt || "")}</span>
+                      </div>
+                      <div style="font-weight:600;font-size:13px;">${escapeHtml(pd.title || "")}</div>
+                      ${pd.relPath ? `<div><button type="button" class="gb-mini-btn" data-open-doc="${escapeHtml(pd.relPath)}">${icon("fileText", 12)}<span>查看账本原件</span></button></div>` : ""}
+                    </div>`;
+                  }
+                  if (pd.status === "dismissed") {
+                    return `<div class="gb-decision-card dismissed" data-dec-card="${escapeHtml(did)}">
+                      <span style="font-size:11.5px;color:var(--fg-3);">已忽略${escapeHtml(kBadge)}识别：${escapeHtml(pd.title || "")}</span>
+                    </div>`;
+                  }
+                  return `<div class="gb-decision-card" data-dec-card="${escapeHtml(did)}">
+                    <div class="gb-decision-head">
+                      <span class="gb-badge-sm" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);">${icon("compass", 11)}<span>识别到${escapeHtml(kBadge)} · 待确认</span></span>
+                    </div>
+                    <div style="font-weight:700;font-size:13px;line-height:1.45;">${escapeHtml(pd.title || "")}</div>
+                    ${pd.rationale ? `<div style="font-size:12px;color:var(--fg-2);line-height:1.5;">${escapeHtml(pd.rationale)}</div>` : ""}
+                    <div class="gb-decision-controls">
+                      <label class="gb-decision-field">
+                        <span>置信度</span>
+                        <input type="number" min="0" max="100" class="gb-input gb-dec-mini-in" data-dec-conf="${escapeHtml(did)}" value="${escapeHtml(String(pd.confidencePct ?? 70))}" aria-label="调整置信度百分比" />%
+                      </label>
+                      <label class="gb-decision-field">
+                        <span>拟定复盘日</span>
+                        <input type="date" class="gb-input gb-dec-mini-in" data-dec-date="${escapeHtml(did)}" value="${escapeHtml(pd.reviewAt || "")}" aria-label="调整复盘日期" />
+                      </label>
+                    </div>
+                    <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
+                      <button type="button" class="gb-btn gb-btn-primary" data-dec-confirm="${escapeHtml(did)}" data-dec-msg="${escapeHtml(m.id || "")}">✅ 确认记入复盘账本</button>
+                      <button type="button" class="gb-mini-btn" data-dec-dismiss="${escapeHtml(did)}" data-dec-msg="${escapeHtml(m.id || "")}">忽略</button>
+                    </div>
+                  </div>`;
+                })
+                .join("")}
             </div>
           </div>
         `;
@@ -863,11 +913,87 @@ export function renderMessagesDOM(ctx) {
         { actionLabel: act === "approve_memory" ? "确认记忆" : "忽略记忆", showToast }
       );
       if (!res.ok) return;
-      await refreshBootstrap();
+      await refreshBootstrap?.();
       renderHeaderDOM(ctx);
       renderMessagesDOM(ctx);
-      if (state.drawerOpen) ctx.renderDrawerDOM();
+      if (state.drawerOpen) ctx.renderDrawerDOM?.();
       showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+    })
+  );
+  inner.querySelectorAll("[data-dec-confirm]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const decisionId = b.dataset.decConfirm;
+      const msgId = b.dataset.decMsg;
+      const msg = msgs.find((x) => x && x.id === msgId);
+      const pd = (msg?.pendingDecisions || []).find((d) => d && d.id === decisionId);
+      if (!msg || !pd) return;
+      const cardEl = b.closest("[data-dec-card]");
+      const rawConf = cardEl?.querySelector("[data-dec-conf]")?.value;
+      const rawDate = cardEl?.querySelector("[data-dec-date]")?.value?.trim();
+      const confNum = rawConf !== undefined && rawConf !== "" ? Number(rawConf) : pd.confidencePct;
+      if (!Number.isFinite(confNum) || confNum < 0 || confNum > 100) {
+        return showToast("⚠️ 置信度需在 0–100 之间");
+      }
+      if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+        return showToast("⚠️ 复盘日期格式需为 YYYY-MM-DD");
+      }
+      b.disabled = true;
+      try {
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          {
+            action: "confirm_decision",
+            threadId: state.activeThreadId,
+            msgId,
+            decisionId,
+            confidencePct: Math.round(confNum),
+            reviewAt: rawDate || pd.reviewAt,
+          },
+          { actionLabel: "确认记入复盘账本", showToast }
+        );
+        if (!res.ok) return;
+        const sc = res.data || {};
+        pd.status = "confirmed";
+        if (sc.record?.relPath) pd.relPath = sc.record.relPath;
+        if (sc.record?.id) pd.decisionRecordId = sc.record.id;
+        pd.confidencePct = sc.record?.confidencePct ?? Math.round(confNum);
+        pd.reviewAt = sc.record?.reviewAt || rawDate || pd.reviewAt;
+        await Promise.all([refreshBootstrap?.(), refreshDrawerIndex?.()]);
+        renderMessagesDOM(ctx);
+        showToast("✅ 已记入复盘账本");
+      } finally {
+        if (b.isConnected) b.disabled = false;
+      }
+    })
+  );
+  inner.querySelectorAll("[data-dec-dismiss]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const decisionId = b.dataset.decDismiss;
+      const msgId = b.dataset.decMsg;
+      const msg = msgs.find((x) => x && x.id === msgId);
+      const pd = (msg?.pendingDecisions || []).find((d) => d && d.id === decisionId);
+      if (!msg || !pd) return;
+      b.disabled = true;
+      try {
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          {
+            action: "dismiss_decision",
+            threadId: state.activeThreadId,
+            msgId,
+            decisionId,
+          },
+          { actionLabel: "忽略复盘卡片", showToast }
+        );
+        if (!res.ok) return;
+        pd.status = "dismissed";
+        renderMessagesDOM(ctx);
+        showToast("已忽略该条识别卡片");
+      } finally {
+        if (b.isConnected) b.disabled = false;
+      }
     })
   );
   bindLinksAndImages(inner, app, state);

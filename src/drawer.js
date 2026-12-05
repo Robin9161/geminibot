@@ -82,10 +82,10 @@ export async function openDrawer(
         showToast?.(`⚠️ ${state.drawerDocError}`);
       } else {
         const doc = res.data || {};
-        const isDigestDoc = String(target || "").toLowerCase().startsWith("digests/");
-        state.drawerText = isDigestDoc ? stripLeadingFrontmatter(doc.text || "") : doc.text || "";
+        const isReadOnlySystemDoc = /^(digests|reviews\/decisions)\//i.test(String(target || ""));
+        state.drawerText = isReadOnlySystemDoc ? stripLeadingFrontmatter(doc.text || "") : doc.text || "";
         state.drawerParsedDiary = doc.parsedDiary || null;
-        state.drawerReadOnly = Boolean(doc.readOnly || isDigestDoc);
+        state.drawerReadOnly = Boolean(doc.readOnly || isReadOnlySystemDoc);
         state.drawerEditing = false;
         state.drawerDocError = "";
       }
@@ -310,7 +310,7 @@ export function renderDrawerInner(state, activeBot) {
         retryId: "btn-drawer-retry",
       });
     } else if (state.drawerText) {
-      const displayText = String(state.drawerRelPath || "").toLowerCase().startsWith("digests/")
+      const displayText = /^(digests|reviews\/decisions)\//i.test(String(state.drawerRelPath || ""))
         ? stripLeadingFrontmatter(state.drawerText)
         : state.drawerText;
       bodyHtml = renderMdCached(`drawer:${state.drawerRelPath || "brief"}`, displayText, globalThis.window, {
