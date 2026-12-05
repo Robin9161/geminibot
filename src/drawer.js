@@ -1,13 +1,7 @@
-import { marked } from "marked";
+import { bindRemoteImageButtons, escapeHtml, renderMd } from "./ui/markdown.js";
 import { icon } from "./icons.js";
 
-export function escapeHtml(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+export { escapeHtml };
 
 function normTab(t) {
   if (t === "diaries") return "records";
@@ -102,13 +96,13 @@ export function renderDrawerInner(state, activeBot) {
       bodyHtml = `<textarea id="gb-d-editor" class="gb-input" style="height:calc(100vh - 210px);font-family:monospace;">${escapeHtml(state.drawerText)}</textarea>`;
     } else if (hasDual && state.diaryViewMode === "verbatim") {
       const pd = state.drawerParsedDiary;
-      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)} · 语音/文字原话</h1>${marked.parse(pd.verbatim)}</div>`;
+      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)} · 语音/文字原话</h1>${renderMd(pd.verbatim)}</div>`;
     } else if (hasDual) {
       const pd = state.drawerParsedDiary;
       const tagPills = (pd.tags || []).map((t) => `<span class="gb-badge-sm">#${escapeHtml(t)}</span>`).join(" ");
-      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)}</h1><div style="margin-bottom:10px;">${tagPills}</div>${marked.parse(pd.polished)}</div>`;
+      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)}</h1><div style="margin-bottom:10px;">${tagPills}</div>${renderMd(pd.polished)}</div>`;
     } else {
-      bodyHtml = marked.parse(state.drawerText || "");
+      bodyHtml = renderMd(state.drawerText || "");
     }
   } else if (tab === "board") {
     const showDone = Boolean(state.showDoneTopics);
@@ -182,7 +176,7 @@ export function renderDrawerInner(state, activeBot) {
     subBar = `<div class="gb-timeline-strip">
       ${chips.map((d) => `<button class="gb-day-chip ${d.relPath === state.drawerRelPath ? "active" : ""}" data-drel="${escapeHtml(d.relPath)}">${escapeHtml(d.date ? d.date.slice(5) : d.fileName.slice(0, 10))}</button>`).join("")}
     </div>`;
-    bodyHtml = marked.parse(state.drawerText || "_选择一期简报查看_");
+    bodyHtml = renderMd(state.drawerText || "_选择一期简报查看_");
   } else if (tab === "artifacts") {
     const arts = idx.artifacts || [];
     subBar = `<div style="font-size:11.5px;color:var(--fg-2);">对话或流水线点「存成品」的定稿，独立沉淀于此方便随时取用。</div>`;
@@ -208,6 +202,7 @@ export function renderDrawerInner(state, activeBot) {
   } else if (tab === "memories") {
     const todayIso = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
     const mems = activeBot?.memories || [];
+    const pendingMems = activeBot?.pendingMemories || [];
     subBar = `<div style="font-size:11.5px;color:var(--fg-2);">「${escapeHtml(activeBot?.name || "当前角色")}」职能专属记忆（只记录本职责口味与合作默契）：</div>
       <div style="display:flex;gap:5px;">
         <input id="gb-new-mem-in" class="gb-input" style="padding:5px 9px;font-size:12px;flex:1;" placeholder="+ 新增职能偏好（回车保存）…" />
@@ -217,7 +212,26 @@ export function renderDrawerInner(state, activeBot) {
           <option value="30">30天阶段</option>
         </select>
       </div>`;
-    bodyHtml = mems.length
+    const pendingHtml = pendingMems.length
+      ? `<div style="margin-bottom:12px;padding:9px;border-radius:10px;border:1px dashed var(--accent);background:var(--accent-soft);">
+          <div style="font-size:11.5px;font-weight:700;color:var(--accent);margin-bottom:6px;">⚠️ 待确认记忆（${pendingMems.length} 条 · 含外部参考资料需确认后写入）</div>
+          ${pendingMems
+            .map((pm) => {
+              const isObj = typeof pm === "object" && pm !== null;
+              const pid = isObj ? pm.id || "" : "";
+              const ptxt = isObj ? pm.text || "" : String(pm || "");
+              return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;background:var(--bg-2);border:1px solid var(--bd);margin-bottom:5px;font-size:12px;">
+                <span style="min-width:0;word-break:break-word;">${escapeHtml(ptxt)}</span>
+                <div style="display:flex;gap:4px;flex-shrink:0;">
+                  <button class="gb-mini-btn" data-d-pm-act="approve_memory" data-d-pm-id="${escapeHtml(pid)}" data-d-pm-text="${escapeHtml(ptxt)}" style="color:#10B981;">✓ 确认</button>
+                  <button class="gb-mini-btn" data-d-pm-act="reject_memory" data-d-pm-id="${escapeHtml(pid)}" data-d-pm-text="${escapeHtml(ptxt)}">× 忽略</button>
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+    const memListHtml = mems.length
       ? mems
           .map((m, idxM) => {
             const isObj = typeof m === "object" && m !== null;
@@ -227,13 +241,16 @@ export function renderDrawerInner(state, activeBot) {
             return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:9px;background:var(--bg-2);border:1px solid var(--bd);margin-bottom:6px;font-size:12px;${isExp ? "opacity:0.48;" : ""}">
               <div style="min-width:0;">
                 <div class="gb-row-inline">${icon("brain", 12)}<span>${escapeHtml(txt)}</span></div>
-                ${exp ? `<div style="font-size:10px;color:${isExp ? "#EF4444" : "var(--fg-3)"};margin-top:2px;">${isExp ? `已于 ${exp} 自动失效` : `有效期至 ${exp}`}</div>` : ""}
+                ${exp ? `<div style="font-size:10px;color:${isExp ? "#EF4444" : "var(--fg-3)"};margin-top:2px;">${isExp ? `已于 ${escapeHtml(exp)} 自动失效` : `有效期至 ${escapeHtml(exp)}`}</div>` : ""}
               </div>
               <button class="gb-mini-btn" data-mem-del="${idxM}">${icon("x", 12)}</button>
             </div>`;
           })
           .join("")
-      : `<div style="text-align:center;color:var(--fg-2);padding:24px;">暂无职能记忆，在消息上点赞/踩或在此补充即可</div>`;
+      : !pendingMems.length
+      ? `<div style="text-align:center;color:var(--fg-2);padding:24px;">暂无职能记忆，在消息上点赞/踩或在此补充即可</div>`
+      : "";
+    bodyHtml = pendingHtml + memListHtml;
   }
 
   return `
@@ -244,7 +261,7 @@ export function renderDrawerInner(state, activeBot) {
           <button class="gb-seg-btn ${tab === "board" ? "active" : ""}" data-dtab="board">${icon("kanban", 13)}<span>看板</span></button>
           <button class="gb-seg-btn ${tab === "briefs" ? "active" : ""}" data-dtab="briefs">${icon("newspaper", 13)}<span>简报</span></button>
           <button class="gb-seg-btn ${tab === "artifacts" ? "active" : ""}" data-dtab="artifacts">${icon("star", 13)}<span>成品</span></button>
-          ${activeBot ? `<button class="gb-seg-btn ${tab === "memories" ? "active" : ""}" data-dtab="memories">${icon("brain", 13)}<span>${(activeBot.memories || []).length}</span></button>` : ""}
+          ${activeBot ? `<button class="gb-seg-btn ${tab === "memories" ? "active" : ""}" data-dtab="memories">${icon("brain", 13)}<span>${(activeBot.memories || []).length}${(activeBot.pendingMemories || []).length ? `+${activeBot.pendingMemories.length}` : ""}</span></button>` : ""}
         </div>
         <button id="btn-drawer-close" class="gb-icon-btn" title="关闭">${icon("x", 15)}</button>
       </div>
@@ -405,8 +422,25 @@ export function bindDrawerDOM({ app, state, activeBot, renderDrawerDOM, dispatch
     await refreshBootstrap();
     renderDrawerDOM();
   }));
+  host.querySelectorAll("[data-d-pm-act]").forEach((b) => b.addEventListener("click", async () => {
+    if (!activeBot) return;
+    const act = b.dataset.dPmAct;
+    await app.callServerTool({
+      name: "app_manage_bot",
+      arguments: {
+        action: act,
+        botId: activeBot.id,
+        memoryId: b.dataset.dPmId || undefined,
+        text: b.dataset.dPmText || undefined,
+      },
+    });
+    await refreshBootstrap();
+    renderDrawerDOM();
+    showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+  }));
   host.querySelectorAll("a").forEach((a) => a.addEventListener("click", (e) => {
     const href = a.getAttribute("href") || "";
     if (href.startsWith("http://") || href.startsWith("https://")) { e.preventDefault(); app.openLink({ url: href }).catch(() => {}); }
   }));
+  bindRemoteImageButtons(host);
 }

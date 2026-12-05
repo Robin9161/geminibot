@@ -1,9 +1,9 @@
 import { App, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { marked } from "marked";
 import { renderAvatarHtml } from "./avatars-data.js";
 import { bindDrawerDOM, escapeHtml, openDrawer, renderDrawerInner } from "./drawer.js";
 import { brandMark, icon } from "./icons.js";
 import { bindModalDOM, renderModal } from "./modals.js";
+import { bindRemoteImageButtons, renderMd, sanitizeHexColor, sanitizeImageSrc } from "./ui/markdown.js";
 import { bindAtlasView, loadAtlasData, renderAtlasView } from "./view-atlas.js";
 import { bindCalendarView, loadCalendarData, renderCalendarView } from "./view-calendar.js";
 import { bindCanvasPane, renderCanvasPane } from "./view-canvas.js";
@@ -117,7 +117,7 @@ function applyStudioTheme() {
   const skin = state.studio?.theme === "paper" ? "paper" : "graphite";
   root.setAttribute("data-skin", skin);
   root.classList.toggle("gb-privacy-mask", Boolean(state.privacyMode));
-  const acc = state.studio?.accent || "#E87D3E";
+  const acc = sanitizeHexColor(state.studio?.accent, "#E87D3E");
   const [soft, glow] = ACCENT_MAP[acc] || ["rgba(232,125,62,0.14)", "rgba(232,125,62,0.36)"];
   root.style.setProperty("--accent", acc);
   root.style.setProperty("--accent-soft", soft);
@@ -611,7 +611,7 @@ function renderHeaderDOM() {
                  ${ent.routine ? `<button id="btn-rt-quick" class="gb-routine-pill ${ent.routine.enabled ? "on" : ""}"><span class="gb-row-inline">${icon("clock", 12)}<span>${ent.routine.enabled ? escapeHtml(ent.routine.time) : "定时关"}</span></span></button>` : ""}`
           }
         </div>
-        <div class="gb-chat-desc">${state.activeIsGroup ? memberBots.map((m) => m.name).join(" · ") : escapeHtml(ent.tagline)}</div>
+        <div class="gb-chat-desc">${state.activeIsGroup ? memberBots.map((m) => escapeHtml(m.name)).join(" · ") : escapeHtml(ent.tagline)}</div>
       </div>
     </div>
     <div class="gb-chat-actions">
@@ -754,6 +754,15 @@ function renderMessagesDOM() {
     const sBot = m.botId ? botById(m.botId) : !state.activeIsGroup ? ent : null;
     const cards = Array.isArray(m.cards) ? m.cards : [];
     const memPills = Array.isArray(m.learnedMemories) ? m.learnedMemories : [];
+    const botPendingList = Array.isArray(sBot?.pendingMemories) ? sBot.pendingMemories : [];
+    const activePmIds = new Set(botPendingList.map((pm) => (typeof pm === "object" && pm ? pm.id : pm)));
+    const activePmTexts = new Set(botPendingList.map((pm) => (typeof pm === "object" && pm ? pm.text : pm)));
+    const pendingMemPills = (Array.isArray(m.pendingMemories) ? m.pendingMemories : []).filter((pm) => {
+      const pid = typeof pm === "object" && pm ? pm.id : pm;
+      const ptxt = typeof pm === "object" && pm ? pm.text : pm;
+      return activePmIds.has(pid) || activePmTexts.has(ptxt);
+    });
+    const targetPmBotId = m.botId || sBot?.id || (!state.activeIsGroup ? ent.id : "");
     const msgAtts = Array.isArray(m.attachments) ? m.attachments : [];
     const isMag = Boolean(m.magazine) && !state.expandedMagIds.has(m.id);
     const isTopicBot = (sBot?.drawerKind || ent.drawerKind) === "topic";
@@ -761,11 +770,12 @@ function renderMessagesDOM() {
 
     const attHtml = msgAtts.length
       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">${msgAtts
-          .map((a) =>
-            a.previewDataUrl
-              ? `<span class="gb-att-chip"><img src="${a.previewDataUrl}" alt="${escapeHtml(a.name)}" />${escapeHtml(a.name)}</span>`
-              : `<span class="gb-att-chip">${icon(a.kind === "url" ? "link" : "paperclip", 12)}<span>${escapeHtml(a.name)}</span></span>`
-          )
+          .map((a) => {
+            const safeAttUrl = sanitizeImageSrc(a.previewDataUrl);
+            return safeAttUrl
+              ? `<span class="gb-att-chip"><img src="${escapeHtml(safeAttUrl)}" alt="${escapeHtml(a.name)}" />${escapeHtml(a.name)}</span>`
+              : `<span class="gb-att-chip">${icon(a.kind === "url" ? "link" : "paperclip", 12)}<span>${escapeHtml(a.name)}</span></span>`;
+          })
           .join("")}</div>`
       : "";
 
@@ -782,7 +792,7 @@ function renderMessagesDOM() {
         </div>
       </div>`;
     } else {
-      contentBox = `<div class="gb-bubble ${m.isDeliverable ? "deliverable" : ""}">${attHtml}${marked.parse(m.text || "")}</div>`;
+      contentBox = `<div class="gb-bubble ${m.isDeliverable ? "deliverable" : ""}">${attHtml}${renderMd(m.text || "")}</div>`;
     }
 
     const altHtml = isComparing
@@ -793,7 +803,7 @@ function renderMessagesDOM() {
             <span class="gb-badge-sm" style="color:var(--accent);">${icon("brain", 12)}<span>对比版（${escapeHtml(m.altReply.modelId)}）</span></span>
             <button class="gb-mini-btn" style="color:#10B981;font-weight:700;" data-adopt-alt="${i}">${icon("check", 12)}<span>采纳此版替换</span></button>
           </div>
-          <div class="gb-bubble" style="max-width:none;background:var(--bg-2);">${marked.parse(m.altReply.text || "")}</div>
+          <div class="gb-bubble" style="max-width:none;background:var(--bg-2);">${renderMd(m.altReply.text || "")}</div>
         </div>`
       : "";
 
@@ -840,9 +850,25 @@ function renderMessagesDOM() {
           ${craftFbHtml}
           ${m.isDeliverable ? `<div><button class="gb-btn gb-btn-primary" data-act-art="${i}">${icon("check", 14)}<span>一键采纳存入成品库</span></button></div>` : ""}
           ${widgetHtml}
-          ${m.screenPreview ? `<div class="gb-screen-card"><img src="${m.screenPreview}" alt="实时画面" /></div>` : ""}
+          ${(() => {
+            const safeScreenUrl = sanitizeImageSrc(m.screenPreview);
+            return safeScreenUrl ? `<div class="gb-screen-card"><img src="${escapeHtml(safeScreenUrl)}" alt="实时画面" /></div>` : "";
+          })()}
           ${cards.map((c) => `<button class="gb-card-pill" data-open-doc="${escapeHtml(c.relPath)}">${escapeHtml(c.label)}</button>`).join("")}
           ${memPills.map((mp) => `<div class="gb-row-inline" style="font-size:11px;color:var(--accent);">${icon("brain", 12)}<span>已自动记住：${escapeHtml(mp)}</span></div>`).join("")}
+          ${pendingMemPills
+            .map((pm) => {
+              const pid = typeof pm === "object" && pm ? pm.id || "" : "";
+              const ptxt = typeof pm === "object" && pm ? pm.text || "" : String(pm || "");
+              return `<div class="gb-pending-mem">
+                <span class="gb-row-inline" style="gap:4px;">${icon("brain", 12)}<span>待确认记忆（含外部资料）：${escapeHtml(ptxt)}</span></span>
+                <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                  <button class="gb-mini-btn" data-msg-pm-act="approve_memory" data-msg-pm-bot="${escapeHtml(targetPmBotId)}" data-msg-pm-id="${escapeHtml(pid)}" data-msg-pm-text="${escapeHtml(ptxt)}" style="color:#10B981;">✓ 确认记住</button>
+                  <button class="gb-mini-btn" data-msg-pm-act="reject_memory" data-msg-pm-bot="${escapeHtml(targetPmBotId)}" data-msg-pm-id="${escapeHtml(pid)}" data-msg-pm-text="${escapeHtml(ptxt)}">× 忽略</button>
+                </span>
+              </div>`;
+            })
+            .join("")}
         </div>
       </div>
     `;
@@ -861,8 +887,11 @@ function renderMessagesDOM() {
             <button id="btn-stop-live" class="gb-mini-btn">停止</button>
           </div>
           <div class="gb-shimmer"></div>
-          ${j.screenPreview ? `<div class="gb-screen-card"><img src="${j.screenPreview}" alt="实时画面" /></div>` : ""}
-          ${j.streamText ? `<div class="gb-bubble">${marked.parse(j.streamText)}</div>` : ""}
+          ${(() => {
+            const safeJobScreen = sanitizeImageSrc(j.screenPreview);
+            return safeJobScreen ? `<div class="gb-screen-card"><img src="${escapeHtml(safeJobScreen)}" alt="实时画面" /></div>` : "";
+          })()}
+          ${j.streamText ? `<div class="gb-bubble">${renderMd(j.streamText)}</div>` : ""}
         </div>
       </div>
     `);
@@ -969,6 +998,26 @@ function renderMessagesDOM() {
     const href = a.getAttribute("href") || "";
     if (href.startsWith("http://") || href.startsWith("https://")) { e.preventDefault(); app.openLink({ url: href }).catch(() => {}); }
   }));
+  inner.querySelectorAll("[data-msg-pm-act]").forEach((b) => b.addEventListener("click", async () => {
+    const act = b.dataset.msgPmAct;
+    const bid = b.dataset.msgPmBot;
+    if (!bid) return;
+    await app.callServerTool({
+      name: "app_manage_bot",
+      arguments: {
+        action: act,
+        botId: bid,
+        memoryId: b.dataset.msgPmId || undefined,
+        text: b.dataset.msgPmText || undefined,
+      },
+    });
+    await refreshBootstrap();
+    renderHeaderDOM();
+    renderMessagesDOM();
+    if (state.drawerOpen) renderDrawerDOM();
+    showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+  }));
+  bindRemoteImageButtons(inner);
 }
 
 function renderRefChips() {
@@ -1027,11 +1076,12 @@ function renderAttachmentChips() {
   if (!el) return;
   const atts = state.pendingAttachments[state.activeThreadId] || [];
   el.innerHTML = atts
-    .map((a, i) =>
-      a.previewDataUrl
-        ? `<span class="gb-att-chip"><img src="${a.previewDataUrl}" alt="${escapeHtml(a.name)}" /><span>${escapeHtml(a.name)}</span><button data-del-att="${i}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`
-        : `<span class="gb-att-chip">${a.kind === "url" ? "🔗" : "📎"} <span>${escapeHtml(a.name.slice(0, 22))}</span><button data-del-att="${i}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`
-    )
+    .map((a, i) => {
+      const safeAttUrl = sanitizeImageSrc(a.previewDataUrl);
+      return safeAttUrl
+        ? `<span class="gb-att-chip"><img src="${escapeHtml(safeAttUrl)}" alt="${escapeHtml(a.name)}" /><span>${escapeHtml(a.name)}</span><button data-del-att="${i}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`
+        : `<span class="gb-att-chip">${a.kind === "url" ? "🔗" : "📎"} <span>${escapeHtml(a.name.slice(0, 22))}</span><button data-del-att="${i}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`;
+    })
     .join("");
   el.querySelectorAll("[data-del-att]").forEach((b) => b.addEventListener("click", () => {
     atts.splice(Number(b.dataset.delAtt), 1);

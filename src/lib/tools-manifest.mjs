@@ -77,7 +77,13 @@ export const TOOLS_MANIFEST = [
     name: "app_manage_bot",
     inputSchema: {
       type: "object",
-      properties: { action: { type: "string" }, botId: { type: "string" }, data: { type: "object" } },
+      properties: {
+        action: { type: "string" },
+        botId: { type: "string" },
+        memoryId: { type: "string" },
+        text: { type: "string" },
+        data: { type: "object" },
+      },
       required: ["action"],
     },
     _meta: APP_ONLY,

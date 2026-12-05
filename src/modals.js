@@ -1,6 +1,7 @@
 import { AVATAR_GALLERY, renderAvatarHtml } from "./avatars-data.js";
 import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { sanitizeHexColor } from "./ui/markdown.js";
 
 function compressUploadToJpeg(file) {
   return new Promise((resolve, reject) => {
@@ -110,9 +111,9 @@ export function renderModal(state) {
             <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <strong style="font-size:15px;">${escapeHtml(d.name || "未命名伙伴")}</strong>
-                <span class="gb-badge-sm" style="color:${escapeHtml(d.color)};">${escapeHtml(d.speciesLabel || "新伙伴")}</span>
+                <span class="gb-badge-sm" style="color:${sanitizeHexColor(d.color, "#E87D3E")};">${escapeHtml(d.speciesLabel || "新伙伴")}</span>
               </div>
-              <div style="padding:7px 10px;border-radius:9px;background:var(--bg-2);border-left:3px solid ${escapeHtml(d.color)};font-size:12px;color:var(--fg-1);">
+              <div style="padding:7px 10px;border-radius:9px;background:var(--bg-2);border-left:3px solid ${sanitizeHexColor(d.color, "#E87D3E")};font-size:12px;color:var(--fg-1);">
                 ${escapeHtml(d.statusQuote || "「随时待命中…」")}
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">

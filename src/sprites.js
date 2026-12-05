@@ -1,3 +1,5 @@
+import { escapeHtml, sanitizeCssClassList, sanitizeHexColor } from "./ui/markdown.js";
+
 export const AVATAR_SHAPES = [
   { id: "clover", label: "四叶草" },
   { id: "star", label: "星芒" },
@@ -55,26 +57,32 @@ export function renderSpriteAvatar({
   size = 34,
   working = false,
   seed = "bot",
+  extraClass = "",
 }) {
+  const safeColor = sanitizeHexColor(color, "#10b981");
+  const safeSize = Math.max(12, Math.min(256, Math.round(Number(size) || 34)));
+  const safeExtraClass = escapeHtml(sanitizeCssClassList(extraClass));
   const h = hashSeed(seed);
   const delay = ((h % 37) * 0.13).toFixed(2);
-  const gradId = `spg-${h}-${size}`;
-  const stateCls = working ? "gb-sprite working" : "gb-sprite idle";
+  const gradId = `spg-${h}-${safeSize}`;
+  const stateCls = [working ? "gb-sprite working" : "gb-sprite idle", safeExtraClass].filter(Boolean).join(" ");
 
-  if (emoji) {
-    return `<div class="${stateCls} gb-sprite-emoji" style="width:${size}px;height:${size}px;background:${color}22;border:1px solid ${color}44;font-size:${Math.round(size * 0.52)}px;animation-delay:-${delay}s;">
-      <span>${emoji}</span>
+  const rawEmoji = String(emoji ?? "").trim();
+  if (rawEmoji) {
+    const safeEmoji = escapeHtml(rawEmoji.slice(0, 32));
+    return `<div class="${stateCls} gb-sprite-emoji" style="width:${safeSize}px;height:${safeSize}px;background:${safeColor}22;border:1px solid ${safeColor}44;font-size:${Math.round(safeSize * 0.52)}px;animation-delay:-${delay}s;">
+      <span>${safeEmoji}</span>
       ${working ? `<span class="gb-live-dot"></span>` : ""}
     </div>`;
   }
 
-  const bodySvg = SHAPE_PATHS[shape] || SHAPE_PATHS.blob;
-  return `<div class="${stateCls}" style="width:${size}px;height:${size}px;animation-delay:-${delay}s;">
-    <svg viewBox="0 0 48 48" width="${size}" height="${size}" aria-hidden="true">
+  const bodySvg = Object.hasOwn(SHAPE_PATHS, shape) ? SHAPE_PATHS[shape] : SHAPE_PATHS.blob;
+  return `<div class="${stateCls}" style="width:${safeSize}px;height:${safeSize}px;animation-delay:-${delay}s;">
+    <svg viewBox="0 0 48 48" width="${safeSize}" height="${safeSize}" aria-hidden="true">
       <defs>
         <linearGradient id="${gradId}" x1="15%" y1="8%" x2="85%" y2="92%">
-          <stop offset="0%" stop-color="${color}" stop-opacity="0.96" />
-          <stop offset="100%" stop-color="${color}" stop-opacity="0.72" />
+          <stop offset="0%" stop-color="${safeColor}" stop-opacity="0.96" />
+          <stop offset="100%" stop-color="${safeColor}" stop-opacity="0.72" />
         </linearGradient>
       </defs>
       <g class="gb-sp-body" fill="url(#${gradId})" stroke="rgba(255,255,255,0.22)" stroke-width="1.4">

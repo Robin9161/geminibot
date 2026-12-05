@@ -104,11 +104,15 @@ export const TOOL_SCHEMAS = {
         "toggle_archive",
         "reset_session",
         "update_memories",
+        "approve_memory",
+        "reject_memory",
         "update_routine",
         "run_routine_now",
         "delete",
       ]),
       botId: z.string().nullish(),
+      memoryId: z.string().nullish(),
+      text: z.string().nullish(),
       data: openObject.optional(),
     })
     .passthrough()
@@ -382,7 +386,17 @@ export const TOOL_SCHEMAS = {
 
   app_feishu: z
     .object({
-      action: z.enum(["status", "test", "push_test", "daemon_start", "daemon_stop", "save", "reconnect"]),
+      action: z.enum([
+        "status",
+        "test",
+        "push_test",
+        "daemon_start",
+        "daemon_stop",
+        "save",
+        "reconnect",
+        "generate_pair_code",
+        "unbind_owner",
+      ]),
       data: openObject.optional(),
       text: z.string().nullish(),
     })
