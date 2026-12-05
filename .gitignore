@@ -1,0 +1,14 @@
+node_modules/
+bin/
+.DS_Store
+*.log
+*.tmp
+state/
+diaries/
+topics/
+attachments/
+data/
+archive/
+workspaces/
+.secrets.local.json
+bridge-config.json

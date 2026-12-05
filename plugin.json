@@ -1,0 +1,12 @@
+{
+  "name": "geminibot",
+  "displayName": "GeminiBot",
+  "version": "5.1.0",
+  "description": "多角色本地 AI 助手：日记整理、选题看板、阅历回顾、我的画像、飞书远程对话，以及 NAS 备份。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "日记师：我来随口记几句今天的想法，帮我整理并保留原话",
+    "选题师：帮我调研最近 24 小时的行业热点，生成今日选题日报",
+    "反思师：结合我最近的记录，帮我复盘一下当前的取舍和卡点"
+  ]
+}

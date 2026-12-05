@@ -1,0 +1,594 @@
+import { escapeHtml } from "./drawer.js";
+import { icon } from "./icons.js";
+
+const ACCENT_PRESETS = [
+  ["#E87D3E", "rgba(232, 125, 62, 0.14)", "rgba(232, 125, 62, 0.36)", "琥珀暖橙"],
+  ["#10B981", "rgba(16, 185, 129, 0.14)", "rgba(16, 185, 129, 0.36)", "翡翠青绿"],
+  ["#6366F1", "rgba(99, 102, 241, 0.15)", "rgba(99, 102, 241, 0.36)", "暮靛深蓝"],
+  ["#EC4899", "rgba(236, 72, 153, 0.14)", "rgba(236, 72, 153, 0.36)", "蔷薇莓粉"],
+];
+
+export function renderDiyView(state) {
+  const studio = state.studio || {};
+  const profile = studio.userProfile || {};
+  const mods = studio.modules || {};
+  const packs = Object.values(state.industryPacks || {});
+  const routines = state.bots.filter((b) => !b.archived && b.routine);
+  const usage = state.quotaUsage;
+  const tab = state.diyTab || "appearance";
+
+  return `
+    <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+        <div>
+          <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("sliders", 20)}<span>DIY 设置</span></h1>
+          <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">改外观、填资料、设定时任务、选模型、连飞书和 NAS 备份</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button id="diy-export-json" class="gb-btn">${icon("download", 14)}<span>导出配置模板</span></button>
+        </div>
+      </div>
+
+      <div class="gb-seg" style="width:fit-content;max-width:100%;flex-wrap:wrap;">
+        <button class="gb-seg-btn ${tab === "appearance" ? "active" : ""}" data-diy-tab="appearance">${icon("palette", 13)}<span>外观</span></button>
+        <button class="gb-seg-btn ${tab === "profile" ? "active" : ""}" data-diy-tab="profile">${icon("user", 13)}<span>我的资料</span></button>
+        <button class="gb-seg-btn ${tab === "routines" ? "active" : ""}" data-diy-tab="routines">${icon("clock", 13)}<span>定时任务</span></button>
+        <button class="gb-seg-btn ${tab === "models" ? "active" : ""}" data-diy-tab="models">${icon("cpu", 13)}<span>模型设置</span></button>
+        <button class="gb-seg-btn ${tab === "feishu" ? "active" : ""}" data-diy-tab="feishu">${icon("smartphone", 13)}<span>连飞书</span></button>
+        <button class="gb-seg-btn ${tab === "nas" ? "active" : ""}" data-diy-tab="nas">${icon("hardDrive", 13)}<span>NAS 备份</span></button>
+      </div>
+
+      ${
+        tab === "appearance"
+          ? `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;">
+                <div>
+                  <div class="gb-field-label">视觉主题皮肤</div>
+                  <div style="display:flex;gap:7px;">
+                    <button class="gb-pill-btn ${studio.theme !== "paper" ? "active" : ""}" data-set-skin="graphite">${icon("moon", 13)}<span>深石墨黑</span></button>
+                    <button class="gb-pill-btn ${studio.theme === "paper" ? "active" : ""}" data-set-skin="paper">${icon("sun", 13)}<span>暖纸白</span></button>
+                  </div>
+                </div>
+                <div>
+                  <div class="gb-field-label">主题强调色</div>
+                  <div style="display:flex;gap:7px;flex-wrap:wrap;">
+                    ${ACCENT_PRESETS.map(
+                      ([hex, soft, glow, name]) => `<button class="gb-pill-btn ${studio.accent === hex ? "active" : ""}" data-set-acc="${hex}">
+                        <span style="width:10px;height:10px;border-radius:99px;background:${hex};display:inline-block;"></span><span>${name}</span>
+                      </button>`
+                    ).join("")}
+                  </div>
+                </div>
+              </div>
+
+              <div style="border-top:1px solid var(--bd);padding-top:12px;">
+                <div class="gb-field-label">一键套用场景模板（只改模块名称，不会删掉已有记录）</div>
+                <div class="gb-preset-grid">
+                  ${packs
+                    .map(
+                      (pk) => `<button class="gb-preset-card" data-apply-pack="${escapeHtml(pk.id)}" style="${studio.industryPreset === pk.id ? "border-color:var(--accent);background:var(--accent-soft);" : ""}">
+                        <span class="gb-cmd-ico">${escapeHtml(pk.icon)}</span>
+                        <div>
+                          <div style="font-weight:700;font-size:12.5px;">${escapeHtml(pk.name)}</div>
+                          <div style="font-size:11px;color:var(--fg-2);">${escapeHtml(pk.desc)}</div>
+                        </div>
+                      </button>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+
+              <div style="border-top:1px solid var(--bd);padding-top:12px;">
+                <div class="gb-field-label">自定义 4 个模块名称</div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+                  ${["records", "board", "briefs", "reflect"]
+                    .map((k) => {
+                      const m = mods[k] || {};
+                      return `<div style="padding:9px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                        <div style="font-size:11px;color:var(--fg-3);margin-bottom:4px;">模块 (${k})</div>
+                        <input class="gb-input" data-mod-name="${k}" value="${escapeHtml(m.name || "")}" />
+                      </div>`;
+                    })
+                    .join("")}
+                </div>
+                <button id="diy-save-mods" class="gb-btn gb-btn-primary" style="margin-top:10px;">${icon("check", 14)}<span>保存模块名称</span></button>
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        tab === "profile"
+          ? `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+              <div style="font-size:12.5px;color:var(--fg-2);">这里填的内容会带给开启共享的所有伙伴，不用每次重新自我介绍。</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+                <div><span class="gb-field-label">希望伙伴怎么称呼你</span><input id="prof-nick" class="gb-input" value="${escapeHtml(profile.nickname || "你")}" /></div>
+                <div><span class="gb-field-label">你的职业 / 在做的事</span><input id="prof-role" class="gb-input" value="${escapeHtml(profile.role || "")}" /></div>
+              </div>
+              <div><span class="gb-field-label">最近在忙什么（目标、重点）</span><input id="prof-focus" class="gb-input" value="${escapeHtml(profile.currentFocus || "")}" /></div>
+              <div><span class="gb-field-label">通用沟通要求</span><textarea id="prof-rules" class="gb-input" rows="3">${escapeHtml(profile.globalRules || "")}</textarea></div>
+              <div><button id="diy-save-prof" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存资料</span></button></div>
+            </div>`
+          : ""
+      }
+
+      ${
+        tab === "routines"
+          ? `<div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
+                <div>
+                  <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("clock", 15)}<span>休假 / 免打扰模式</span></div>
+                  <div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">开启后暂停所有每日定时任务，回来再关掉就行。</div>
+                </div>
+                <button id="diy-tog-vac" class="gb-btn ${studio.vacationMode ? "gb-btn-primary" : ""}">${studio.vacationMode ? "休假开启中（点此恢复）" : "当前正常（点此休假）"}</button>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                ${routines.map((b) => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);gap:10px;">
+                    <div>
+                      <div style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:13px;"><span>${escapeHtml(b.name)}</span><span class="gb-badge-sm">${b.routine.enabled ? `${icon("clock", 11)}<span>每日 ${escapeHtml(b.routine.time)}</span>` : "已暂停"}</span></div>
+                      <div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">上次自动运行日期：${escapeHtml(b.routine.lastRunDate || "暂未触发")}</div>
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button class="gb-mini-btn" data-rt-edit="${escapeHtml(b.id)}">调整时间</button>
+                      <button class="gb-mini-btn" data-rt-run="${escapeHtml(b.id)}" style="color:var(--accent);">${icon("play", 12)}<span>立即执行一次</span></button>
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        tab === "models"
+          ? (() => {
+              const routing = studio.modelRouting || { autoFallback: true, geminiThreshold: 20, fallbackModel: "claude-sonnet-5-5-medium", usageStats: {} };
+              const stats = Object.values(routing.usageStats || {}).sort((a, b) => (b.calls || 0) - (a.calls || 0));
+              return `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <div>
+                    <div style="font-weight:700;font-size:13px;">默认模型</div>
+                    <div style="font-size:11.5px;color:var(--fg-2);">每个角色可以在自己的「设定」里单独选模型；没单独选的会用这里的默认模型。</div>
+                  </div>
+                  <select id="diy-def-model" class="gb-input" style="width:230px;">
+                    ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${studio.defaultModel === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`).join("")}
+                  </select>
+                </div>
+
+                <div style="border-top:1px solid var(--bd);padding-top:12px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                    <span class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>模型额度余量</span></span>
+                    <button id="diy-refresh-usage" class="gb-mini-btn">${icon("refresh", 12)}<span>刷新额度</span></button>
+                  </div>
+                  ${
+                    usage?.ok
+                      ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                          <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
+                            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Gemini 4 额度</strong><span>本周剩余 ${usage.geminiWeekly ?? "--"}%</span></div>
+                            <div style="height:6px;border-radius:99px;background:var(--bg-3);overflow:hidden;"><div style="height:100%;width:${usage.geminiWeekly ?? 0}%;background:#3B82F6;"></div></div>
+                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.geminiFiveHour ?? "--"}%（适合搜资料、做调研）</div>
+                          </div>
+                          <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
+                            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Claude 5.5 额度</strong><span style="color:#10B981;">本周剩余 ${usage.claudeWeekly ?? "--"}%</span></div>
+                            <div style="height:6px;border-radius:99px;background:var(--bg-3);overflow:hidden;"><div style="height:100%;width:${usage.claudeWeekly ?? 0}%;background:#10B981;"></div></div>
+                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">独立额度（适合写日记、改文章）</div>
+                          </div>
+                        </div>`
+                      : `<div style="padding:12px;border-radius:10px;background:var(--bg-1);color:var(--fg-2);font-size:12px;">点右上角「刷新额度」查看当前可用余量。</div>`
+                  }
+                </div>
+
+                <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:9px;">
+                  <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("zap", 15)}<span>额度不足时自动切换</span></div>
+                  <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;">
+                    <input type="checkbox" id="diy-auto-fb" ${routing.autoFallback !== false ? "checked" : ""} />
+                    当 Gemini 池周余量低于阈值时，自动平移新对话至 Claude 独立池（手动在输入框选中的模型不覆盖）
+                  </label>
+                  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                    <label style="font-size:12px;">触发阈值：<strong id="diy-fb-th-lbl">${routing.geminiThreshold ?? 20}%</strong>
+                      <input type="range" id="diy-fb-th" min="10" max="45" step="5" value="${routing.geminiThreshold ?? 20}" style="vertical-align:middle;margin-left:6px;accent-color:var(--accent);" />
+                    </label>
+                    <select id="diy-fb-mod" class="gb-input" style="width:220px;">
+                      ${(state.models || []).filter((m) => m.pool === "claude").map((m) => `<option value="${escapeHtml(m.id)}" ${routing.fallbackModel === m.id ? "selected" : ""}>兜底：${escapeHtml(m.label)}</option>`).join("")}
+                    </select>
+                    <button id="diy-save-routing" class="gb-btn gb-btn-primary">保存路由规则</button>
+                  </div>
+                  ${
+                    stats.length
+                      ? `<div style="padding-top:8px;border-top:1px dashed var(--bd);">
+                          <div class="gb-row-inline" style="font-size:11.5px;font-weight:600;color:var(--fg-2);margin-bottom:6px;">${icon("barChart", 13)}<span>各角色模型调用统计</span></div>
+                          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                            ${stats.slice(0, 6).map((st) => `<span class="gb-badge-sm">${escapeHtml(st.botName)} · 共${st.calls}次 (G:${st.geminiCalls}/C:${st.claudeCalls})</span>`).join("")}
+                          </div>
+                        </div>`
+                      : ""
+                  }
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
+
+      ${
+        tab === "feishu"
+          ? (() => {
+              const fsCfg = studio.feishu || {};
+              const fSt = state.feishuStatus || { state: "disconnected" };
+              const dm = state.daemonStatus || fSt.daemon || { installed: false, running: false };
+              const activeFsId = fsCfg.activeBotId ?? fSt.activeBotId ?? "";
+              const activeFsBot = activeFsId ? (state.bots || []).find((b) => b.id === activeFsId) : null;
+              return `<div class="gb-card" style="display:flex;flex-direction:column;gap:16px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                  <div>
+                    <div class="gb-row-inline" style="font-weight:700;font-size:14.5px;">${icon("smartphone", 16)}<span>连飞书（长连接 · 主控模式）</span></div>
+                    <div style="font-size:12.5px;color:var(--fg-2);margin-top:3px;">不用自己买服务器。默认由主控接待并转给合适角色，支持卡片按钮一键切换、底部菜单以及图片、语音和文件。</div>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <span class="gb-badge-sm" style="color:var(--accent);">${icon(activeFsBot ? "lock" : "sliders", 11)}<span>${activeFsBot ? `当前锁定：${escapeHtml(activeFsBot.name)}` : "当前：主控模式"}</span></span>
+                    <span class="gb-badge-sm" style="color:#10B981;">${icon("shield", 11)}<span>Secret 仅存本机 0600</span></span>
+                    <span class="gb-badge-sm" style="color:${fSt.connected ? "#10B981" : fSt.state === "error" ? "#EF4444" : "var(--fg-2)"};">
+                      ${fSt.connected ? (fSt.managedByDaemon ? "● 后台运行中" : "● 已连接") : fSt.state === "error" ? "● 连接异常" : "○ 未连接"}
+                    </span>
+                  </div>
+                </div>
+
+                ${fSt.lastError ? `<div style="padding:8px 10px;border-radius:9px;background:rgba(239,68,68,0.1);color:#F87171;font-size:12px;">最近错误：${escapeHtml(fSt.lastError)}</div>` : ""}
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+                  <div><span class="gb-field-label">飞书 App ID</span><input id="fs-appid" class="gb-input" value="${escapeHtml(fsCfg.appId || "")}" placeholder="cli_xxxxxxxxxx" /></div>
+                  <div><span class="gb-field-label">飞书 App Secret（只存本机 .secrets.local.json）</span><input id="fs-secret" type="password" class="gb-input" value="${fsCfg.appSecret || state.feishuHasSecret ? "••••••" : ""}" placeholder="填入 App Secret" /></div>
+                </div>
+                <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:12.5px;">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="fs-enabled" ${fsCfg.enabled ? "checked" : ""} /> 启用长连接收发手机消息</label>
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="fs-push" ${fsCfg.autoPushBriefs !== false ? "checked" : ""} /> 每日简报生成后发到飞书</label>
+                  <span style="font-size:11.5px;color:var(--fg-3);">当前绑定会话：${escapeHtml(fsCfg.defaultChatId || fSt.defaultChatId || "在飞书给机器人发一句话即自动绑定")}</span>
+                </div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                  <button id="fs-test" class="gb-btn">${icon("zap", 14)}<span>测试凭据</span></button>
+                  <button id="fs-save" class="gb-btn gb-btn-primary">${icon("link", 14)}<span>保存并连接</span></button>
+                  <button id="fs-push-test" class="gb-btn">${icon("send", 14)}<span>发一条测试消息</span></button>
+                </div>
+
+                <div style="padding:14px 16px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                  <div>
+                    <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("cpu", 15)}<span>macOS 开机后台运行（LaunchAgent）</span></div>
+                    <div style="font-size:12px;color:var(--fg-2);margin-top:3px;">开启后，关掉 Antigravity 也能收发手机飞书消息和定时备份到 NAS（当前：${dm.running ? `● 运行中 PID ${dm.pid}` : dm.installed ? "○ 已安装等待启动" : "未开启"}）。</div>
+                  </div>
+                  <div style="display:flex;gap:8px;">
+                    <button id="fs-daemon-start" class="gb-btn gb-btn-primary">${icon("refresh", 14)}<span>${dm.running ? "重启后台服务" : "开启开机运行"}</span></button>
+                    ${dm.installed || dm.running ? `<button id="fs-daemon-stop" class="gb-btn">${icon("x", 14)}<span>停止服务</span></button>` : ""}
+                  </div>
+                </div>
+
+                <div style="padding:14px 16px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);font-size:12px;color:var(--fg-2);line-height:1.75;">
+                  <strong>3 步接入清单（飞书开放平台 open.feishu.cn 免费自建企业应用）：</strong><br/>
+                  1. 添加应用能力 → 开启<strong>「机器人」</strong>；权限管理勾选 <code>im:message</code>、<code>im:message:send_as_bot</code>、<code>im:resource</code>；<br/>
+                  2. 事件与回调 → 事件配置与回调配置均选<strong>「使用长连接」</strong>，订阅事件 <code>im.message.receive_v1</code>、<code>application.bot.menu_v6</code> 与卡片回调 <code>card.action.trigger</code>；<br/>
+                  3. 发布版本（1.0 个人可见即可）→ 在飞书里对机器人发一句话即完成绑定！
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
+
+      ${
+        tab === "nas"
+          ? (() => {
+              const nc = studio.nasBackup || { mode: "webdav", schedule: "manual", webdavRemoteDir: "/GeminiBot" };
+              const nasEnv = state.nasEnv || { hasUgreenApp: false, mountedVolumes: [], workspacePath: "" };
+              const mode = nc.mode || "webdav";
+              return `<div class="gb-card" style="display:flex;flex-direction:column;gap:16px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                  <div>
+                    <div class="gb-row-inline" style="font-weight:700;font-size:14.5px;">${icon("hardDrive", 16)}<span>绿联 / 通用 NAS 备份（本地一份 + NAS 一份）</span></div>
+                    <div style="font-size:12.5px;color:var(--fg-2);margin-top:3px;">不打包加密，直接在 NAS 里保留原来的日记、选题、状态和附件文件夹。在家或在外都能一键或定时备份。</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <span class="gb-badge-sm" style="color:#10B981;">${icon("shield", 11)}<span>已排除 .secrets.local.json</span></span>
+                    ${nasEnv.hasUgreenApp ? `<span class="gb-badge-sm" style="color:#10B981;">${icon("check", 11)}<span>已安装绿联云</span></span>` : ""}
+                  </div>
+                </div>
+
+                <div>
+                  <span class="gb-field-label">选择连接绿联 NAS 的方式</span>
+                  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;">
+                    ${[
+                      ["webdav", "globe", "WebDAV 远程直连", "外网/DDNS/Tailscale 直接增量同步（默认）"],
+                      ["mount", "folder", "挂载盘或绿联同步目录", "支持 SMB 挂载盘 / 绿联云同步文件夹"],
+                      ["ssh", "lock", "SSH + rsync 极速镜像", "外网 Tailscale / SSH 端口免密高速同步"],
+                    ]
+                      .map(
+                        ([mid, mIco, mLbl, mSub]) => `<button type="button" data-nas-mode="${mid}" style="padding:10px 12px;border-radius:11px;border:1px solid ${mode === mid ? "var(--accent)" : "var(--bd)"};background:${mode === mid ? "var(--accent-soft)" : "var(--bg-1)"};text-align:left;cursor:pointer;">
+                          <div class="gb-row-inline" style="font-size:12.5px;font-weight:700;">${icon(mIco, 14)}<span>${mLbl}</span></div>
+                          <div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;">${mSub}</div>
+                        </button>`
+                      )
+                      .join("")}
+                  </div>
+                </div>
+
+                ${
+                  mode === "webdav"
+                    ? `<div style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                        <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:8px;">
+                          <div><span class="gb-field-label">绿联 NAS WebDAV 地址（UGOS Pro 控制面板 → 文件服务开启）</span><input id="nas-wd-url" class="gb-input" value="${escapeHtml(nc.webdavUrl || "")}" placeholder="https://你的DDNS或TailscaleIP:5006" /></div>
+                          <div><span class="gb-field-label">NAS 目标文件夹</span><input id="nas-wd-dir" class="gb-input" value="${escapeHtml(nc.webdavRemoteDir || "/GeminiBot")}" /></div>
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                          <div><span class="gb-field-label">绿联账号</span><input id="nas-wd-user" class="gb-input" value="${escapeHtml(nc.webdavUser || "")}" /></div>
+                          <div><span class="gb-field-label">密码</span><input id="nas-wd-pass" type="password" class="gb-input" value="${nc.webdavPass ? "••••••" : ""}" /></div>
+                        </div>
+                      </div>`
+                    : mode === "mount"
+                    ? `<div style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                        <div><span class="gb-field-label">目标路径（访达 SMB 挂载如 <code>/Volumes/Home/GeminiBot</code>，或「绿联云」客户端同步文件夹）</span><input id="nas-mp" class="gb-input" value="${escapeHtml(nc.mountPath || "")}" placeholder="/Volumes/Home/GeminiBot" /></div>
+                        ${nasEnv.mountedVolumes?.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11px;align-items:center;"><span style="color:var(--fg-3);">检测到当前已挂载：</span>${nasEnv.mountedVolumes.map((v) => `<button type="button" class="gb-mini-btn" data-pick-vol="${escapeHtml(v)}/GeminiBot">${escapeHtml(v)}</button>`).join("")}</div>` : ""}
+                      </div>`
+                    : `<div style="display:grid;grid-template-columns:1.3fr 1fr 0.6fr 1.2fr;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                        <div><span class="gb-field-label">NAS 主机/Tailscale IP</span><input id="nas-ssh-host" class="gb-input" value="${escapeHtml(nc.sshHost || "")}" placeholder="100.x.x.x" /></div>
+                        <div><span class="gb-field-label">用户名</span><input id="nas-ssh-user" class="gb-input" value="${escapeHtml(nc.sshUser || "")}" /></div>
+                        <div><span class="gb-field-label">端口</span><input id="nas-ssh-port" class="gb-input" value="${escapeHtml(nc.sshPort || 22)}" /></div>
+                        <div><span class="gb-field-label">NAS 远程路径</span><input id="nas-ssh-dir" class="gb-input" value="${escapeHtml(nc.sshRemoteDir || "/volume1/GeminiBot")}" /></div>
+                      </div>`
+                }
+
+                <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
+                  <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="nas-en" ${nc.enabled ? "checked" : ""} /> 启用自动镜像同步</label>
+                  <select id="nas-sched" class="gb-input" style="width:170px;">
+                    <option value="manual" ${nc.schedule === "manual" ? "selected" : ""}>仅手动点同步</option>
+                    <option value="6h" ${nc.schedule === "6h" ? "selected" : ""}>每 6 小时自动增量镜像</option>
+                    <option value="daily" ${nc.schedule === "daily" ? "selected" : ""}>每日自动增量镜像</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <button id="nas-test" class="gb-btn">${icon("zap", 14)}<span>测试连接</span></button>
+                  <button id="nas-save" class="gb-btn">${icon("check", 14)}<span>保存配置</span></button>
+                  <button id="nas-sync" class="gb-btn gb-btn-primary">${icon("refresh", 14)}<span>立即备份到 NAS</span></button>
+                </div>
+
+                <div style="font-size:11.5px;color:var(--fg-2);padding:8px 10px;border-radius:9px;background:var(--bg-1);">
+                  本地源目录：<code>${escapeHtml(nasEnv.workspacePath || "~/GeminiBot-Workspace")}</code><br/>
+                  上次同步：${nc.lastSyncAt ? `${escapeHtml(nc.lastSyncAt)} · ${escapeHtml(nc.lastStatus || "")}` : "尚未执行过同步"}
+                  ${nc.lastError ? `<div style="color:#F87171;margin-top:3px;">最近错误：${escapeHtml(nc.lastError)}</div>` : ""}
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
+    </div>
+  `;
+}
+
+export function bindDiyView(ctx) {
+  const { app, state, renderAll, renderMain, refreshBootstrap, openBotArchiveCard, selectThread, showToast } = ctx;
+  const host = document.getElementById("gb-stage-scroll");
+  if (!host) return;
+
+  host.querySelectorAll("[data-diy-tab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.diyTab = b.dataset.diyTab;
+      if (state.diyTab === "models" && !state.quotaUsage) {
+        app.callServerTool({ name: "app_studio_config", arguments: { action: "get_usage" } }).then((r) => {
+          state.quotaUsage = r.structuredContent;
+          renderMain();
+        });
+      }
+      if (state.diyTab === "feishu") {
+        app.callServerTool({ name: "app_feishu", arguments: { action: "status" } }).then((r) => {
+          if (r.structuredContent?.status) state.feishuStatus = r.structuredContent.status;
+          if (r.structuredContent?.daemonStatus) state.daemonStatus = r.structuredContent.daemonStatus;
+          if (r.structuredContent?.config) state.feishuHasSecret = Boolean(r.structuredContent.config.appSecret);
+          renderMain();
+        });
+      }
+      if (state.diyTab === "nas") {
+        app.callServerTool({ name: "app_nas_backup", arguments: { action: "status" } }).then((r) => {
+          if (r.structuredContent?.env) state.nasEnv = r.structuredContent.env;
+          renderMain();
+        });
+      }
+      renderMain();
+    });
+  });
+
+  host.querySelectorAll("[data-set-skin]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { theme: b.dataset.setSkin } } });
+      await refreshBootstrap();
+      renderAll();
+    });
+  });
+
+  host.querySelectorAll("[data-set-acc]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { accent: b.dataset.setAcc } } });
+      await refreshBootstrap();
+      renderAll();
+    });
+  });
+
+  host.querySelectorAll("[data-apply-pack]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await app.callServerTool({ name: "app_studio_config", arguments: { action: "apply_industry_pack", packId: b.dataset.applyPack } });
+      await refreshBootstrap();
+      renderAll();
+      showToast("已切换通用模块名称方案！");
+    });
+  });
+
+  host.querySelector("#diy-save-mods")?.addEventListener("click", async () => {
+    const nextMods = JSON.parse(JSON.stringify(state.studio?.modules || {}));
+    host.querySelectorAll("[data-mod-name]").forEach((inp) => {
+      nextMods[inp.dataset.modName] ||= {};
+      nextMods[inp.dataset.modName].name = inp.value.trim() || inp.dataset.modName;
+    });
+    await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { modules: nextMods } } });
+    await refreshBootstrap();
+    renderAll();
+    showToast("✓ 模块名称已保存");
+  });
+
+  host.querySelector("#diy-save-prof")?.addEventListener("click", async () => {
+    const userProfile = {
+      nickname: host.querySelector("#prof-nick")?.value.trim() || "你",
+      role: host.querySelector("#prof-role")?.value.trim() || "",
+      currentFocus: host.querySelector("#prof-focus")?.value.trim() || "",
+      globalRules: host.querySelector("#prof-rules")?.value.trim() || "",
+    };
+    await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { userProfile } } });
+    await refreshBootstrap();
+    showToast("✓ 已更新全角色共享个人底账");
+  });
+
+  host.querySelector("#diy-tog-vac")?.addEventListener("click", async () => {
+    await app.callServerTool({ name: "app_routine_center", arguments: { action: "toggle_vacation" } });
+    await refreshBootstrap();
+    renderAll();
+  });
+
+  host.querySelectorAll("[data-rt-edit]").forEach((b) => b.addEventListener("click", () => openBotArchiveCard(b.dataset.rtEdit)));
+  host.querySelectorAll("[data-rt-run]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await app.callServerTool({ name: "app_routine_center", arguments: { action: "run_now", botId: b.dataset.rtRun } });
+      showToast("⏰ 已触发立即执行例行任务！");
+      await selectThread(b.dataset.rtRun, false, true);
+    });
+  });
+
+  host.querySelector("#diy-def-model")?.addEventListener("change", async (e) => {
+    await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { defaultModel: e.target.value } } });
+    await refreshBootstrap();
+    showToast("✓ 已更新全局默认模型");
+  });
+
+  host.querySelector("#diy-refresh-usage")?.addEventListener("click", async () => {
+    const r = await app.callServerTool({ name: "app_studio_config", arguments: { action: "get_usage" } });
+    state.quotaUsage = r.structuredContent;
+    renderMain();
+    showToast("✓ 已刷新双池配额");
+  });
+
+  host.querySelector("#diy-fb-th")?.addEventListener("input", (e) => {
+    const lbl = host.querySelector("#diy-fb-th-lbl");
+    if (lbl) lbl.textContent = `${e.target.value}%`;
+  });
+  host.querySelector("#diy-save-routing")?.addEventListener("click", async () => {
+    const modelRouting = {
+      autoFallback: Boolean(host.querySelector("#diy-auto-fb")?.checked),
+      geminiThreshold: Number(host.querySelector("#diy-fb-th")?.value || 20),
+      fallbackModel: host.querySelector("#diy-fb-mod")?.value || "claude-sonnet-5-5-medium",
+    };
+    await app.callServerTool({ name: "app_studio_config", arguments: { action: "update_studio", data: { modelRouting } } });
+    await refreshBootstrap();
+    showToast("✓ 已保存双池智能路由策略");
+  });
+
+  // Feishu bridge bindings
+  const collectFeishu = () => ({
+    enabled: Boolean(host.querySelector("#fs-enabled")?.checked),
+    appId: host.querySelector("#fs-appid")?.value.trim() || "",
+    appSecret: host.querySelector("#fs-secret")?.value.trim() || "",
+    autoPushBriefs: Boolean(host.querySelector("#fs-push")?.checked),
+  });
+  host.querySelector("#fs-test")?.addEventListener("click", async () => {
+    const d = collectFeishu();
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "test", data: d } });
+    showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "测试失败"}`);
+  });
+  host.querySelector("#fs-save")?.addEventListener("click", async () => {
+    const d = collectFeishu();
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "save", data: d } });
+    state.feishuStatus = res.structuredContent?.status || state.feishuStatus;
+    if (res.structuredContent?.daemonStatus) state.daemonStatus = res.structuredContent.daemonStatus;
+    await refreshBootstrap();
+    renderMain();
+    showToast(state.feishuStatus?.connected ? "🟢 飞书长连接已成功在线！" : "已保存飞书配置");
+  });
+  host.querySelector("#fs-push-test")?.addEventListener("click", async () => {
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "push_test" } });
+    showToast(res.structuredContent?.ok ? "📤 已推送测试卡片到飞书！" : `⚠️ ${res.structuredContent?.message || "请先启动长连接并给机器人发一句话完成绑定"}`);
+  });
+  host.querySelector("#fs-daemon-start")?.addEventListener("click", async () => {
+    const d = collectFeishu();
+    await app.callServerTool({ name: "app_feishu", arguments: { action: "save", data: { ...d, enabled: true } } });
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "daemon_start" } });
+    state.daemonStatus = res.structuredContent?.daemonStatus || state.daemonStatus;
+    state.feishuStatus = res.structuredContent?.status || state.feishuStatus;
+    await refreshBootstrap();
+    renderMain();
+    showToast("🚀 已安装并启动开机常驻后台守护！");
+  });
+  host.querySelector("#fs-daemon-stop")?.addEventListener("click", async () => {
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "daemon_stop" } });
+    state.daemonStatus = res.structuredContent?.daemonStatus || state.daemonStatus;
+    state.feishuStatus = res.structuredContent?.status || state.feishuStatus;
+    await refreshBootstrap();
+    renderMain();
+    showToast("⏹ 已停止后台常驻守护");
+  });
+
+  // UGREEN NAS bindings
+  const collectNas = () => {
+    const cur = state.studio?.nasBackup || {};
+    const mode = cur.mode || "webdav";
+    const base = {
+      enabled: Boolean(host.querySelector("#nas-en")?.checked),
+      mode,
+      schedule: host.querySelector("#nas-sched")?.value || "manual",
+    };
+    if (mode === "webdav") {
+      base.webdavUrl = host.querySelector("#nas-wd-url")?.value.trim() || "";
+      base.webdavRemoteDir = host.querySelector("#nas-wd-dir")?.value.trim() || "/GeminiBot";
+      base.webdavUser = host.querySelector("#nas-wd-user")?.value.trim() || "";
+      base.webdavPass = host.querySelector("#nas-wd-pass")?.value || "";
+    } else if (mode === "mount") {
+      base.mountPath = host.querySelector("#nas-mp")?.value.trim() || "";
+    } else {
+      base.sshHost = host.querySelector("#nas-ssh-host")?.value.trim() || "";
+      base.sshUser = host.querySelector("#nas-ssh-user")?.value.trim() || "";
+      base.sshPort = Number(host.querySelector("#nas-ssh-port")?.value || 22);
+      base.sshRemoteDir = host.querySelector("#nas-ssh-dir")?.value.trim() || "/volume1/GeminiBot";
+    }
+    return base;
+  };
+  host.querySelectorAll("[data-nas-mode]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      state.studio.nasBackup ||= {};
+      state.studio.nasBackup.mode = b.dataset.nasMode;
+      renderMain();
+    })
+  );
+  host.querySelectorAll("[data-pick-vol]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const inp = host.querySelector("#nas-mp");
+      if (inp) inp.value = b.dataset.pickVol;
+    })
+  );
+  host.querySelector("#nas-test")?.addEventListener("click", async () => {
+    const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "test", data: collectNas() } });
+    showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "连接失败"}`);
+  });
+  host.querySelector("#nas-save")?.addEventListener("click", async () => {
+    await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
+    await refreshBootstrap();
+    renderMain();
+    showToast("💾 已保存绿联 NAS 同步配置");
+  });
+  host.querySelector("#nas-sync")?.addEventListener("click", async () => {
+    showToast("🔄 正在增量镜像同步到绿联 NAS…");
+    await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
+    const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "sync_now", data: collectNas() } });
+    await refreshBootstrap();
+    renderMain();
+    showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "同步失败"}`);
+  });
+
+  host.querySelector("#diy-export-json")?.addEventListener("click", async () => {
+    const r = await app.callServerTool({ name: "app_studio_config", arguments: { action: "export_pack" } });
+    const json = r.structuredContent?.packJson || "";
+    try { await navigator.clipboard?.writeText(json); } catch {}
+    showToast("📦 已复制《工作室模板配置包 JSON》到剪贴板！");
+  });
+}
