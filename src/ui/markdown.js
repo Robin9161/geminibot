@@ -171,6 +171,10 @@ export function createMarkdownRenderer(win = globalThis.window) {
 }
 
 const windowRenderers = new WeakMap();
+const windowCaches = new WeakMap();
+const windowCacheStats = new WeakMap();
+
+export const MAX_CACHE = 400;
 
 export function renderMd(text, { allowRemoteImages = false } = {}) {
   const win = globalThis.window;
@@ -185,7 +189,112 @@ export function renderMd(text, { allowRemoteImages = false } = {}) {
   return renderer(text, { allowRemoteImages });
 }
 
-export function bindRemoteImageButtons(root) {
+function expandLoadedRemoteButtonsInHtml(win, html, loadedSet) {
+  if (!loadedSet || !loadedSet.size || !html.includes("gb-remote-img-btn")) return html;
+  const tpl = win.document.createElement("div");
+  tpl.innerHTML = html;
+  let changed = false;
+  tpl.querySelectorAll(".gb-remote-img-btn").forEach((btn) => {
+    const safeSrc = sanitizeImageSrc(btn.getAttribute("data-remote-img") || "");
+    if (!safeSrc || !loadedSet.has(safeSrc)) return;
+    const img = win.document.createElement("img");
+    img.setAttribute("class", "gb-remote-img-loaded");
+    img.setAttribute("src", safeSrc);
+    img.setAttribute("alt", btn.getAttribute("data-remote-alt") || "外链图片");
+    img.setAttribute("loading", "lazy");
+    btn.replaceWith(img);
+    changed = true;
+  });
+  return changed ? tpl.innerHTML : html;
+}
+
+export function renderMdCached(cacheKey, mdText, win = globalThis.window, opts = {}) {
+  let targetWin = globalThis.window;
+  let options = opts || {};
+  if (win && typeof win === "object" && win.document && win.document.nodeType === 9) {
+    targetWin = win;
+  } else if (win && typeof win === "object") {
+    options = win;
+  }
+  if (!targetWin || !targetWin.document || targetWin.document.nodeType !== 9) {
+    throw new Error("renderMdCached 需要有效的 window.document");
+  }
+
+  let renderer = windowRenderers.get(targetWin);
+  if (!renderer) {
+    renderer = createMarkdownRenderer(targetWin);
+    windowRenderers.set(targetWin, renderer);
+  }
+
+  let cache = windowCaches.get(targetWin);
+  if (!cache) {
+    cache = new Map();
+    windowCaches.set(targetWin, cache);
+  }
+  let stats = windowCacheStats.get(targetWin);
+  if (!stats) {
+    stats = { hits: 0, misses: 0 };
+    windowCacheStats.set(targetWin, stats);
+  }
+
+  const strText = String(mdText ?? "");
+  const allowRemoteImages = Boolean(options.allowRemoteImages);
+  const rawLoaded = options.loadedRemoteUrls;
+  let loadedSet = null;
+  if (rawLoaded instanceof Set || Array.isArray(rawLoaded)) {
+    const normalized = new Set();
+    for (const u of rawLoaded) {
+      const safe = sanitizeImageSrc(u);
+      if (safe) normalized.add(safe);
+    }
+    if (normalized.size) loadedSet = normalized;
+  }
+
+  const key = `${String(cacheKey ?? "")}|${allowRemoteImages ? 1 : 0}`;
+  let baseHtml;
+  const hit = cache.get(key);
+  if (hit && hit.text === strText) {
+    // 刷新 LRU 顺序
+    cache.delete(key);
+    cache.set(key, hit);
+    stats.hits++;
+    baseHtml = hit.html;
+  } else {
+    stats.misses++;
+    baseHtml = renderer(strText, { allowRemoteImages });
+    if (cache.has(key)) cache.delete(key);
+    while (cache.size >= MAX_CACHE) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+    cache.set(key, { text: strText, html: baseHtml });
+  }
+
+  if (!allowRemoteImages && loadedSet && loadedSet.size && baseHtml.includes("gb-remote-img-btn")) {
+    return expandLoadedRemoteButtonsInHtml(targetWin, baseHtml, loadedSet);
+  }
+  return baseHtml;
+}
+
+export function clearMdCache(win = globalThis.window) {
+  if (!win) return;
+  windowCaches.delete(win);
+  windowCacheStats.delete(win);
+}
+
+export function getMdCacheStats(win = globalThis.window) {
+  const cache = win ? windowCaches.get(win) : null;
+  const stats = win ? windowCacheStats.get(win) : null;
+  return {
+    size: cache ? cache.size : 0,
+    hits: stats ? stats.hits : 0,
+    misses: stats ? stats.misses : 0,
+    maxSize: MAX_CACHE,
+  };
+}
+
+export function bindRemoteImageButtons(root, onLoadImage = null) {
   if (!root || typeof root.querySelectorAll !== "function") return;
   const doc = root.ownerDocument || globalThis.document;
   if (!doc) return;
@@ -203,6 +312,9 @@ export function bindRemoteImageButtons(root) {
       img.setAttribute("alt", btn.getAttribute("data-remote-alt") || "外链图片");
       img.setAttribute("loading", "lazy");
       btn.replaceWith(img);
+      if (typeof onLoadImage === "function") {
+        onLoadImage(safeSrc);
+      }
     });
   });
 }
