@@ -85,10 +85,16 @@ import {
   stopThreadJob,
 } from "./runner.mjs";
 import { BRIDGE_CONFIG_PATH, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
+import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
+import { validateToolArgs } from "./lib/tool-schema.mjs";
+import { APP_URI, TOOLS_MANIFEST } from "./lib/tools-manifest.mjs";
+import { APP_VERSION } from "./lib/version.mjs";
 import { loadSecrets, saveSecrets } from "./secrets-store.mjs";
 import { deleteThreadFile, loadAllThreads, saveThread } from "./thread-store.mjs";
 
-const APP_URI = "ui://geminibot/app.html";
+installProcessErrorHandlers("server");
+const log = createLogger("server");
+
 const APP_HTML_PATH = process.env.GEMINIBOT_APP_HTML || path.join(__dirname, "app.html");
 const STORE_PATH = path.join(WORKSPACE_DIR, "state/store.json");
 
@@ -285,7 +291,10 @@ async function loadStore() {
       g.pauseAfterBotIds ||= [];
     }
     threads = await loadAllThreads(legacyThreads);
-  } catch {
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      log.warn("加载 store.json 失败，已回退至初始工作区配置", { error: err });
+    }
     store = createStarterStore();
     secrets = await loadSecrets();
     const [bridgeCfg, bst] = await Promise.all([loadBridgeConfig(), fs.stat(BRIDGE_CONFIG_PATH).catch(() => null)]);
@@ -361,7 +370,8 @@ async function syncExternalStoreChanges({ includeThreads = true } = {}) {
       threads = await loadAllThreads();
     }
     return true;
-  } catch {
+  } catch (err) {
+    log.warn("同步外部 store/bridge 配置变更失败", { error: err });
     return false;
   }
 }
@@ -538,7 +548,9 @@ setInterval(async () => {
         nextAtlas.lastAutoProposeDate = date;
         await savePersonaAtlas(nextAtlas);
       }
-    } catch {}
+    } catch (err) {
+      log.warn("周日人物志自动洞察提案生成失败", { error: err });
+    }
   }
 
   if (getDaemonStatus().running) return; // LaunchAgent daemon handles unattended NAS sync when installed
@@ -556,6 +568,7 @@ setInterval(async () => {
     await persistStore();
   } catch (e) {
     cfg.lastError = e.message;
+    log.error("NAS 自动镜像同步失败", { error: e });
     await persistStore();
   }
 }, 60_000).unref();
@@ -565,6 +578,7 @@ setInterval(() => {
 }, 12_000).unref();
 
 await loadStore();
+log.info("GeminiBot MCP Server 初始化完成", { version: APP_VERSION });
 if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret && !getDaemonStatus().running) {
   void startFeishuBridge({
     store,
@@ -574,11 +588,13 @@ if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feis
     onIncomingMessage: handleFeishuIncoming,
     onCardAction: handleFeishuCardAction,
     onBotMenu: handleFeishuBotMenu,
+  }).catch((err) => {
+    log.error("启动飞书长连接桥接失败", { error: err });
   });
 }
 
 const server = new Server(
-  { name: "geminibot-studio", version: "5.0.0" },
+  { name: "geminibot-studio", version: APP_VERSION },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -601,58 +617,25 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   };
 });
 
-const APP_ONLY = { ui: { visibility: ["app"] } };
-
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
-    {
-      name: "open_geminibot",
-      title: "GeminiBot",
-      description: "打开 GeminiBot（多角色本地助手：今日主页、阅历、我的画像、分屏画布、飞书连接与 NAS 备份）。",
-      inputSchema: { type: "object", properties: { threadId: { type: "string" } } },
-      _meta: {
-        ui: { resourceUri: APP_URI },
-        "com.google.antigravity/ui": {
-          entrypoints: [
-            { type: "aux_pane", title: "GeminiBot" },
-            { type: "global", title: "GeminiBot" },
-          ],
-        },
-      },
-    },
-    { name: "app_bootstrap", inputSchema: { type: "object", properties: {} }, _meta: APP_ONLY },
-    { name: "app_get_thread", inputSchema: { type: "object", properties: { threadId: { type: "string" }, markRead: { type: "boolean" } }, required: ["threadId"] }, _meta: APP_ONLY },
-    { name: "app_chat_send", inputSchema: { type: "object", properties: { threadId: { type: "string" }, isGroup: { type: "boolean" }, text: { type: "string" }, effort: { type: "string" }, modelOverride: { type: "string" }, refs: { type: "array" }, attachments: { type: "array" }, activeCanvas: { type: "object" } }, required: ["threadId", "text"] }, _meta: APP_ONLY },
-    { name: "app_msg_action", inputSchema: { type: "object", properties: { action: { type: "string" }, threadId: { type: "string" }, isGroup: { type: "boolean" }, msgId: { type: "string" }, altModelId: { type: "string" }, feedback: { type: "string" }, targetId: { type: "string" }, targetIsGroup: { type: "boolean" }, text: { type: "string" }, title: { type: "string" }, category: { type: "string" }, sourceRoleId: { type: "string" }, sourceRoleName: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_stop_job", inputSchema: { type: "object", properties: { threadId: { type: "string" } }, required: ["threadId"] }, _meta: APP_ONLY },
-    { name: "app_manage_bot", inputSchema: { type: "object", properties: { action: { type: "string" }, botId: { type: "string" }, data: { type: "object" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_manage_group", inputSchema: { type: "object", properties: { action: { type: "string" }, groupId: { type: "string" }, botId: { type: "string" }, data: { type: "object" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_manage_section", inputSchema: { type: "object", properties: { action: { type: "string" }, sectionId: { type: "string" }, data: { type: "object" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_drawer", inputSchema: { type: "object", properties: { action: { type: "string" }, relPath: { type: "string" }, content: { type: "string" }, query: { type: "string" }, topicId: { type: "string" }, artifactId: { type: "string" }, status: { type: "string" }, data: { type: "object" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_calendar", inputSchema: { type: "object", properties: { action: { type: "string" }, yearMonth: { type: "string" }, domain: { type: "string" }, date: { type: "string" }, ids: { type: "array" }, items: { type: "array" }, rangeLabel: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_studio_config", inputSchema: { type: "object", properties: { action: { type: "string" }, data: { type: "object" }, packId: { type: "string" }, packJson: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_quick_capture", inputSchema: { type: "object", properties: { text: { type: "string" }, targetBotId: { type: "string" } }, required: ["text"] }, _meta: APP_ONLY },
-    { name: "app_routine_center", inputSchema: { type: "object", properties: { action: { type: "string" }, botId: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_upload_attachment", inputSchema: { type: "object", properties: { name: { type: "string" }, mime: { type: "string" }, base64: { type: "string" } }, required: ["base64"] }, _meta: APP_ONLY },
-    { name: "app_fetch_url", inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] }, _meta: APP_ONLY },
-    { name: "app_persona", inputSchema: { type: "object", properties: { action: { type: "string" }, section: { type: "string" }, itemId: { type: "string" }, title: { type: "string" }, detail: { type: "string" }, userNote: { type: "string" }, privateOnly: { type: "boolean" }, acceptIds: { type: "array" }, rejectIds: { type: "array" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_canvas", inputSchema: { type: "object", properties: { action: { type: "string" }, docId: { type: "string" }, versionId: { type: "string" }, title: { type: "string" }, content: { type: "string" }, selectedText: { type: "string" }, instruction: { type: "string" }, modelId: { type: "string" }, label: { type: "string" }, sourceThreadId: { type: "string" }, sourceMsgId: { type: "string" }, sourceRoleName: { type: "string" }, topicId: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_pipeline_control", inputSchema: { type: "object", properties: { groupId: { type: "string" }, action: { type: "string" }, feedbackText: { type: "string" } }, required: ["groupId", "action"] }, _meta: APP_ONLY },
-    { name: "app_insights", inputSchema: { type: "object", properties: { action: { type: "string" }, yearMonth: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_health", inputSchema: { type: "object", properties: { action: { type: "string" }, forceRefresh: { type: "boolean" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_feishu", inputSchema: { type: "object", properties: { action: { type: "string" }, data: { type: "object" }, text: { type: "string" } }, required: ["action"] }, _meta: APP_ONLY },
-    { name: "app_nas_backup", inputSchema: { type: "object", properties: { action: { type: "string" }, data: { type: "object" } }, required: ["action"] }, _meta: APP_ONLY },
-  ],
+  tools: TOOLS_MANIFEST,
 }));
 
 const ok = (structuredContent, text = "ok") => ({ content: [{ type: "text", text }], structuredContent });
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
-  const { name, arguments: args = {} } = req.params;
+  const { name, arguments: rawArgs = {} } = req.params;
+  const validation = validateToolArgs(name, rawArgs);
+  if (!validation.ok) {
+    log.warn("MCP 工具参数校验失败", { tool: name, error: validation.error, details: validation.details });
+    return ok({ ok: false, error: validation.error, details: validation.details }, "参数校验失败");
+  }
+  const args = validation.data;
 
+  try {
   if (name === "open_geminibot") {
     const idx = await getDrawerIndex();
-    return ok({ initialThreadId: args.threadId || null, counts: idx.counts }, "已打开 GeminiBot v5");
+    return ok({ initialThreadId: args.threadId || null, counts: idx.counts }, `已打开 GeminiBot v${APP_VERSION}`);
   }
 
   if (name === "app_bootstrap") {
@@ -664,7 +647,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       feishuStatus,
       nasInfo,
       forceRefreshUsage: false,
-    }).catch(() => null);
+    }).catch((err) => {
+      log.warn("启动体检 checkSystemHealth 失败", { error: err });
+      return null;
+    });
     return ok({
       bots: store.bots,
       groups: store.groups,
@@ -1426,6 +1412,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         return ok({ ...res, config: { ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass ? "••••••" : "" } });
       } catch (e) {
         store.studio.nasBackup.lastError = e.message;
+        log.error("NAS 立即同步失败", { error: e });
         await persistBridgeConfig();
         await persistStore();
         return ok({ ok: false, message: e.message, config: store.studio.nasBackup });
@@ -1434,6 +1421,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   throw new Error(`Unknown tool: ${name}`);
+  } catch (err) {
+    log.error("MCP 工具执行异常", { tool: name, error: err });
+    throw err;
+  }
 });
 
 await server.connect(new StdioServerTransport());

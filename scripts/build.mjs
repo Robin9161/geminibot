@@ -47,8 +47,8 @@ await esbuild.build({
   bundle: true,
   format: "esm",
   platform: "node",
-  target: ["node20"],
-  external: ["bufferutil", "utf-8-validate"],
+  target: ["node22"],
+  external: ["bufferutil", "utf-8-validate", "node:sqlite"],
   banner: { js: BANNER_JS },
   outfile: path.join(OUT_BIN, "server.mjs"),
 });
@@ -58,8 +58,8 @@ await esbuild.build({
   bundle: true,
   format: "esm",
   platform: "node",
-  target: ["node20"],
-  external: ["bufferutil", "utf-8-validate"],
+  target: ["node22"],
+  external: ["bufferutil", "utf-8-validate", "node:sqlite"],
   banner: { js: BANNER_JS },
   outfile: path.join(OUT_BIN, "feishu-daemon.mjs"),
 });

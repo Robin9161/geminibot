@@ -12,8 +12,12 @@ import {
   writeDaemonHeartbeat,
 } from "./feishu-bridge.mjs";
 import { syncToNas } from "./nas-sync.mjs";
+import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { loadSecrets } from "./secrets-store.mjs";
 import { loadAllThreads, saveThread } from "./thread-store.mjs";
+
+installProcessErrorHandlers("feishu-daemon");
+const log = createLogger("feishu-daemon");
 
 const STORE_PATH = path.join(WORKSPACE_DIR, "state/store.json");
 let store = { version: 5, storageMode: "split_threads", studio: {}, bots: [], groups: [], sections: [] };
@@ -155,6 +159,7 @@ async function bootBridge() {
 }
 
 await bootBridge();
+log.info("Feishu daemon 启动完成");
 
 // Watch bridge-config changes for reconnects; reload store metadata silently without dropping WS
 setInterval(async () => {
@@ -171,7 +176,9 @@ setInterval(async () => {
       await reloadState({ reloadThreads: false });
     }
     await writeDaemonHeartbeat();
-  } catch {}
+  } catch (err) {
+    log.warn("Daemon 监控状态刷新异常", { error: err });
+  }
 }, 15_000).unref();
 
 // Lightweight NAS mirror auto-sync even when IDE is closed
@@ -191,6 +198,7 @@ setInterval(async () => {
     cfg.lastError = "";
     await persistStore();
   } catch (e) {
+    log.error("Daemon NAS 自动镜像同步失败", { error: e });
     if (store.studio?.nasBackup) {
       store.studio.nasBackup.lastError = e.message;
       await persistStore();
@@ -215,6 +223,7 @@ setInterval(async () => {
 }, 120_000).unref();
 
 const shutdown = () => {
+  log.info("Feishu daemon 收到退出信号，正在停止");
   stopFeishuBridge();
   process.exit(0);
 };
