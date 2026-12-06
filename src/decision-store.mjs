@@ -1180,6 +1180,8 @@ export async function checkAndPushDecisionReminders({
   store,
   secrets = {},
   pushToFeishuFn = null,
+  claimClusterRunFn = null,
+  completeClusterRunFn = null,
   workspaceDir = getWorkspaceDir(),
   today = getLocalDate(),
 } = {}) {
@@ -1210,64 +1212,96 @@ export async function checkAndPushDecisionReminders({
     const errors = [];
 
     if (eveToSend.length > 0) {
-      const mdLines = [
-        `以下 **${eveToSend.length} 项个人承诺** 将于明日（${addCalendarDays(safeToday, 1)}）到期，提前确认进度或准备收尾：`,
-        "",
-        ...eveToSend.map(
-          (r) => `- **${r.title}**（置信 ${r.confidencePct}% · 到期日 ${r.reviewAt}）`
-        ),
-      ];
-      try {
-        const res = await pushToFeishuFn({
-          store,
-          appSecret: secrets.feishuAppSecret || "",
-          title: "⏰ 明日承诺即将到期",
-          markdown: mdLines.join("\n"),
-          roleName: "反思师 · 承诺提醒",
-        });
-        if (res?.ok === true) {
+      const claimEve =
+        typeof claimClusterRunFn === "function"
+          ? await claimClusterRunFn({ kind: "decision_reminder", key: "eve", date: safeToday })
+          : { claimed: true };
+      if (!claimEve?.claimed) {
+        if (claimEve?.reason === "ALREADY_DONE") {
           await updateDecisionReminders(
             eveToSend.map((r) => ({ id: r.id, relPath: r.relPath, dayBeforeRemindedDate: safeToday })),
             { workspaceDir }
-          );
-          sentEve = eveToSend.length;
-        } else {
-          errors.push({ type: "eve", error: res?.error || "PUSH_NOT_OK" });
+          ).catch(() => {});
         }
-      } catch (err) {
-        errors.push({ type: "eve", error: err?.message || "PUSH_FAILED" });
+      } else {
+        const mdLines = [
+          `以下 **${eveToSend.length} 项个人承诺** 将于明日（${addCalendarDays(safeToday, 1)}）到期，提前确认进度或准备收尾：`,
+          "",
+          ...eveToSend.map(
+            (r) => `- **${r.title}**（置信 ${r.confidencePct}% · 到期日 ${r.reviewAt}）`
+          ),
+        ];
+        try {
+          const res = await pushToFeishuFn({
+            store,
+            appSecret: secrets.feishuAppSecret || "",
+            title: "⏰ 明日承诺即将到期",
+            markdown: mdLines.join("\n"),
+            roleName: "反思师 · 承诺提醒",
+          });
+          if (res?.ok === true) {
+            await updateDecisionReminders(
+              eveToSend.map((r) => ({ id: r.id, relPath: r.relPath, dayBeforeRemindedDate: safeToday })),
+              { workspaceDir }
+            );
+            await completeClusterRunFn?.({ kind: "decision_reminder", key: "eve", date: safeToday, status: "done" });
+            sentEve = eveToSend.length;
+          } else {
+            await completeClusterRunFn?.({ kind: "decision_reminder", key: "eve", date: safeToday, status: "failed", error: res?.error || "PUSH_NOT_OK" });
+            errors.push({ type: "eve", error: res?.error || "PUSH_NOT_OK" });
+          }
+        } catch (err) {
+          await completeClusterRunFn?.({ kind: "decision_reminder", key: "eve", date: safeToday, status: "failed", error: err?.message || "PUSH_FAILED" });
+          errors.push({ type: "eve", error: err?.message || "PUSH_FAILED" });
+        }
       }
     }
 
     if (dueToSend.length > 0) {
-      const mdLines = [
-        `今日（${safeToday}）有 **${dueToSend.length} 条待复盘记录** 已到计划检验日，建议抽出 3 分钟对照事实结果：`,
-        "",
-        ...dueToSend.map((r) => {
-          const kLbl = KIND_LABELS[r.kind] || r.kind;
-          const overdueTag = r.reviewAt < safeToday ? `（已逾期，原定 ${r.reviewAt}）` : `（今日到期）`;
-          return `- [${kLbl}] **${r.title}**（置信 ${r.confidencePct}%）${overdueTag}`;
-        }),
-      ];
-      try {
-        const res = await pushToFeishuFn({
-          store,
-          appSecret: secrets.feishuAppSecret || "",
-          title: "🪞 今日待复盘决策/预测/承诺",
-          markdown: mdLines.join("\n"),
-          roleName: "反思师 · 复盘提醒",
-        });
-        if (res?.ok === true) {
+      const claimDue =
+        typeof claimClusterRunFn === "function"
+          ? await claimClusterRunFn({ kind: "decision_reminder", key: "due", date: safeToday })
+          : { claimed: true };
+      if (!claimDue?.claimed) {
+        if (claimDue?.reason === "ALREADY_DONE") {
           await updateDecisionReminders(
             dueToSend.map((r) => ({ id: r.id, relPath: r.relPath, dueRemindedDate: safeToday })),
             { workspaceDir }
-          );
-          sentDue = dueToSend.length;
-        } else {
-          errors.push({ type: "due", error: res?.error || "PUSH_NOT_OK" });
+          ).catch(() => {});
         }
-      } catch (err) {
-        errors.push({ type: "due", error: err?.message || "PUSH_FAILED" });
+      } else {
+        const mdLines = [
+          `今日（${safeToday}）有 **${dueToSend.length} 条待复盘记录** 已到计划检验日，建议抽出 3 分钟对照事实结果：`,
+          "",
+          ...dueToSend.map((r) => {
+            const kLbl = KIND_LABELS[r.kind] || r.kind;
+            const overdueTag = r.reviewAt < safeToday ? `（已逾期，原定 ${r.reviewAt}）` : `（今日到期）`;
+            return `- [${kLbl}] **${r.title}**（置信 ${r.confidencePct}%）${overdueTag}`;
+          }),
+        ];
+        try {
+          const res = await pushToFeishuFn({
+            store,
+            appSecret: secrets.feishuAppSecret || "",
+            title: "🪞 今日待复盘决策/预测/承诺",
+            markdown: mdLines.join("\n"),
+            roleName: "反思师 · 复盘提醒",
+          });
+          if (res?.ok === true) {
+            await updateDecisionReminders(
+              dueToSend.map((r) => ({ id: r.id, relPath: r.relPath, dueRemindedDate: safeToday })),
+              { workspaceDir }
+            );
+            await completeClusterRunFn?.({ kind: "decision_reminder", key: "due", date: safeToday, status: "done" });
+            sentDue = dueToSend.length;
+          } else {
+            await completeClusterRunFn?.({ kind: "decision_reminder", key: "due", date: safeToday, status: "failed", error: res?.error || "PUSH_NOT_OK" });
+            errors.push({ type: "due", error: res?.error || "PUSH_NOT_OK" });
+          }
+        } catch (err) {
+          await completeClusterRunFn?.({ kind: "decision_reminder", key: "due", date: safeToday, status: "failed", error: err?.message || "PUSH_FAILED" });
+          errors.push({ type: "due", error: err?.message || "PUSH_FAILED" });
+        }
       }
     }
 

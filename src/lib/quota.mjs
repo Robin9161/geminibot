@@ -1,7 +1,13 @@
 import { execFile } from "node:child_process";
+import fsSync from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 import { buildAgySpawnSpec, getAgyEnv, resolveAgyBin } from "./agy.mjs";
-import { detectModelPool } from "./quota-core.mjs";
+import { getWorkspaceDir } from "./log.mjs";
+import { detectModelPool, VALID_TASK_TYPES } from "./quota-core.mjs";
+import { atomicWriteJson, readJsonStrict, withFileLock } from "./storage.mjs";
+import { getLocalDate } from "./time.mjs";
 
 export {
   checkDailyBudgetLimit,
@@ -12,6 +18,7 @@ export {
   LOW_TIER_MODELS,
   recordModelUsage,
   resolveBackgroundModel,
+  resolveEffectiveDailyRow,
   summarizeQuotaBreakdown,
   syncBudgetPauseState,
   VALID_TASK_TYPES,
@@ -214,4 +221,148 @@ export function resolveEffectiveModel({
   }
 
   return { modelId: requested, autoSwitched: false };
+}
+
+function getDeviceUsageFilePath(workspaceDir, dateStr, deviceId) {
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || "")) ? String(dateStr) : getLocalDate();
+  const safeDev = String(deviceId || "local").replace(/[^a-zA-Z0-9._-]/g, "_") || "local";
+  return path.join(workspaceDir, "state", "sync", "usage", safeDate, `${safeDev}.json`);
+}
+
+/**
+ * 按当前设备分桶写入当日额度调用流水（state/sync/usage/<YYYY-MM-DD>/<deviceId>.json），
+ * 多台电脑各写各自文件零冲突，随双向同步自动汇总。
+ */
+export async function recordDeviceDailyUsage({
+  workspaceDir = getWorkspaceDir(),
+  deviceId = "local",
+  deviceName = "",
+  botId = "_system",
+  modelId = "",
+  taskType = "chat",
+  isBackground = null,
+  nowDate = getLocalDate(),
+} = {}) {
+  if (!workspaceDir || !deviceId) return null;
+  const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(String(nowDate || "").trim())
+    ? String(nowDate).trim()
+    : getLocalDate();
+  const normTask = VALID_TASK_TYPES.includes(String(taskType || "").toLowerCase())
+    ? String(taskType).toLowerCase()
+    : "other";
+  const bg =
+    typeof isBackground === "boolean"
+      ? isBackground
+      : normTask === "routine" || normTask === "digest" || normTask === "atlas";
+  const pool = detectModelPool(modelId);
+  const filePath = getDeviceUsageFilePath(workspaceDir, dateStr, deviceId);
+
+  return withFileLock(filePath, async () => {
+    const doc = await readJsonStrict(filePath, {
+      fallback: () => ({
+        date: dateStr,
+        deviceId: String(deviceId),
+        deviceName: String(deviceName || deviceId),
+        totalCalls: 0,
+        backgroundCalls: 0,
+        byBot: {},
+        byTask: {},
+        byPool: {},
+        updatedAt: Date.now(),
+      }),
+    }).catch(() => ({
+      date: dateStr,
+      deviceId: String(deviceId),
+      deviceName: String(deviceName || deviceId),
+      totalCalls: 0,
+      backgroundCalls: 0,
+      byBot: {},
+      byTask: {},
+      byPool: {},
+      updatedAt: Date.now(),
+    }));
+
+    if (deviceName) doc.deviceName = String(deviceName);
+    doc.totalCalls = Number(doc.totalCalls || 0) + 1;
+    doc.backgroundCalls = Number(doc.backgroundCalls || 0) + (bg ? 1 : 0);
+    doc.byBot ||= {};
+    doc.byBot[botId] = Number(doc.byBot[botId] || 0) + 1;
+    doc.byTask ||= {};
+    doc.byTask[normTask] = Number(doc.byTask[normTask] || 0) + 1;
+    doc.byPool ||= {};
+    doc.byPool[pool] = Number(doc.byPool[pool] || 0) + 1;
+    doc.updatedAt = Date.now();
+
+    await atomicWriteJson(filePath, doc);
+    return doc;
+  });
+}
+
+/**
+ * 读取并汇总最近 N 天内所有已同步设备的每日额度分桶文件，供预算熔断与额度透视使用。
+ */
+export async function loadClusterDailyUsage({
+  workspaceDir = getWorkspaceDir(),
+  days = 30,
+  today = getLocalDate(),
+} = {}) {
+  const usageRoot = path.join(workspaceDir, "state", "sync", "usage");
+  if (!fsSync.existsSync(usageRoot)) return {};
+
+  const anchorMs = Date.parse(`${today}T00:00:00Z`);
+  const cutoffMs = Number.isFinite(anchorMs) ? anchorMs - Math.max(1, days) * 86_400_000 : -Infinity;
+  const dateDirs = await fs.readdir(usageRoot, { withFileTypes: true }).catch(() => []);
+  const out = {};
+
+  for (const dEnt of dateDirs) {
+    if (!dEnt.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(dEnt.name)) continue;
+    const dMs = Date.parse(`${dEnt.name}T00:00:00Z`);
+    if (Number.isFinite(dMs) && dMs < cutoffMs) continue;
+
+    const dayDir = path.join(usageRoot, dEnt.name);
+    const files = await fs.readdir(dayDir, { withFileTypes: true }).catch(() => []);
+    const row = {
+      totalCalls: 0,
+      backgroundCalls: 0,
+      byBot: {},
+      byTask: {},
+      byPool: {},
+      byDevice: {},
+    };
+
+    for (const fEnt of files) {
+      if (!fEnt.isFile() || !fEnt.name.endsWith(".json")) continue;
+      const fp = path.join(dayDir, fEnt.name);
+      const doc = await readJsonStrict(fp, { fallback: () => null }).catch(() => null);
+      if (!doc || typeof doc !== "object") continue;
+      const devId = String(doc.deviceId || fEnt.name.slice(0, -5));
+      const devName = String(doc.deviceName || devId);
+      const calls = Number(doc.totalCalls || 0);
+      const bgCalls = Number(doc.backgroundCalls || 0);
+
+      row.totalCalls += calls;
+      row.backgroundCalls += bgCalls;
+      row.byDevice[devId] = {
+        deviceId: devId,
+        deviceName: devName,
+        calls: Number(row.byDevice[devId]?.calls || 0) + calls,
+        backgroundCalls: Number(row.byDevice[devId]?.backgroundCalls || 0) + bgCalls,
+      };
+      for (const [bid, cnt] of Object.entries(doc.byBot || {})) {
+        row.byBot[bid] = Number(row.byBot[bid] || 0) + Number(cnt || 0);
+      }
+      for (const [tk, cnt] of Object.entries(doc.byTask || {})) {
+        row.byTask[tk] = Number(row.byTask[tk] || 0) + Number(cnt || 0);
+      }
+      for (const [pk, cnt] of Object.entries(doc.byPool || {})) {
+        row.byPool[pk] = Number(row.byPool[pk] || 0) + Number(cnt || 0);
+      }
+    }
+
+    if (row.totalCalls > 0) {
+      out[dEnt.name] = row;
+    }
+  }
+
+  return out;
 }

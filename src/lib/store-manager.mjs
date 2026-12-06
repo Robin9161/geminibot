@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +12,13 @@ import {
 import { loadPersonaAtlas } from "../persona-store.mjs";
 import { loadSecrets, saveSecrets } from "../secrets-store.mjs";
 import { loadAllThreads, saveThread } from "../thread-store.mjs";
+import {
+  applyLocalDeviceOverlay,
+  extractLocalFieldsFromStore,
+  loadLocalDeviceState,
+  sanitizeStoreForSync,
+  saveLocalDeviceState,
+} from "./local-device-store.mjs";
 import { createLogger } from "./log.mjs";
 import { needsV5ToV6Migration, runMigrations } from "./migrations/index.mjs";
 import {
@@ -24,6 +32,7 @@ import {
 import { isValidTimezone, setConfiguredTimezone } from "./time.mjs";
 
 const log = createLogger("store-manager");
+const TOMBSTONE_RETENTION_MS = 30 * 86_400_000;
 
 export const DEFAULT_FEISHU_CFG_SHAPE = {
   enabled: false,
@@ -31,6 +40,7 @@ export const DEFAULT_FEISHU_CFG_SHAPE = {
   autoPushBriefs: true,
   defaultChatId: "",
   activeBotId: "",
+  activeTargetDeviceId: "",
   ownerOpenIds: [],
   allowGroupChat: false,
   lastError: "",
@@ -39,7 +49,10 @@ export const DEFAULT_FEISHU_CFG_SHAPE = {
 export const DEFAULT_NAS_CFG_SHAPE = {
   enabled: false,
   mode: "webdav",
+  syncMode: "backup",
   schedule: "manual",
+  autoIntervalSec: 60,
+  lazyAttachmentThresholdBytes: 1024 * 1024,
   webdavUrl: "",
   webdavUser: "",
   webdavPass: "",
@@ -60,6 +73,26 @@ export const DEFAULT_NAS_CFG_SHAPE = {
 
 const isStoreShape = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
 
+function normalizeDeletedEntities(raw, nowMs = Date.now()) {
+  const out = { bots: [], groups: [], sections: [] };
+  if (!raw || typeof raw !== "object") return out;
+  for (const key of ["bots", "groups", "sections"]) {
+    const arr = Array.isArray(raw[key]) ? raw[key] : [];
+    const byId = new Map();
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || !item.id) continue;
+      const deletedAt = Number(item.deletedAt || 0);
+      if (deletedAt > 0 && nowMs - deletedAt > TOMBSTONE_RETENTION_MS) continue;
+      const prev = byId.get(item.id);
+      if (!prev || deletedAt >= prev.deletedAt) {
+        byId.set(String(item.id), { id: String(item.id), deletedAt: deletedAt || nowMs });
+      }
+    }
+    out[key] = [...byId.values()];
+  }
+  return out;
+}
+
 export function createStarterStore({
   defaultFeishuConfig = DEFAULT_FEISHU_CFG_SHAPE,
   defaultNasConfig = DEFAULT_NAS_CFG_SHAPE,
@@ -69,6 +102,7 @@ export function createStarterStore({
     version: 6,
     storageMode: "v6_jsonl",
     studio: {
+      clusterId: crypto.randomUUID(),
       userProfile: {
         nickname: "你",
         role: "个人成长与思考用户",
@@ -159,6 +193,11 @@ export function createStoreManager({
   loadBridgeConfigFn = loadBridgeConfig,
   saveSecretsFn = saveSecrets,
   loadSecretsFn = loadSecrets,
+  loadLocalDeviceStateFn = loadLocalDeviceState,
+  saveLocalDeviceStateFn = saveLocalDeviceState,
+  extractLocalFieldsFromStoreFn = extractLocalFieldsFromStore,
+  applyLocalDeviceOverlayFn = applyLocalDeviceOverlay,
+  sanitizeStoreForSyncFn = sanitizeStoreForSync,
   atomicWriteJsonFn = atomicWriteJson,
   rotateBackupsFn = rotateBackups,
   readJsonStrictFn = readJsonStrict,
@@ -179,9 +218,11 @@ export function createStoreManager({
     bots: [],
     groups: [],
     sections: [],
+    deletedEntities: { bots: [], groups: [], sections: [] },
   };
   let threads = {};
   let secrets = { feishuAppSecret: "", nasWebdavPass: "" };
+  let localDeviceState = null;
   let writeChain = Promise.resolve();
   let lastStoreMtime = 0;
   let lastStoreSize = 0;
@@ -238,7 +279,13 @@ export function createStoreManager({
     store.bots ||= [];
     store.groups ||= [];
     store.sections ||= [];
+    store.deletedEntities = normalizeDeletedEntities(store.deletedEntities);
     store.studio ||= {};
+    let clusterAssigned = false;
+    if (!store.studio.clusterId || typeof store.studio.clusterId !== "string") {
+      store.studio.clusterId = crypto.randomUUID();
+      clusterAssigned = true;
+    }
     const loadedTz = typeof store.studio.timezone === "string" ? store.studio.timezone.trim() : "";
     if (loadedTz && isValidTimezone(loadedTz)) {
       store.studio.timezone = loadedTz;
@@ -266,14 +313,17 @@ export function createStoreManager({
     for (const b of store.bots) {
       b.styleSamples ||= [];
       b.kbDirs ||= [];
+      b.mountedDirs ||= [];
     }
     for (const g of store.groups) {
       g.pauseAfterBotIds ||= [];
     }
+    return { clusterAssigned };
   }
 
   async function syncExternalStoreChangesUnlocked({ includeThreads = true } = {}) {
     if (recoveryMode) return false;
+    const wsDir = getWorkspaceDirFn();
     const storePath = getStorePath();
     const bridgePath = getBridgeConfigPathFn();
     try {
@@ -291,6 +341,9 @@ export function createStoreManager({
         lastStoreMtime = st.mtimeMs;
         lastStoreSize = st.size;
         store.studio ||= {};
+        if (disk?.studio?.clusterId && !store.studio.clusterId) {
+          store.studio.clusterId = disk.studio.clusterId;
+        }
         const diskTz = typeof disk?.studio?.timezone === "string" ? disk.studio.timezone.trim() : "";
         if (diskTz && isValidTimezone(diskTz)) {
           store.studio.timezone = diskTz;
@@ -301,21 +354,89 @@ export function createStoreManager({
         }
         if (disk?.studio?.feishu) {
           store.studio ||= {};
+          const prevEnabled = store.studio.feishu?.enabled;
           store.studio.feishu = { ...defaultFeishuConfig, ...disk.studio.feishu };
+          if (disk.studio.feishu.enabled === undefined && typeof prevEnabled === "boolean") {
+            store.studio.feishu.enabled = prevEnabled;
+          }
           delete store.studio.feishu.appSecret;
         }
         if (disk?.studio?.nasBackup) {
           store.studio ||= {};
-          store.studio.nasBackup = { ...defaultNasConfig, ...disk.studio.nasBackup };
+          const prevNas = store.studio.nasBackup || {};
+          store.studio.nasBackup = { ...defaultNasConfig, ...prevNas, ...disk.studio.nasBackup };
           delete store.studio.nasBackup.webdavPass;
         }
-        if (Array.isArray(disk?.bots)) {
-          for (const db of disk.bots) {
-            const local = store.bots.find((b) => b.id === db.id);
-            if (local && Number(db.updatedAt || 0) > Number(local.updatedAt || 0)) {
-              local.updatedAt = db.updatedAt;
-              if (db.lastPreview !== undefined) local.lastPreview = db.lastPreview;
+        const mergedDel = normalizeDeletedEntities(
+          {
+            bots: [...(store.deletedEntities?.bots || []), ...(disk?.deletedEntities?.bots || [])],
+            groups: [...(store.deletedEntities?.groups || []), ...(disk?.deletedEntities?.groups || [])],
+            sections: [...(store.deletedEntities?.sections || []), ...(disk?.deletedEntities?.sections || [])],
+          },
+          Date.now()
+        );
+        store.deletedEntities = mergedDel;
+
+        const mergeEntityListByTs = (kind, diskArr) => {
+          if (!Array.isArray(diskArr)) return;
+          const delMap = new Map((mergedDel[kind] || []).map((x) => [x.id, Number(x.deletedAt || 0)]));
+          const curArr = Array.isArray(store[kind]) ? [...store[kind]] : [];
+          const curMap = new Map(curArr.map((x, idx) => [x?.id, idx]));
+          for (const dItem of diskArr) {
+            if (!dItem?.id) continue;
+            const dTs = Number(dItem.updatedAt || 0);
+            const delAt = delMap.get(dItem.id) || 0;
+            if (delAt && delAt >= dTs) continue;
+            if (curMap.has(dItem.id)) {
+              const idx = curMap.get(dItem.id);
+              const lItem = curArr[idx];
+              if (dTs > Number(lItem?.updatedAt || 0)) {
+                curArr[idx] = { ...dItem };
+              }
+            } else {
+              curArr.push({ ...dItem });
             }
+          }
+          store[kind] = curArr.filter((x) => {
+            if (!x?.id) return false;
+            const delAt = delMap.get(x.id) || 0;
+            return !delAt || Number(x.updatedAt || 0) > delAt;
+          });
+        };
+
+        mergeEntityListByTs("bots", disk?.bots);
+        mergeEntityListByTs("groups", disk?.groups);
+        mergeEntityListByTs("sections", disk?.sections);
+        for (const s of store.sections) {
+          if (s && typeof s === "object") s.botIds ||= [];
+        }
+        for (const b of store.bots) {
+          b.styleSamples ||= [];
+          b.kbDirs ||= [];
+          b.mountedDirs ||= [];
+        }
+        for (const g of store.groups) {
+          g.pauseAfterBotIds ||= [];
+        }
+        if (localDeviceState) {
+          applyLocalDeviceOverlayFn(store, localDeviceState);
+        }
+        if (disk?.studio?.modelRouting && typeof disk.studio.modelRouting === "object") {
+          store.studio.modelRouting ||= {};
+          const lDaily = store.studio.modelRouting.dailyUsage || {};
+          const dDaily = disk.studio.modelRouting.dailyUsage || {};
+          const nextDaily = { ...lDaily };
+          for (const [dt, dRow] of Object.entries(dDaily)) {
+            const lRow = nextDaily[dt];
+            if (!lRow || Number(dRow?.totalCalls || 0) > Number(lRow?.totalCalls || 0)) {
+              nextDaily[dt] = { ...dRow };
+            }
+          }
+          store.studio.modelRouting.dailyUsage = nextDaily;
+          if (disk.studio.modelRouting.pausedByBudget !== undefined) {
+            store.studio.modelRouting.pausedByBudget = Boolean(disk.studio.modelRouting.pausedByBudget);
+            store.studio.modelRouting.budgetPauseDate = String(disk.studio.modelRouting.budgetPauseDate || "");
+            store.studio.modelRouting.budgetPauseReason = String(disk.studio.modelRouting.budgetPauseReason || "");
           }
         }
       }
@@ -330,6 +451,10 @@ export function createStoreManager({
           const bridgeCfg = await loadBridgeConfigFn();
           lastCorruptBridgeSig = null;
           applyBridgeOverlay(store, bridgeCfg);
+          if (bridgeChanged) {
+            localDeviceState = extractLocalFieldsFromStoreFn(store, localDeviceState);
+            await saveLocalDeviceStateFn(wsDir, localDeviceState).catch(() => {});
+          }
           if (bst) {
             lastBridgeConfigMtime = bst.mtimeMs;
             lastBridgeConfigSize = bst.size;
@@ -345,6 +470,11 @@ export function createStoreManager({
             throw bridgeErr;
           }
         }
+      }
+      if (bridgeChanged && localDeviceState) {
+        applyLocalDeviceOverlayFn(store, localDeviceState);
+      } else if (!bridgeChanged && localDeviceState) {
+        applyLocalDeviceOverlayFn(store, localDeviceState);
       }
 
       if (includeThreads && storeChanged) {
@@ -417,17 +547,21 @@ export function createStoreManager({
         bots: [],
         groups: [],
         sections: [],
+        deletedEntities: { bots: [], groups: [], sections: [] },
       };
       threads = {};
       secrets = await loadSecretsFn().catch(() => ({ feishuAppSecret: "", nasWebdavPass: "" }));
       return { ok: false, recoveryMode: true, recoveryInfo };
     }
 
+    localDeviceState = await loadLocalDeviceStateFn(wsDir).catch(() => null);
+
     if (isMissing) {
       store = createStarterStore({ defaultFeishuConfig, defaultNasConfig });
       secrets = await loadSecretsFn();
       const { bridgeCfg, bst } = await safeLoadBridgeOverlay(bridgePath);
       applyBridgeOverlay(store, bridgeCfg);
+      if (localDeviceState) applyLocalDeviceOverlayFn(store, localDeviceState);
       lastBridgeConfigMtime = bst?.mtimeMs || 0;
       lastBridgeConfigSize = bst?.size || 0;
       threads = await loadAllThreadsFn(null, {
@@ -487,6 +621,7 @@ export function createStoreManager({
             bots: [],
             groups: [],
             sections: [],
+            deletedEntities: { bots: [], groups: [], sections: [] },
           };
           threads = {};
           return { ok: false, recoveryMode: true, recoveryInfo };
@@ -501,6 +636,7 @@ export function createStoreManager({
         fs.stat(storePath).catch(() => null),
       ]);
       applyBridgeOverlay(store, bridgeCfg);
+      if (localDeviceState) applyLocalDeviceOverlayFn(store, localDeviceState);
       lastBridgeConfigMtime = bst?.mtimeMs || 0;
       lastBridgeConfigSize = bst?.size || 0;
       lastStoreMtime = st?.mtimeMs || Date.now();
@@ -510,6 +646,9 @@ export function createStoreManager({
         onCorruptThread: (w) => threadWarnings.push(w),
       });
     }
+
+    localDeviceState = extractLocalFieldsFromStoreFn(store, localDeviceState);
+    await saveLocalDeviceStateFn(wsDir, localDeviceState).catch(() => {});
 
     recoveryMode = false;
     recoveryInfo = null;
@@ -526,7 +665,15 @@ export function createStoreManager({
       if (recoveryMode) {
         throw new Error("RECOVERY_MODE_READONLY");
       }
+      const wsDir = getWorkspaceDirFn();
       const storePath = getStorePath();
+      // 先抽取并落盘本机独占字段到 local-device.json（即使双向同步剥离 store.json，内存与本机隔离层仍保持完整）
+      const nextLocal = extractLocalFieldsFromStoreFn(store, localDeviceState);
+      localDeviceState = nextLocal;
+      await saveLocalDeviceStateFn(wsDir, nextLocal).catch((err) => {
+        log.warn("写入 local-device.json 失败", { error: err });
+      });
+
       await withFileLock(storePath, async () => {
         await syncExternalStoreChangesUnlocked({ includeThreads: false });
         if (recoveryMode) throw new Error("RECOVERY_MODE_READONLY");
@@ -542,6 +689,7 @@ export function createStoreManager({
             if (err?.code !== "ENOENT") throw err;
           }
         }
+        store.deletedEntities = normalizeDeletedEntities(store.deletedEntities);
         const clean = {
           version: 6,
           storageMode: "v6_jsonl",
@@ -549,8 +697,12 @@ export function createStoreManager({
           bots: store.bots || [],
           groups: store.groups || [],
           sections: store.sections || [],
+          deletedEntities: store.deletedEntities,
         };
-        await atomicWriteJsonFn(storePath, clean);
+        const isBidirectional =
+          store.studio?.nasBackup?.syncMode === "bidirectional" || nextLocal?.syncState?.syncMode === "bidirectional";
+        const diskPayload = isBidirectional ? sanitizeStoreForSyncFn(clean, { stripMachineOnly: true }) : clean;
+        await atomicWriteJsonFn(storePath, diskPayload);
         const st = await fs.stat(storePath).catch(() => null);
         lastStoreMtime = st?.mtimeMs || Date.now();
         lastStoreSize = st?.size || 0;
@@ -559,6 +711,71 @@ export function createStoreManager({
     const run = writeChain.then(op, op);
     writeChain = run.catch(() => {});
     return run;
+  }
+
+  /**
+   * 双向同步从 NAS 拉取/合并完磁盘文件后，串行排入 writeChain 安全重加载 store 与 threads 并重新叠加本机 local-device.json。
+   */
+  function reloadAfterSync({ reloadThreads = true } = {}) {
+    if (recoveryMode) return Promise.resolve({ ok: false, recoveryMode: true });
+    const op = async () => {
+      if (recoveryMode) return { ok: false, recoveryMode: true };
+      const wsDir = getWorkspaceDirFn();
+      const storePath = getStorePath();
+      const bridgePath = getBridgeConfigPathFn();
+      return withFileLock(storePath, async () => {
+        let disk = null;
+        try {
+          disk = await readJsonStrictFn(storePath, {
+            validate: isStoreShape,
+            fallback: () => null,
+          });
+        } catch (err) {
+          if (err instanceof CorruptFileError) {
+            await enterRecoveryMode(err, storePath);
+            return { ok: false, recoveryMode: true };
+          }
+          throw err;
+        }
+
+        if (disk) {
+          normalizeLoadedStore(disk);
+        }
+        secrets = await loadSecretsFn().catch(() => secrets);
+        localDeviceState = await loadLocalDeviceStateFn(wsDir).catch(() => localDeviceState);
+        const { bridgeCfg, bst } = await safeLoadBridgeOverlay(bridgePath);
+        applyBridgeOverlay(store, bridgeCfg);
+        if (localDeviceState) applyLocalDeviceOverlayFn(store, localDeviceState);
+
+        const st = await fs.stat(storePath).catch(() => null);
+        if (st) {
+          lastStoreMtime = st.mtimeMs;
+          lastStoreSize = st.size;
+        }
+        if (bst) {
+          lastBridgeConfigMtime = bst.mtimeMs;
+          lastBridgeConfigSize = bst.size;
+        }
+        if (reloadThreads) {
+          threadWarnings = [];
+          threads = await loadAllThreadsFn(null, {
+            onCorruptThread: (w) => threadWarnings.push(w),
+          });
+        }
+        return { ok: true, recoveryMode: false };
+      });
+    };
+    const run = writeChain.then(op, op);
+    writeChain = run.catch(() => {});
+    return run;
+  }
+
+  function markEntityDeleted(kind, entityId, deletedAt = Date.now()) {
+    if (!["bots", "groups", "sections"].includes(kind) || !entityId) return;
+    store.deletedEntities = normalizeDeletedEntities(store.deletedEntities, deletedAt);
+    const arr = store.deletedEntities[kind].filter((x) => x.id !== entityId);
+    arr.push({ id: String(entityId), deletedAt });
+    store.deletedEntities[kind] = arr;
   }
 
   async function restoreBackup(backupName) {
@@ -624,6 +841,10 @@ export function createStoreManager({
     setSecrets: (s) => {
       secrets = s;
     },
+    getLocalDeviceState: () => localDeviceState,
+    setLocalDeviceState: (s) => {
+      localDeviceState = s;
+    },
     isRecoveryMode: () => recoveryMode,
     getThreadWarnings: () => [...threadWarnings],
     getRecoveryInfo: async () => {
@@ -644,6 +865,8 @@ export function createStoreManager({
     },
     loadStore,
     persistStore,
+    reloadAfterSync,
+    markEntityDeleted,
     restoreBackup,
     syncExternalStoreChanges: (opts) => withFileLock(getStorePath(), () => syncExternalStoreChangesUnlocked(opts)),
   };

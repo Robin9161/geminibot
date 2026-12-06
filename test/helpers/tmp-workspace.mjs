@@ -10,13 +10,29 @@ import { closeIndexDb } from "../../src/lib/index-db.mjs";
  */
 export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = true } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const cfgDir = await fs.mkdtemp(path.join(os.tmpdir(), `${prefix}cfg-`));
   const hadPrevEnv = Object.hasOwn(process.env, "GEMINIBOT_WORKSPACE");
   const prevWorkspace = process.env.GEMINIBOT_WORKSPACE;
+  const hadPrevDeviceEnv = Object.hasOwn(process.env, "GEMINIBOT_DEVICE_FILE");
+  const prevDeviceFile = process.env.GEMINIBOT_DEVICE_FILE;
+  const hadPrevLocalDevEnv = Object.hasOwn(process.env, "GEMINIBOT_LOCAL_DEVICE_FILE");
+  const prevLocalDevFile = process.env.GEMINIBOT_LOCAL_DEVICE_FILE;
+  const hadPrevSecretsEnv = Object.hasOwn(process.env, "GEMINIBOT_SECRETS_FILE");
+  const prevSecretsFile = process.env.GEMINIBOT_SECRETS_FILE;
 
   await fs.mkdir(path.join(dir, "state", "logs"), { recursive: true });
 
   if (setEnv) {
     process.env.GEMINIBOT_WORKSPACE = dir;
+    if (!hadPrevDeviceEnv) {
+      process.env.GEMINIBOT_DEVICE_FILE = path.join(cfgDir, "device.json");
+    }
+    if (!hadPrevLocalDevEnv) {
+      process.env.GEMINIBOT_LOCAL_DEVICE_FILE = path.join(cfgDir, "local-device.json");
+    }
+    if (!hadPrevSecretsEnv) {
+      process.env.GEMINIBOT_SECRETS_FILE = path.join(cfgDir, "secrets.json");
+    }
   }
 
   let cleaned = false;
@@ -34,6 +50,21 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
       } else {
         delete process.env.GEMINIBOT_WORKSPACE;
       }
+      if (hadPrevDeviceEnv) {
+        process.env.GEMINIBOT_DEVICE_FILE = prevDeviceFile;
+      } else {
+        delete process.env.GEMINIBOT_DEVICE_FILE;
+      }
+      if (hadPrevLocalDevEnv) {
+        process.env.GEMINIBOT_LOCAL_DEVICE_FILE = prevLocalDevFile;
+      } else {
+        delete process.env.GEMINIBOT_LOCAL_DEVICE_FILE;
+      }
+      if (hadPrevSecretsEnv) {
+        process.env.GEMINIBOT_SECRETS_FILE = prevSecretsFile;
+      } else {
+        delete process.env.GEMINIBOT_SECRETS_FILE;
+      }
     }
 
     // Windows 下偶发文件句柄延迟释放，配合重试保证临时目录彻底清理
@@ -43,19 +74,23 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
         if (fsSync.existsSync(dir)) {
           await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
         }
+        if (fsSync.existsSync(cfgDir)) {
+          await fs.rm(cfgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
+        }
         return;
       } catch (err) {
         lastErr = err;
         await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
       }
     }
-    if (lastErr && fsSync.existsSync(dir)) {
+    if (lastErr && (fsSync.existsSync(dir) || fsSync.existsSync(cfgDir))) {
       throw lastErr;
     }
   }
 
   return {
     dir,
+    cfgDir,
     stateDir: path.join(dir, "state"),
     logsDir: path.join(dir, "state", "logs"),
     cleanup,

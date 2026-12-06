@@ -81,6 +81,10 @@ export function createRoutineScheduler({
   getSecrets = () => ({}),
   getWorkspaceDirFn = getWorkspaceDir,
   isRecoveryModeFn = () => false,
+  canExecuteAutoRoutineFn = null,
+  claimClusterRunFn = null,
+  completeClusterRunFn = null,
+  getClusterDailyUsageFn = null,
   nowFn = Date.now,
   retryDelayMs = DEFAULT_ROUTINE_RETRY_MS,
   maxAutoFailuresPerDay = MAX_ROUTINE_AUTO_FAILURES,
@@ -91,6 +95,22 @@ export function createRoutineScheduler({
 
   const inFlightBots = new Set();
   const routineRetryAfter = new Map();
+  let cachedClusterDailyUsage = null;
+  let cachedClusterUsageAtMs = 0;
+
+  async function refreshClusterDailyUsage() {
+    if (typeof getClusterDailyUsageFn !== "function") return null;
+    try {
+      const usage = await getClusterDailyUsageFn();
+      if (usage && typeof usage === "object") {
+        cachedClusterDailyUsage = usage;
+      }
+      cachedClusterUsageAtMs = nowFn();
+      return cachedClusterDailyUsage;
+    } catch {
+      return cachedClusterDailyUsage;
+    }
+  }
 
   async function triggerRoutine(bot, { auto = false } = {}) {
     if (!bot || !bot.id) return { ok: false, skipped: true, reason: "INVALID_BOT" };
@@ -111,9 +131,12 @@ export function createRoutineScheduler({
       };
     }
 
+    const clusterDailyUsage =
+      typeof getClusterDailyUsageFn === "function" ? await refreshClusterDailyUsage() : null;
     const budgetSync = syncBudgetPauseState(storePre, {
       today: date,
       isBackground: Boolean(auto),
+      clusterDailyUsage,
     });
     if (budgetSync.changed) {
       await persistStore?.().catch(() => {});
@@ -126,6 +149,13 @@ export function createRoutineScheduler({
         pausedByBudget: Boolean(budgetSync.paused),
         message: budgetSync.check.reason,
       };
+    }
+
+    if (auto && typeof canExecuteAutoRoutineFn === "function") {
+      const allowedHost = await canExecuteAutoRoutineFn(bot, { date }).catch(() => false);
+      if (!allowedHost) {
+        return { ok: false, skipped: true, reason: "NOT_CLUSTER_HOST" };
+      }
     }
 
     if (bot.routine) {
@@ -187,6 +217,25 @@ export function createRoutineScheduler({
         return { ok: false, skipped: true, reason: skipReason || "LOCKED" };
       }
 
+      if (auto && typeof claimClusterRunFn === "function") {
+        const clusterClaim = await claimClusterRunFn({ kind: "routine", key: bot.id, date });
+        if (!clusterClaim?.claimed) {
+          await withFileLock(lockPath, async () => {
+            const lockDoc = await readJsonStrict(lockPath, { fallback: () => ({ runs: {} }) }).catch(() => ({ runs: {} }));
+            if (clusterClaim?.reason === "ALREADY_DONE" && bot.routine) {
+              bot.routine.lastRunDate = date;
+              lockDoc.runs ||= {};
+              lockDoc.runs[bot.id] = { date, pid: process.pid, status: "done", finishedAt: nowFn() };
+              await atomicWriteJson(lockPath, lockDoc);
+            } else if (lockDoc.runs?.[bot.id]?.status === "running") {
+              delete lockDoc.runs[bot.id];
+              await atomicWriteJson(lockPath, lockDoc);
+            }
+          }).catch(() => {});
+          return { ok: false, skipped: true, reason: clusterClaim?.reason || "CLUSTER_ALREADY_CLAIMED" };
+        }
+      }
+
       let okRun = false;
       let runErrMsg = "";
       try {
@@ -230,6 +279,15 @@ export function createRoutineScheduler({
       }
 
       const endMs = nowFn();
+      if (auto && typeof completeClusterRunFn === "function") {
+        await completeClusterRunFn({
+          kind: "routine",
+          key: bot.id,
+          date,
+          status: okRun ? "done" : "failed",
+          error: runErrMsg,
+        }).catch(() => {});
+      }
       await withFileLock(lockPath, async () => {
         const lockDoc = await readJsonStrict(lockPath, {
           fallback: () => ({ runs: {} }),
@@ -297,7 +355,21 @@ export function createRoutineScheduler({
     if (store?.studio?.vacationMode) return [];
     const nowMs = nowFn();
     const { date, hhmm } = getLocalNow(nowMs);
-    const budgetSync = syncBudgetPauseState(store, { today: date, isBackground: true });
+    if (typeof getClusterDailyUsageFn === "function") {
+      const cacheStale = !cachedClusterUsageAtMs || nowMs - cachedClusterUsageAtMs >= 30_000;
+      if (cacheStale) {
+        refreshClusterDailyUsage().catch(() => {});
+        // 缓存未就绪或过期时，若当前已处于预算熔断，不凭旧缓存误解除熔断
+        if (store?.studio?.modelRouting?.pausedByBudget) {
+          return [];
+        }
+      }
+    }
+    const budgetSync = syncBudgetPauseState(store, {
+      today: date,
+      isBackground: true,
+      clusterDailyUsage: cachedClusterDailyUsage,
+    });
     if (budgetSync.changed) {
       persistStore?.().catch(() => {});
     }
@@ -336,6 +408,7 @@ export function createRoutineScheduler({
     },
     triggerRoutine,
     tickAutoRoutines,
+    refreshClusterDailyUsage,
     getRetryAfter: (botId) => routineRetryAfter.get(botId) || 0,
   };
 }

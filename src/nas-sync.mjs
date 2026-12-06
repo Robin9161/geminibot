@@ -22,20 +22,46 @@ import {
 const execFileAsync = promisify(execFile);
 const log = createLogger("nas-sync");
 
-const ALLOWED_ENTRIES = ["diaries", "topics", "state", "attachments", "data", "archive", "README.md", "AGENTS.md"];
+const ALLOWED_ENTRIES = [
+  "diaries",
+  "topics",
+  "digests",
+  "reviews",
+  "state",
+  "attachments",
+  "data",
+  "archive",
+  "README.md",
+  "AGENTS.md",
+];
 const SKIP_BASENAMES = new Set([
   ".git",
   ".plugin-src",
   "workspaces",
   ".DS_Store",
+  "Thumbs.db",
+  "desktop.ini",
+  "bridge-config.json",
+  "local-device.json",
+  "device.json",
+  "secrets.json",
+  ".writer.lock.json",
+  ".feishu-pair.json",
+  ".migrated.json",
   ".nas-sync-manifest.json",
+  ".nas-sync-manifest-v2.json",
+  ".remote-attachments.json",
   ".secrets.local.json",
   ".daemon.pid",
   ".daemon-status.json",
   ".server-status.json",
+  ".routine.lock",
+  ".decision-reminder.lock",
+  "feishu-daemon-launch.cmd",
   ".versions",
   ".snapshots",
   ".deadletter",
+  "sync-cache",
 ]);
 
 const MAX_SNAPSHOTS = 8;
@@ -45,7 +71,10 @@ const IPV6_PURE_RE = /^[0-9a-fA-F:]+$/;
 export const DEFAULT_NAS_CONFIG = {
   enabled: false,
   mode: "webdav",
+  syncMode: "backup",
   schedule: "manual",
+  autoIntervalSec: 60,
+  lazyAttachmentThresholdBytes: 1024 * 1024,
   webdavUrl: "",
   webdavUser: "",
   webdavPass: "",
@@ -464,6 +493,8 @@ export function shouldSkipSyncPath(relPath, baseName, { excludeThreads = false }
     normRel.startsWith("state/inbox/") ||
     normRel === "state/logs" ||
     normRel.startsWith("state/logs/") ||
+    normRel === "state/sync-cache" ||
+    normRel.startsWith("state/sync-cache/") ||
     normRel.includes("/.deadletter/") ||
     normRel.endsWith("/.deadletter")
   ) {
@@ -478,9 +509,11 @@ function isWithinRealRoot(candidateReal, rootReal) {
   if (process.platform === "win32") {
     const c = candidateReal.toLowerCase();
     const r = rootReal.toLowerCase();
-    return c === r || c.startsWith(r + path.sep);
+    const rPrefix = r.endsWith(path.sep) ? r : r + path.sep;
+    return c === r || c.startsWith(rPrefix);
   }
-  return candidateReal === rootReal || candidateReal.startsWith(rootReal + path.sep);
+  const rPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+  return candidateReal === rootReal || candidateReal.startsWith(rPrefix);
 }
 
 export async function collectSyncFiles({ excludeThreads = false, workspaceDir = getWorkspaceDir() } = {}) {
@@ -562,11 +595,25 @@ export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false,
     "--exclude=/state/inbox/**",
     "--exclude=/state/logs",
     "--exclude=/state/logs/**",
+    "--exclude=/state/sync-cache",
+    "--exclude=/state/sync-cache/**",
+    "--exclude=/state/bridge-config.json",
+    "--exclude=local-device.json",
+    "--exclude=device.json",
+    "--exclude=secrets.json",
+    "--exclude=.feishu-pair.json",
+    "--exclude=.migrated.json",
     "--exclude=.nas-sync-manifest.json",
+    "--exclude=.nas-sync-manifest-v2.json",
+    "--exclude=.remote-attachments.json",
+    "--exclude=.routine.lock",
+    "--exclude=.decision-reminder.lock",
+    "--exclude=feishu-daemon-launch.cmd",
     "--exclude=.secrets.local.json",
     "--exclude=.daemon.pid",
     "--exclude=.daemon-status.json",
     "--exclude=.DS_Store",
+    "--exclude=Thumbs.db",
     "--exclude=.versions",
     "--exclude=.versions/**",
     "--exclude=.snapshots",
@@ -577,7 +624,7 @@ export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false,
   if (excludeThreads) {
     args.push("--exclude=/state/threads", "--exclude=/state/threads/**");
   }
-  for (const dir of ["diaries", "topics", "state", "attachments", "data", "archive"]) {
+  for (const dir of ["diaries", "topics", "digests", "reviews", "state", "attachments", "data", "archive"]) {
     args.push(`--include=/${dir}/`, `--include=/${dir}/**`);
   }
   for (const f of ["README.md", "AGENTS.md"]) {

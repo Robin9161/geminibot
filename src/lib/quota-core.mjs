@@ -140,11 +140,37 @@ function pruneDailyUsage(dailyUsage, maxDays = 30) {
 }
 
 /**
- * 检查每日调用预算上限（总调用上限 & 后台自动任务上限）。
+ * 合并单机 dailyUsage 与按设备分桶汇总的 clusterDailyUsage（优先采用存在记录日期的跨设备分桶汇总）。
  */
-export function checkDailyBudgetLimit(store, { isBackground = false, today = getLocalDate() } = {}) {
+export function resolveEffectiveDailyRow(routing = {}, dateStr = "", clusterDailyUsage = null) {
+  const localRow = routing?.dailyUsage?.[dateStr] || {};
+  const clusterRow = clusterDailyUsage?.[dateStr] || null;
+  if (!clusterRow) return localRow;
+  const clusterTotal = Number(clusterRow.totalCalls || 0);
+  const clusterBg = Number(clusterRow.backgroundCalls || 0);
+  const localTotal = Number(localRow.totalCalls || 0);
+  const localBg = Number(localRow.backgroundCalls || 0);
+  if (clusterTotal === 0) return localRow;
+  // 无论单机还是多机协同，同日升版过渡期间均以不低于单机已有计数的高水位为准
+  if (localTotal > clusterTotal || localBg > clusterBg) {
+    return {
+      ...clusterRow,
+      totalCalls: Math.max(clusterTotal, localTotal),
+      backgroundCalls: Math.max(clusterBg, localBg),
+    };
+  }
+  return clusterRow;
+}
+
+/**
+ * 检查每日调用预算上限（总调用上限 & 后台自动任务上限；支持传入跨设备分桶汇总）。
+ */
+export function checkDailyBudgetLimit(
+  store,
+  { isBackground = false, today = getLocalDate(), clusterDailyUsage = null } = {}
+) {
   const routing = store?.studio?.modelRouting || {};
-  const day = routing.dailyUsage?.[today] || {};
+  const day = resolveEffectiveDailyRow(routing, today, clusterDailyUsage);
   const totalUsed = Number(day.totalCalls || 0);
   const bgUsed = Number(day.backgroundCalls || 0);
 
@@ -215,9 +241,17 @@ export function checkDailyBudgetLimit(store, { isBackground = false, today = get
 /**
  * 同步后台预算熔断状态：触顶记录 pausedByBudget，次日或提高预算后自动恢复。
  */
-export function syncBudgetPauseState(store, { today = getLocalDate(), isBackground = true } = {}) {
+export function syncBudgetPauseState(
+  store,
+  { today = getLocalDate(), isBackground = true, clusterDailyUsage = null } = {}
+) {
   if (!store?.studio) {
-    return { changed: false, paused: false, reason: "", check: checkDailyBudgetLimit(store, { isBackground, today }) };
+    return {
+      changed: false,
+      paused: false,
+      reason: "",
+      check: checkDailyBudgetLimit(store, { isBackground, today, clusterDailyUsage }),
+    };
   }
   store.studio.modelRouting ||= {
     autoFallback: true,
@@ -226,8 +260,8 @@ export function syncBudgetPauseState(store, { today = getLocalDate(), isBackgrou
     usageStats: {},
   };
   const routing = store.studio.modelRouting;
-  const totalCheck = checkDailyBudgetLimit(store, { isBackground: false, today });
-  const bgCheck = checkDailyBudgetLimit(store, { isBackground: true, today });
+  const totalCheck = checkDailyBudgetLimit(store, { isBackground: false, today, clusterDailyUsage });
+  const bgCheck = checkDailyBudgetLimit(store, { isBackground: true, today, clusterDailyUsage });
   const check = isBackground ? bgCheck : totalCheck;
   let changed = false;
 
@@ -344,9 +378,12 @@ export function recordModelUsage({
 }
 
 /**
- * 汇总「角色 × 任务类型 × 近 N 天趋势」多维额度透视表与预算状态。
+ * 汇总「角色 × 任务类型 × 近 N 天趋势 × 设备分摊」多维额度透视表与预算状态。
  */
-export function summarizeQuotaBreakdown(store, { days = 14, today = getLocalDate() } = {}) {
+export function summarizeQuotaBreakdown(
+  store,
+  { days = 14, today = getLocalDate(), clusterDailyUsage = null } = {}
+) {
   const nDays = Math.max(1, Math.min(30, Number(days) || 14));
   const routing = store?.studio?.modelRouting || {};
   const usageStats = routing.usageStats || {};
@@ -369,7 +406,7 @@ export function summarizeQuotaBreakdown(store, { days = 14, today = getLocalDate
   };
 
   const botIds = new Set([...Object.keys(usageStats)]);
-  for (const d of Object.values(dailyUsage)) {
+  for (const d of [...Object.values(dailyUsage), ...(clusterDailyUsage ? Object.values(clusterDailyUsage) : [])]) {
     if (d?.byBot && typeof d.byBot === "object") {
       for (const bid of Object.keys(d.byBot)) botIds.add(bid);
     }
@@ -420,7 +457,7 @@ export function summarizeQuotaBreakdown(store, { days = 14, today = getLocalDate
   const trend = [];
   for (let offset = -(nDays - 1); offset <= 0; offset += 1) {
     const date = shiftIsoDate(today, offset);
-    const d = dailyUsage[date] || {};
+    const d = resolveEffectiveDailyRow(routing, date, clusterDailyUsage);
     const byTask = emptyTaskCounter();
     for (const k of VALID_TASK_TYPES) {
       byTask[k] = Number(d.byTask?.[k] || 0);
@@ -438,6 +475,7 @@ export function summarizeQuotaBreakdown(store, { days = 14, today = getLocalDate
       byPool,
       byTask,
       byBot: { ...(d.byBot || {}) },
+      ...(d.byDevice ? { byDevice: d.byDevice } : {}),
     });
   }
 
@@ -450,8 +488,8 @@ export function summarizeQuotaBreakdown(store, { days = 14, today = getLocalDate
     byBot: {},
   };
 
-  const totalCheck = checkDailyBudgetLimit(store, { isBackground: false, today });
-  const backgroundCheck = checkDailyBudgetLimit(store, { isBackground: true, today });
+  const totalCheck = checkDailyBudgetLimit(store, { isBackground: false, today, clusterDailyUsage });
+  const backgroundCheck = checkDailyBudgetLimit(store, { isBackground: true, today, clusterDailyUsage });
   const stalePauseCleared = routing.pausedByBudget && routing.budgetPauseDate && routing.budgetPauseDate !== today;
   const pausedByBudget = Boolean(
     !stalePauseCleared && (!totalCheck.allowed || !backgroundCheck.allowed || (routing.pausedByBudget && routing.budgetPauseDate === today))
