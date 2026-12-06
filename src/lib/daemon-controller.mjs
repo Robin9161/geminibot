@@ -135,9 +135,7 @@ export function createDaemonStateController({
 
     const legacyMap = raw.threads;
     delete raw.threads;
-    if (bridgeCfg) {
-      applyOverlayFn?.(raw, bridgeCfg);
-    }
+    applyOverlayFn?.(raw, bridgeCfg || null);
 
     store.version = raw.version || 6;
     store.storageMode = raw.storageMode || "v6_jsonl";
@@ -354,4 +352,63 @@ export async function checkAndPushMorningBrief({
   }
 
   return { pushed: false, reason: "push_failed", pushRes };
+}
+
+/**
+ * 双向模式下判定飞书后台守护是否仍持有集群主控权：
+ * - 同机 server 在线时由 server 周期写 local-device.json 的 holdingFeishuHost，daemon 以此为准避免因自身未跑集群 tick 被误杀；
+ * - 同机 server 离线后由 daemon 接棒跑集群心跳，直接以 daemon 进程内 clusterRuntime.isHoldingFeishuHost() 为准。
+ */
+export async function resolveDaemonFeishuHostAllowed({
+  workspaceDir,
+  isBidirectional = false,
+  serverOnline = false,
+  isClusterHoldingHostFn = null,
+  loadLocalDeviceStateFn = null,
+} = {}) {
+  if (!isBidirectional) return true;
+  if (serverOnline) {
+    if (typeof loadLocalDeviceStateFn !== "function") return false;
+    const localDev = await loadLocalDeviceStateFn(workspaceDir).catch(() => null);
+    return Boolean(localDev?.feishuLocal?.holdingFeishuHost);
+  }
+  return Boolean(typeof isClusterHoldingHostFn === "function" ? isClusterHoldingHostFn() : false);
+}
+
+/**
+ * 统一协调 daemon 的单写者租约：server 在线或恢复模式让出；server 离线时无论当前是否持租都主动尝试获取或续期。
+ */
+export async function reconcileDaemonWriterLease({
+  workspaceDir,
+  recoveryMode = false,
+  serverOnline = false,
+  holdingWriterLease = false,
+  acquireFn,
+  renewFn,
+  releaseFn,
+} = {}) {
+  if (recoveryMode || serverOnline) {
+    if (holdingWriterLease && typeof releaseFn === "function") {
+      await releaseFn({ workspaceDir }).catch(() => {});
+    }
+    return {
+      holdingWriterLease: false,
+      changed: Boolean(holdingWriterLease),
+      action: holdingWriterLease ? "released" : "noop",
+    };
+  }
+  if (!holdingWriterLease) {
+    const res = typeof acquireFn === "function" ? await acquireFn({ workspaceDir }).catch(() => ({ ok: false })) : { ok: false };
+    return {
+      holdingWriterLease: Boolean(res?.ok),
+      changed: Boolean(res?.ok),
+      action: res?.ok ? "acquired" : "busy",
+    };
+  }
+  const res = typeof renewFn === "function" ? await renewFn({ workspaceDir }).catch(() => ({ ok: false })) : { ok: false };
+  return {
+    holdingWriterLease: Boolean(res?.ok),
+    changed: !res?.ok,
+    action: res?.ok ? "renewed" : "lost",
+  };
 }

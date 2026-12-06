@@ -33,6 +33,7 @@ import { renderSidebarDOM } from "./ui/sidebar.js";
 import { createInitialState, setThreadDraft } from "./ui/state.js";
 import { loadAtlasData, loadAtlasDecisionsData } from "./view-atlas.js";
 import { loadCalendarData } from "./view-calendar.js";
+import { loadDiyTabData } from "./view-diy.js";
 
 const app = new App({ name: "GeminiBot Studio", version: APP_VERSION }, {});
 const state = createInitialState();
@@ -150,6 +151,8 @@ function setView(v) {
         void loadAtlasDecisionsData({ app, state, renderMain });
       }
     });
+  } else if (v === "diy") {
+    void loadDiyTabData({ app, state, renderMain, showToast, tab: state.diyTab });
   }
 }
 

@@ -17,6 +17,7 @@ import {
   loadTopicCards,
   pickSafeRecentThreadMsg,
 } from "./drawer-store.mjs";
+import { normalizeDeviceMentionToken } from "./lib/device-identity.mjs";
 import { atomicWriteJson } from "./lib/storage.mjs";
 import { syncToNas } from "./nas-sync.mjs";
 import { getFeishuPairPath, writeSecuredJsonFile } from "./secrets-store.mjs";
@@ -661,7 +662,189 @@ function findBotForMenuKey(store, key) {
   return bots.find(fn) || null;
 }
 
-export function buildControlPanelCard(store, { notice = "" } = {}) {
+function matchMentionCandidate(rawTokNfc, candRaw) {
+  const candNfc = String(candRaw || "").trim().normalize("NFC");
+  if (!candNfc || !rawTokNfc) return null;
+  const tokLower = rawTokNfc.toLowerCase();
+  const candLower = candNfc.toLowerCase();
+  if (tokLower === candLower) {
+    return { exact: true, normLen: candLower.length, remainder: "" };
+  }
+  if (!tokLower.startsWith(candLower)) return null;
+  let cut = Math.min(rawTokNfc.length, candNfc.length);
+  while (cut > 0 && rawTokNfc.slice(0, cut).toLowerCase().length > candLower.length) cut--;
+  while (cut < rawTokNfc.length && rawTokNfc.slice(0, cut).toLowerCase() !== candLower) cut++;
+  if (rawTokNfc.slice(0, cut).toLowerCase() !== candLower) return null;
+  return {
+    exact: false,
+    normLen: candLower.length,
+    remainder: rawTokNfc.slice(cut).trim(),
+  };
+}
+
+async function isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn = null) {
+  if (typeof isHostAuthorizedFn === "function") {
+    const allowed = Boolean(await Promise.resolve(isHostAuthorizedFn()).catch(() => false));
+    if (!allowed) {
+      stopFeishuBridge();
+    }
+    return allowed;
+  }
+  if (
+    clusterRuntime?.isBidirectionalActive?.() &&
+    typeof clusterRuntime.isHoldingFeishuHost === "function" &&
+    !clusterRuntime.isHoldingFeishuHost()
+  ) {
+    stopFeishuBridge();
+    return false;
+  }
+  return true;
+}
+
+export function parseFeishuMentions(text, { devices = [], bots = [] } = {}) {
+  let rest = String(text || "").trim();
+  let targetDevice = null;
+  let targetBot = null;
+  let matchedDeviceToken = "";
+  let matchedBotToken = "";
+
+  const activeBots = Array.isArray(bots) ? bots : [];
+  const devMatchers = [];
+  for (const d of Array.isArray(devices) ? devices : []) {
+    if (!d || d.revoked) continue;
+    const tokens = [d.name, ...(Array.isArray(d.aliases) ? d.aliases : [])]
+      .map((t) => String(t || "").trim())
+      .filter(Boolean);
+    for (const tk of tokens) {
+      devMatchers.push({ raw: tk, device: d });
+    }
+  }
+
+  for (let i = 0; i < 2; i++) {
+    const m = rest.match(/^@([^\s@，。！？,.:;：；、]+)\s*([\s\S]*)/);
+    if (!m) break;
+    const rawTok = m[1];
+    const rawTokNfc = rawTok.normalize("NFC");
+    const after = (m[2] || "").trim();
+    const candidates = [];
+
+    if (!targetDevice) {
+      for (const dm of devMatchers) {
+        const hit = matchMentionCandidate(rawTokNfc, dm.raw);
+        if (hit) candidates.push({ kind: "device", item: dm.device, ...hit });
+      }
+    }
+    if (!targetBot) {
+      for (const b of activeBots) {
+        const hit = matchMentionCandidate(rawTokNfc, b?.name);
+        if (hit) candidates.push({ kind: "bot", item: b, ...hit });
+      }
+    }
+    if (!candidates.length) break;
+
+    candidates.sort((a, b) => {
+      if (Number(b.exact) !== Number(a.exact)) return Number(b.exact) - Number(a.exact);
+      if (b.normLen !== a.normLen) return b.normLen - a.normLen;
+      return a.kind === b.kind ? 0 : a.kind === "device" ? -1 : 1;
+    });
+    const best = candidates[0];
+    if (best.kind === "device") {
+      targetDevice = best.item;
+      matchedDeviceToken = rawTok;
+    } else {
+      targetBot = best.item;
+      matchedBotToken = rawTok;
+    }
+    rest = [best.remainder, after].filter(Boolean).join(" ").trim();
+  }
+
+  return {
+    targetDevice,
+    targetBot,
+    bodyText: rest,
+    matchedDeviceToken,
+    matchedBotToken,
+  };
+}
+
+export function buildDevicesControlCard({ devices = [], lease = null, selfDeviceId = "", pendingOfflineCount = 0 } = {}) {
+  const lines = [];
+  const list = Array.isArray(devices) ? devices : [];
+  if (!list.length) {
+    lines.push("暂无已登记的多设备成员。请先在桌面端开启「多设备双向无损同步」。");
+  } else {
+    for (const d of list) {
+      const statusBadge = d.online ? "🟢 在线" : "⚪ 离线";
+      const selfTag = d.deviceId === selfDeviceId ? "（本机）" : "";
+      const hostTag = lease?.hostDeviceId === d.deviceId || d.holdingFeishuHost ? " · 👑 飞书主控" : "";
+      const aliasStr = Array.isArray(d.aliases) && d.aliases.length ? ` · 别名：${d.aliases.join(" / ")}` : "";
+      const offCnt = Number(d.pendingOfflineCount || 0) > 0 ? ` · 待机队列 ${d.pendingOfflineCount}` : "";
+      lines.push(`- ${statusBadge} **${d.name}**${selfTag}${hostTag}${aliasStr}${offCnt}`);
+    }
+  }
+  lines.push("");
+  lines.push(`💡 使用提示：直接发送 \`@设备名 任务内容\` 或 \`@设备名 @角色名 任务内容\` 定向派单。${pendingOfflineCount ? `\n⏳ 当前共有 ${pendingOfflineCount} 条离线待确认/待执行任务。` : ""}`);
+
+  return {
+    config: { wide_screen_mode: true },
+    header: { template: "blue", title: { tag: "plain_text", content: "🖥️ GeminiBot 多设备协同中心" } },
+    elements: [
+      { tag: "markdown", content: lines.join("\n") },
+      {
+        tag: "action",
+        actions: [
+          cardBtn("🎛️ 打开主控台", { action: "open_panel" }, "primary"),
+          cardBtn("📊 运行状态", { action: "studio_status" }, "default"),
+        ],
+      },
+    ],
+  };
+}
+
+export function buildOfflineDeviceChoiceCard({
+  targetDevice,
+  hostDeviceName = "当前主控",
+  taskId,
+  botName = "",
+  promptPreview = "",
+} = {}) {
+  const targetName = targetDevice?.name || targetDevice?.deviceId || "目标设备";
+  const cleanPreview = String(promptPreview || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  const lines = [
+    `目标设备「**${targetName}**」当前离线，无法实时读取该设备独有的本地目录或应用环境。`,
+    botName ? `- 指定角色：**${botName}**` : "- 路由方式：主控智能分派",
+    cleanPreview ? `- 任务内容：\`${cleanPreview}\`` : "",
+    "",
+    `请选择处理方式（24 小时内有效）：`,
+    `- **📥 入队等上线执行**：待「${targetName}」开机连入绿联 NAS 后自动领单并回传飞书；`,
+    `- **⚡ 改由当前主控代办**：立即由在线主控「**${hostDeviceName}**」基于已同步知识库为您处理。`,
+  ].filter(Boolean);
+
+  return {
+    config: { wide_screen_mode: true },
+    header: { template: "orange", title: { tag: "plain_text", content: `💤 ${targetName} 当前离线 · 请选择派单方式` } },
+    elements: [
+      { tag: "markdown", content: lines.join("\n") },
+      {
+        tag: "action",
+        actions: [
+          cardBtn(
+            "📥 入队等上线执行",
+            { action: "offline_dispatch_queue", taskId, targetDeviceId: targetDevice?.deviceId || "" },
+            "primary"
+          ),
+          cardBtn(
+            "⚡ 改由当前主控代办",
+            { action: "offline_dispatch_host", taskId, targetDeviceId: targetDevice?.deviceId || "" },
+            "default"
+          ),
+        ],
+      },
+    ],
+  };
+}
+
+export function buildControlPanelCard(store, { notice = "", clusterStatus = null } = {}) {
   const activeBots = getActiveBots(store);
   const activeBotId = store?.studio?.feishu?.activeBotId || "";
   const lockedBot = activeBotId ? activeBots.find((b) => b.id === activeBotId) : null;
@@ -671,14 +854,23 @@ export function buildControlPanelCard(store, { notice = "" } = {}) {
 
   const nasCfg = store?.studio?.nasBackup || {};
   const nasLine = nasCfg.enabled
-    ? `☁️ NAS 备份：上次同步 ${nasCfg.lastSyncAt || "待执行"}`
-    : "☁️ NAS 备份：未开启";
+    ? `☁️ NAS 同步：上次同步 ${nasCfg.lastSyncAt || "待执行"}`
+    : "☁️ NAS 同步：未开启";
 
   const mdLines = [];
   if (notice) mdLines.push(`> ${notice}\n`);
   mdLines.push(modeLabel);
   mdLines.push(`👥 在线伙伴：${activeBots.length} 位 · ${nasLine}`);
-  mdLines.push("💡 点击下方按钮**切换角色 / 快捷操作**，或直接输入 `@角色名 内容` 单次指定。");
+  if (clusterStatus?.bidirectionalActive) {
+    mdLines.push(
+      `🖥️ 多设备集群：${clusterStatus.onlineDevices || 1}/${clusterStatus.totalDevices || 1} 台在线 · 主控「${clusterStatus.deviceName || "当前设备"}」`
+    );
+  }
+  mdLines.push(
+    clusterStatus?.bidirectionalActive
+      ? "💡 输入 `@角色名 内容` 或 `@设备名 @角色名 内容` 单次定向，也可发送 `/设备` 查看离线/在线成员。"
+      : "💡 点击下方按钮**切换角色 / 快捷操作**，或直接输入 `@角色名 内容` 单次指定。"
+  );
 
   const roleActions = [
     cardBtn("🎛️ 主控", { action: "switch_bot", botId: "", inPlace: true }, !lockedBot ? "primary" : "default"),
@@ -694,7 +886,8 @@ export function buildControlPanelCard(store, { notice = "" } = {}) {
   const utilActions = [
     cardBtn("📋 今日简报", { action: "today_brief" }, "default"),
     cardBtn("📌 最近选题", { action: "recent_topics" }, "default"),
-    cardBtn("☁️ 立即备份 NAS", { action: "nas_sync_now" }, "default"),
+    ...(clusterStatus?.bidirectionalActive ? [cardBtn("🖥️ 多设备", { action: "show_devices" }, "default")] : []),
+    cardBtn("☁️ 立即同步 NAS", { action: "nas_sync_now" }, "default"),
     cardBtn("📊 运行状态", { action: "studio_status" }, "default"),
   ];
 
@@ -784,7 +977,7 @@ async function buildRecentTopicsCard() {
   };
 }
 
-function buildStudioStatusCard(store) {
+function buildStudioStatusCard(store, { clusterStatus = null } = {}) {
   const daemon = getDaemonStatus();
   const activeBots = getActiveBots(store);
   const activeBotId = store?.studio?.feishu?.activeBotId || "";
@@ -794,8 +987,13 @@ function buildStudioStatusCard(store) {
     `- **飞书长连接**：${daemon.running ? `后台守护运行中 (PID ${daemon.pid} · ${daemon.feishuState})` : `工作台桥接 (${bridge.state})`}`,
     `- **对话模式**：${locked ? `🔒 已切换「${locked.name}」` : "🎛️ 主控自动调度"}`,
     `- **在岗角色**：${activeBots.map((b) => b.name).join("、")}`,
-    `- **NAS 备份**：${nasCfg.enabled ? `${nasCfg.mountPath || nasCfg.webdavUrl}（上次：${nasCfg.lastSyncAt || "未同步"} · ${nasCfg.lastStatus || "就绪"}）` : "未开启"}`,
+    `- **NAS 同步**：${nasCfg.enabled ? `${nasCfg.syncMode === "bidirectional" ? "多设备双向无损 · " : ""}${nasCfg.mountPath || nasCfg.webdavUrl}（上次：${nasCfg.lastSyncAt || "未同步"} · ${nasCfg.lastStatus || "就绪"}）` : "未开启"}`,
   ];
+  if (clusterStatus?.bidirectionalActive) {
+    lines.push(
+      `- **设备集群**：${clusterStatus.onlineDevices || 1}/${clusterStatus.totalDevices || 1} 台在线 · 主控「${clusterStatus.deviceName || "本机"}」`
+    );
+  }
   return {
     config: { wide_screen_mode: true },
     header: { template: "blue", title: { tag: "plain_text", content: "📊 GeminiBot 运行状态" } },
@@ -805,7 +1003,8 @@ function buildStudioStatusCard(store) {
         tag: "action",
         actions: [
           cardBtn("🎛️ 控制台", { action: "open_panel" }, "primary"),
-          cardBtn("☁️ 立即备份 NAS", { action: "nas_sync_now" }, "default"),
+          ...(clusterStatus?.bidirectionalActive ? [cardBtn("🖥️ 设备列表", { action: "show_devices" }, "default")] : []),
+          cardBtn("☁️ 立即同步 NAS", { action: "nas_sync_now" }, "default"),
         ],
       },
     ],
@@ -852,6 +1051,8 @@ export async function sendFeishuMessage({
   card = null,
   headerTemplate = "orange",
   footerActions = [],
+  uuid = "",
+  sourceDeviceMeta = null,
   clientFactory = null,
 }) {
   const client = getOrCreateRestClient({ appId, appSecret, clientFactory });
@@ -859,13 +1060,27 @@ export async function sendFeishuMessage({
   const receiveType = chatId ? "chat_id" : "open_id";
   if (!client || !receiveId) return { ok: false, message: "飞书长连接尚未绑定会话" };
 
+  const devFooterText = sourceDeviceMeta?.deviceName
+    ? `📍 ${sourceDeviceMeta.deviceName}${sourceDeviceMeta.modelId ? ` · ${sourceDeviceMeta.modelId}` : ""}`
+    : "";
+
   let payload;
   if (card) {
-    payload = { msg_type: "interactive", content: JSON.stringify(card) };
+    let finalCard = card;
+    if (devFooterText && Array.isArray(card.elements)) {
+      finalCard = {
+        ...card,
+        elements: [
+          ...card.elements,
+          { tag: "note", elements: [{ tag: "plain_text", content: devFooterText }] },
+        ],
+      };
+    }
+    payload = { msg_type: "interactive", content: JSON.stringify(finalCard) };
   } else {
     const clean = String(text || "").trim().slice(0, 3600);
     const hasFooter = Array.isArray(footerActions) && footerActions.length > 0;
-    const useCard = Boolean(title) || hasFooter || clean.length > 180 || /[#*`]/.test(clean);
+    const useCard = Boolean(title) || hasFooter || Boolean(devFooterText) || clean.length > 180 || /[#*`]/.test(clean);
 
     const elements = [{ tag: "markdown", content: clean }];
     if (title) {
@@ -881,6 +1096,9 @@ export async function sendFeishuMessage({
         tag: "action",
         actions: footerActions.map((a) => cardBtn(a.label, a.value, a.type || "default")),
       });
+    }
+    if (devFooterText) {
+      elements.push({ tag: "note", elements: [{ tag: "plain_text", content: devFooterText }] });
     }
 
     payload = useCard
@@ -904,9 +1122,13 @@ export async function sendFeishuMessage({
   try {
     await client.im.v1.message.create({
       params: { receive_id_type: receiveType },
-      data: { receive_id: receiveId, ...payload },
+      data: {
+        receive_id: receiveId,
+        ...payload,
+        ...(uuid ? { uuid: String(uuid).slice(0, 50) } : {}),
+      },
     });
-    return { ok: true };
+    return { ok: true, idempotentUuid: uuid || null };
   } catch (e) {
     return { ok: false, message: e.message };
   }
@@ -1005,6 +1227,11 @@ export async function handleFeishuCardAction({
   store,
   threads = {},
   persistStore,
+  persistThread = null,
+  activeJobs = null,
+  getViewingThreadId = null,
+  clusterRuntime = null,
+  isHostAuthorizedFn = null,
   loadSecretsFn,
   secrets = {},
   sendReplyFn = sendFeishuMessage,
@@ -1022,6 +1249,9 @@ export async function handleFeishuCardAction({
             : "⛔ 未授权操作：仅限已绑定主人使用",
       },
     };
+  }
+  if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
+    return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
   }
   if (!val || typeof val !== "object") return { toast: { type: "info", content: "已收到操作" } };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
@@ -1059,8 +1289,98 @@ export async function handleFeishuCardAction({
   }
 
   if (val.action === "open_panel") {
-    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store) });
+    const clusterStatus = clusterRuntime?.getStatus?.() || null;
+    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store, { clusterStatus }) });
     return { toast: { type: "info", content: "已打开主控台" } };
+  }
+
+  if (val.action === "show_devices") {
+    if (!clusterRuntime) {
+      return { toast: { type: "info", content: "当前处于单机模式，未启用多设备集群" } };
+    }
+    const devRes = await clusterRuntime.listDevices();
+    await sendReplyFn({
+      chatId: targetChat,
+      openId,
+      ...creds,
+      card: buildDevicesControlCard(devRes),
+    });
+    return { toast: { type: "success", content: "🖥️ 设备列表已送达" } };
+  }
+
+  if (val.action === "offline_dispatch_queue") {
+    if (!clusterRuntime?.dispatchOps || !val.taskId || !val.targetDeviceId) {
+      return { toast: { type: "error", content: "未开启集群派单或缺少任务标识" } };
+    }
+    const upd = await clusterRuntime.dispatchOps.updatePendingOfflineTaskStatus(
+      val.targetDeviceId,
+      val.taskId,
+      "queued",
+      {},
+      { allowedFromStatuses: ["awaiting_choice"] }
+    );
+    if (!upd?.ok) {
+      return { toast: { type: "warning", content: "该离线任务已过期或已被处理" } };
+    }
+    await sendReplyFn({
+      chatId: targetChat,
+      openId,
+      ...creds,
+      roleName: "📥 已加入设备上线队列",
+      headerTemplate: "blue",
+      text: `已将任务加入「**${upd.task.targetDeviceName}**」的上线自动执行队列。\n该设备下次启动并连入绿联 NAS 后会自动领取并汇报结果。`,
+    });
+    return { toast: { type: "success", content: `已加入「${upd.task.targetDeviceName}」上线队列` } };
+  }
+
+  if (val.action === "offline_dispatch_host") {
+    if (!clusterRuntime?.dispatchOps || !val.taskId || !val.targetDeviceId) {
+      return { toast: { type: "error", content: "未开启集群派单或缺少任务标识" } };
+    }
+    const got = await clusterRuntime.dispatchOps.getPendingOfflineTask(val.targetDeviceId, val.taskId);
+    if (!got?.task || got.task.status !== "awaiting_choice") {
+      return { toast: { type: "warning", content: "该离线任务已过期或已被处理" } };
+    }
+    // CAS 抢占标记，防止连点按钮重复触发主控代办
+    const claimed = await clusterRuntime.dispatchOps.updatePendingOfflineTaskStatus(
+      val.targetDeviceId,
+      val.taskId,
+      "handled_by_host",
+      {},
+      { allowedFromStatuses: ["awaiting_choice"] }
+    );
+    if (!claimed?.ok) {
+      return { toast: { type: "warning", content: "该任务正在处理或已被接手" } };
+    }
+    const task = claimed.task || got.task;
+    await clusterRuntime.dispatchOps.deletePendingOfflineTask(val.targetDeviceId, val.taskId).catch(() => {});
+    const selfDev = await clusterRuntime.getDeviceIdentity().catch(() => null);
+    const hostLabel = selfDev?.name ? `${selfDev.name}（代办 ${task.targetDeviceName}）` : "当前主控代办";
+    const dispatchPrompt = task.botName ? `@${task.botName} ${task.prompt}` : task.prompt;
+    void dispatchFeishuMessage({
+      store,
+      threads,
+      persistStore,
+      persistThread,
+      activeJobs: activeJobs || new Map(),
+      getViewingThreadId: getViewingThreadId || (() => null),
+      chatId: task.chatId || targetChat,
+      text: dispatchPrompt,
+      attachments: Array.isArray(task.attachments) ? task.attachments : [],
+      loadSecretsFn,
+      secrets,
+      clusterRuntime: null, // 由当前在线主控直接执行，不再重新路由去远端
+      sourceDeviceOverride: { deviceId: selfDev?.deviceId || "", deviceName: hostLabel },
+      replyFn: (opts) =>
+        sendReplyFn({
+          chatId: task.chatId || targetChat,
+          openId,
+          ...creds,
+          sourceDeviceMeta: { deviceName: hostLabel, modelId: opts.modelId || "" },
+          ...opts,
+        }),
+    });
+    return { toast: { type: "success", content: `⚡ 已改由 ${selfDev?.name || "当前主控"} 立即代办…` } };
   }
 
   if (val.action === "today_brief") {
@@ -1076,11 +1396,28 @@ export async function handleFeishuCardAction({
   }
 
   if (val.action === "studio_status") {
-    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildStudioStatusCard(store) });
+    const clusterStatus = clusterRuntime?.getStatus?.() || null;
+    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildStudioStatusCard(store, { clusterStatus }) });
     return { toast: { type: "success", content: "📊 状态卡片已送达" } };
   }
 
   if (val.action === "nas_sync_now") {
+    if (clusterRuntime?.isBidirectionalActive?.()) {
+      void clusterRuntime.syncNow().then(async (res) => {
+        await sendReplyFn({
+          chatId: targetChat,
+          openId,
+          ...creds,
+          roleName: "☁️ 绿联 NAS 双向同步",
+          headerTemplate: res?.ok ? "green" : "red",
+          text: res?.ok
+            ? `**✅ 双向无损同步完成**\n- 时间：${res.syncedAt}\n- 结果：${res.message}`
+            : `❌ 双向同步失败：${res?.message || res?.error || "未知错误"}`,
+          footerActions: [{ label: "🎛️ 打开主控台", value: { action: "open_panel" } }],
+        });
+      });
+      return { toast: { type: "info", content: "☁️ 正在执行多设备双向同步，完成后通知你…" } };
+    }
     void runNasSyncAndNotify({ chatId: targetChat, openId, store, persistStore, loadSecretsFn, secrets, sendReplyFn });
     return { toast: { type: "info", content: "☁️ 正在镜像同步到 NAS 目录，完成后通知你…" } };
   }
@@ -1095,16 +1432,20 @@ export async function handleFeishuMenuEvent({
   store,
   threads = {},
   persistStore,
+  clusterRuntime = null,
+  isHostAuthorizedFn = null,
   loadSecretsFn,
   secrets = {},
   sendReplyFn = sendFeishuMessage,
 }) {
   const auth = isAuthorized(store, openId, "p2p");
   if (!auth.ok) return { ok: false, error: auth.reason };
+  if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) return { ok: false, error: "NOT_FEISHU_HOST" };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
   const creds = await resolveFeishuCreds(store, secrets, loadSecretsFn);
+  const clusterStatus = clusterRuntime?.getStatus?.() || null;
   if (eventKey === "open_panel") {
-    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store) });
+    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store, { clusterStatus }) });
     return;
   }
   if (eventKey === "mode_master") {
@@ -1113,7 +1454,10 @@ export async function handleFeishuMenuEvent({
       chatId: targetChat,
       openId,
       ...creds,
-      card: buildControlPanelCard(store, { notice: "✅ 已切回【主控】模式，发什么消息都会先由主控接手，必要时自动转给对应角色。" }),
+      card: buildControlPanelCard(store, {
+        notice: "✅ 已切回【主控】模式，发什么消息都会先由主控接手，必要时自动转给对应角色。",
+        clusterStatus,
+      }),
     });
     return;
   }
@@ -1122,7 +1466,7 @@ export async function handleFeishuMenuEvent({
       chatId: targetChat,
       openId,
       ...creds,
-      card: buildControlPanelCard(store, { notice: "👇 点击下方任意按钮即可锁定角色连续深聊：" }),
+      card: buildControlPanelCard(store, { notice: "👇 点击下方任意按钮即可锁定角色连续深聊：", clusterStatus }),
     });
     return;
   }
@@ -1144,7 +1488,7 @@ export async function handleFeishuMenuEvent({
       });
       return;
     }
-    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store) });
+    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildControlPanelCard(store, { clusterStatus }) });
     return;
   }
   if (eventKey === "today_brief") {
@@ -1152,11 +1496,23 @@ export async function handleFeishuMenuEvent({
     return;
   }
   if (eventKey === "nas_sync_now") {
+    if (clusterRuntime?.isBidirectionalActive?.()) {
+      const res = await clusterRuntime.syncNow();
+      await sendReplyFn({
+        chatId: targetChat,
+        openId,
+        ...creds,
+        roleName: "☁️ 绿联 NAS 双向同步",
+        headerTemplate: res?.ok ? "green" : "red",
+        text: res?.ok ? `✅ **${res.message}**（${res.syncedAt}）` : `❌ 同步失败：${res?.message || "未知错误"}`,
+      });
+      return;
+    }
     await runNasSyncAndNotify({ chatId: targetChat, openId, store, persistStore, loadSecretsFn, secrets, sendReplyFn });
     return;
   }
   if (eventKey === "studio_status") {
-    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildStudioStatusCard(store) });
+    await sendReplyFn({ chatId: targetChat, openId, ...creds, card: buildStudioStatusCard(store, { clusterStatus }) });
   }
 }
 
@@ -1168,24 +1524,42 @@ export async function dispatchFeishuMessage({
   activeJobs,
   getViewingThreadId,
   chatId = "",
+  senderOpenId = "",
+  messageId = "",
   text,
   attachments = [],
+  clusterRuntime = null,
+  sourceDeviceOverride = null,
   loadSecretsFn,
   secrets = {},
   replyFn,
 }) {
   const activeBots = getActiveBots(store);
-  const clean = String(text || "").trim();
+  let clean = String(text || "").trim();
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
+  const clusterStatus = clusterRuntime?.getStatus?.() || null;
 
   // 1. Slash commands
   if (/^\/?(?:菜单|menu|help|控制台|panel)$/i.test(clean)) {
-    await replyFn?.({ card: buildControlPanelCard(store) });
+    await replyFn?.({ card: buildControlPanelCard(store, { clusterStatus }) });
+    return;
+  }
+  if (/^\/?(?:设备|devices?)$/i.test(clean)) {
+    if (!clusterRuntime) {
+      await replyFn?.({
+        roleName: "🖥️ 多设备管理",
+        headerTemplate: "blue",
+        text: "当前工作区尚未开启多设备 NAS 双向同步，可在桌面端 DIY →「NAS 同步与多设备」开启。",
+      });
+      return;
+    }
+    const devRes = await clusterRuntime.listDevices();
+    await replyFn?.({ card: buildDevicesControlCard(devRes) });
     return;
   }
   if (/^\/?(?:主控|auto|master|回到主控|切回主控)$/i.test(clean)) {
     await switchFeishuBot({ store, persistStore, botId: "" });
-    await replyFn?.({ card: buildControlPanelCard(store, { notice: "✅ 已切回【主控】模式。" }) });
+    await replyFn?.({ card: buildControlPanelCard(store, { notice: "✅ 已切回【主控】模式。", clusterStatus }) });
     return;
   }
   if (/^\/?(?:简报|今日简报|brief)$/i.test(clean)) {
@@ -1193,10 +1567,19 @@ export async function dispatchFeishuMessage({
     return;
   }
   if (/^\/?(?:状态|status)$/i.test(clean)) {
-    await replyFn?.({ card: buildStudioStatusCard(store) });
+    await replyFn?.({ card: buildStudioStatusCard(store, { clusterStatus }) });
     return;
   }
-  if (/^\/?(?:备份|nas|sync|立即备份)$/i.test(clean)) {
+  if (/^\/?(?:备份|nas|sync|立即备份|立即同步)$/i.test(clean)) {
+    if (clusterRuntime?.isBidirectionalActive?.()) {
+      const res = await clusterRuntime.syncNow();
+      await replyFn?.({
+        roleName: "☁️ 绿联 NAS 双向同步",
+        headerTemplate: res?.ok ? "green" : "red",
+        text: res?.ok ? `✅ **${res.message}**（${res.syncedAt}）` : `❌ 同步失败：${res?.message || "未知错误"}`,
+      });
+      return;
+    }
     await runNasSyncAndNotify({ chatId: targetChat, store, persistStore, loadSecretsFn, secrets });
     return;
   }
@@ -1205,7 +1588,7 @@ export async function dispatchFeishuMessage({
     const q = switchCmd[1].trim();
     const matched = activeBots.find((b) => b.name === q || b.name.includes(q));
     if (!matched) {
-      await replyFn?.({ card: buildControlPanelCard(store, { notice: `未找到角色「${q}」，请直接从下方点选：` }) });
+      await replyFn?.({ card: buildControlPanelCard(store, { notice: `未找到角色「${q}」，请直接从下方点选：`, clusterStatus }) });
       return;
     }
     await switchFeishuBot({ store, persistStore, botId: matched.id });
@@ -1221,6 +1604,108 @@ export async function dispatchFeishuMessage({
     return;
   }
 
+  let selfDeviceMeta = sourceDeviceOverride || null;
+  if (clusterRuntime?.isBidirectionalActive?.()) {
+    const devInfo = await clusterRuntime.listDevices().catch(() => null);
+    const devices = devInfo?.devices || [];
+    const selfDeviceId = devInfo?.selfDeviceId || "";
+    const selfDev = devices.find((d) => d.deviceId === selfDeviceId) || devInfo?.deviceIdentity || null;
+    if (!selfDeviceMeta && selfDev?.name) {
+      selfDeviceMeta = { deviceId: selfDev.deviceId || selfDeviceId || "", deviceName: selfDev.name };
+    }
+
+    const parsed = parseFeishuMentions(clean, { devices, bots: activeBots });
+    if (parsed.targetDevice && parsed.targetDevice.deviceId !== selfDeviceId) {
+      const targetDev = parsed.targetDevice;
+      const lockedId = store?.studio?.feishu?.activeBotId;
+      const targetBot = parsed.targetBot || (lockedId ? activeBots.find((b) => b.id === lockedId) : null) || null;
+      const promptBody = parsed.bodyText;
+
+      if (!promptBody) {
+        await replyFn?.({
+          roleName: `🖥️ 派单指引 · ${targetDev.name}`,
+          headerTemplate: "blue",
+          text: `请在 \`@${parsed.matchedDeviceToken || targetDev.name}\` 后补充具体指令，例如：\n\`@${targetDev.name} ${targetBot ? `@${targetBot.name} ` : ""}帮我查看今天的工作笔记\``,
+        });
+        return;
+      }
+
+      if (attachments.length && clusterRuntime?.markDirtyRelPaths) {
+        const rels = attachments.map((a) => a?.relPath).filter(Boolean);
+        if (rels.length) {
+          clusterRuntime.markDirtyRelPaths(rels);
+          await clusterRuntime.flushDirtyPaths?.().catch(() => {});
+        }
+      }
+
+      if (targetDev.online) {
+        const enq = await clusterRuntime.dispatchOps.enqueueDeviceTask({
+          targetDeviceId: targetDev.deviceId,
+          targetDeviceName: targetDev.name,
+          botId: targetBot?.id || "",
+          botName: targetBot?.name || "",
+          prompt: promptBody,
+          chatId: targetChat,
+          replyToMessageId: messageId,
+          threadId: targetBot?.id || "",
+          originDeviceId: selfDeviceId,
+          originDeviceName: selfDev?.name || "",
+          senderOpenId,
+          attachments,
+        });
+        if (!enq?.ok) {
+          await replyFn?.({
+            roleName: "⚠️ 跨设备派单失败",
+            headerTemplate: "red",
+            text: `无法将任务写入共享 NAS 派单队列：${enq?.message || enq?.error || "请检查 NAS 连接"}`,
+          });
+          return;
+        }
+        await replyFn?.({
+          roleName: `📤 已派单 · ${targetDev.name}`,
+          headerTemplate: "blue",
+          text: `已指派 **${targetDev.name}**${targetBot ? `（角色：${targetBot.name}）` : ""} 处理，稍后由该设备直接回传结果。\n> ${promptBody.slice(0, 120)}`,
+        });
+        return;
+      }
+
+      // 目标设备离线 -> 写入 pending-offline 并立即回复二选一卡片
+      const offRes = await clusterRuntime.dispatchOps.enqueuePendingOfflineTask({
+        status: "awaiting_choice",
+        targetDeviceId: targetDev.deviceId,
+        targetDeviceName: targetDev.name,
+        botId: targetBot?.id || "",
+        botName: targetBot?.name || "",
+        prompt: promptBody,
+        chatId: targetChat,
+        replyToMessageId: messageId,
+        threadId: targetBot?.id || "",
+        originDeviceId: selfDeviceId,
+        originDeviceName: selfDev?.name || "",
+        senderOpenId,
+        attachments,
+      });
+      await replyFn?.({
+        card: buildOfflineDeviceChoiceCard({
+          targetDevice: targetDev,
+          hostDeviceName: selfDev?.name || "当前主控",
+          taskId: offRes.taskId,
+          botName: targetBot?.name || "",
+          promptPreview: promptBody,
+        }),
+      });
+      return;
+    }
+
+    if (parsed.targetDevice && parsed.targetDevice.deviceId === selfDeviceId) {
+      if (!parsed.bodyText && !parsed.targetBot) {
+        await replyFn?.({ card: buildControlPanelCard(store, { notice: `当前即为「${parsed.targetDevice.name}」在响应。`, clusterStatus }) });
+        return;
+      }
+      clean = parsed.targetBot ? `@${parsed.targetBot.name} ${parsed.bodyText}`.trim() : parsed.bodyText;
+    }
+  }
+
   // Helper to send a message to a specific bot thread
   const runTargetBot = async (targetBot, promptText, { headerLabel, footerActions, badge = "📱 飞书送达" }) => {
     const uMsg = {
@@ -1229,6 +1714,8 @@ export async function dispatchFeishuMessage({
       senderName: store.studio?.userProfile?.nickname || "你",
       badge,
       text: promptText,
+      ...(selfDeviceMeta?.deviceId ? { deviceId: selfDeviceMeta.deviceId } : {}),
+      ...(selfDeviceMeta?.deviceName ? { deviceName: selfDeviceMeta.deviceName } : {}),
       ...(attachments.length ? { attachments } : {}),
       ts: Date.now(),
     };
@@ -1238,6 +1725,7 @@ export async function dispatchFeishuMessage({
     targetBot.lastPreview = `📱 ${promptText.slice(0, 44)}`;
     await persistThread?.(targetBot.id);
     await persistStore?.();
+    clusterRuntime?.markDirtyRelPaths?.(["state/store.json", `state/threads/${targetBot.id}.jsonl`]);
 
     await runBotDmTurn({
       store,
@@ -1253,13 +1741,18 @@ export async function dispatchFeishuMessage({
       attachments,
       isUntrustedInput: true,
       untrustedSource: "feishu",
+      deviceContext: selfDeviceMeta,
       onReplyComplete: async (replyMsg, speaker) => {
+        clusterRuntime?.markDirtyRelPaths?.(["state/store.json", `state/threads/${targetBot.id}.jsonl`]);
         await replyFn?.({
           title: "",
           text: replyMsg.text,
+          modelId: replyMsg.modelUsed || speaker.modelId || "",
+          botId: speaker.id,
           roleName: headerLabel || `${ROLE_ICON[speaker.name] || "🤖"} ${speaker.name}`,
           headerTemplate: "orange",
           footerActions,
+          ...(selfDeviceMeta ? { sourceDeviceMeta: { ...selfDeviceMeta, modelId: replyMsg.modelUsed || "" } } : {}),
         });
       },
     });
@@ -1268,10 +1761,18 @@ export async function dispatchFeishuMessage({
   // 2. Explicit @角色名
   const atMatch = clean.match(/^@([^\s@，。！？,.:;：；、]+)\s*([\s\S]*)/);
   if (atMatch) {
+    const rawBotTok = atMatch[1].normalize("NFC");
     const sortedActive = [...activeBots].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-    const atBot = sortedActive.find((b) => b.name === atMatch[1] || atMatch[1].startsWith(b.name));
+    const exactBot = sortedActive.find((b) => String(b.name || "").normalize("NFC").toLowerCase() === rawBotTok.toLowerCase());
+    const atBot =
+      exactBot ||
+      sortedActive.find((b) => {
+        const hit = matchMentionCandidate(rawBotTok, b.name);
+        return Boolean(hit);
+      });
     if (atBot) {
-      const bodyText = (atMatch[2] || "").trim();
+      const hit = matchMentionCandidate(rawBotTok, atBot.name);
+      const bodyText = [hit?.remainder || "", (atMatch[2] || "").trim()].filter(Boolean).join(" ").trim();
       if (!bodyText) {
         await switchFeishuBot({ store, persistStore, botId: atBot.id });
         await replyFn?.({
@@ -1319,6 +1820,7 @@ export async function dispatchFeishuMessage({
     attachments,
     isUntrustedInput: true,
     untrustedSource: "feishu",
+    deviceContext: selfDeviceMeta,
   });
   if (masterResult.mode === "delegate") {
     const delegatedBot = activeBots.find((b) => b.id === masterResult.botId);
@@ -1344,6 +1846,8 @@ export async function dispatchFeishuMessage({
       senderName: store.studio?.userProfile?.nickname || "你",
       badge: "📱 飞书送达",
       text: clean,
+      ...(selfDeviceMeta?.deviceId ? { deviceId: selfDeviceMeta.deviceId } : {}),
+      ...(selfDeviceMeta?.deviceName ? { deviceName: selfDeviceMeta.deviceName } : {}),
       ts: nowTs,
     },
     {
@@ -1351,6 +1855,9 @@ export async function dispatchFeishuMessage({
       sender: "bot",
       senderName: "主控",
       text: masterResult.reply,
+      ...(masterResult.modelUsed ? { modelUsed: masterResult.modelUsed } : {}),
+      ...(selfDeviceMeta?.deviceId ? { deviceId: selfDeviceMeta.deviceId } : {}),
+      ...(selfDeviceMeta?.deviceName ? { deviceName: selfDeviceMeta.deviceName } : {}),
       ts: nowTs + 1,
     }
   );
@@ -1359,6 +1866,7 @@ export async function dispatchFeishuMessage({
   }
   await persistThread?.("feishu-master");
   await persistStore?.();
+  clusterRuntime?.markDirtyRelPaths?.(["state/store.json", "state/threads/feishu-master.jsonl"]);
 
   const quickSwitchBots = ["选题师", "日记师", "反思师"]
     .map((n) => activeBots.find((b) => b.name === n))
@@ -1367,6 +1875,8 @@ export async function dispatchFeishuMessage({
     roleName: "🎛️ GeminiBot 主控",
     headerTemplate: "blue",
     text: masterResult.reply,
+    modelId: masterResult.modelUsed || "",
+    ...(selfDeviceMeta ? { sourceDeviceMeta: { ...selfDeviceMeta, modelId: masterResult.modelUsed || "" } } : {}),
     footerActions: [
       ...quickSwitchBots.map((b) => ({
         label: `${ROLE_ICON[b.name] || "🤖"} ${b.name}`,
@@ -1386,6 +1896,8 @@ export function createFeishuEventHandlers({
   onCardAction,
   onBotMenu,
   syncBeforeAuthFn = null,
+  clusterRuntime = null,
+  isHostAuthorizedFn = null,
   pairPath = null,
   sendReplyFn = (opts) => sendFeishuMessage(opts),
   nowFn = Date.now,
@@ -1493,6 +2005,9 @@ export function createFeishuEventHandlers({
               );
             }
           }
+          return;
+        }
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
           return;
         }
 
@@ -1630,6 +2145,9 @@ export function createFeishuEventHandlers({
             },
           };
         }
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
+          return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
+        }
 
         if (onCardAction) {
           return await onCardAction({ val, chatId: cardChatId, openId: cardOpenId, chatType: cardChatType });
@@ -1641,6 +2159,8 @@ export function createFeishuEventHandlers({
           chatType: cardChatType,
           store,
           persistStore,
+          clusterRuntime,
+          isHostAuthorizedFn,
         });
       } catch (e) {
         bridge.lastError = e.message;
@@ -1657,6 +2177,9 @@ export function createFeishuEventHandlers({
         const auth = isAuthorized(store, openId, "p2p");
         if (!auth.ok) {
           return { ok: false, error: auth.reason };
+        }
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
+          return { ok: false, error: "NOT_FEISHU_HOST" };
         }
         if (eventKey && onBotMenu) {
           await onBotMenu({ eventKey, chatId, openId });
@@ -1677,6 +2200,8 @@ export async function startFeishuBridge({
   onCardAction,
   onBotMenu,
   syncBeforeAuthFn = null,
+  clusterRuntime = null,
+  isHostAuthorizedFn = null,
 }) {
   stopFeishuBridge();
   const cfg = store?.studio?.feishu || {};
@@ -1712,6 +2237,8 @@ export async function startFeishuBridge({
       onCardAction,
       onBotMenu,
       syncBeforeAuthFn,
+      clusterRuntime,
+      isHostAuthorizedFn,
       sendReplyFn: (opts) => sendFeishuMessage({ appId, appSecret: secret, ...opts }),
     });
     const eventDispatcher = new Lark.EventDispatcher({}).register(handlers);

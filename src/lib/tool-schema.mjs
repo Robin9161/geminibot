@@ -36,6 +36,7 @@ export const TOOL_SCHEMAS = {
       refs: z.array(z.unknown()).nullish(),
       attachments: z.array(z.unknown()).nullish(),
       activeCanvas: openObject.nullish(),
+      forceOverride: z.boolean().optional(),
     })
     .passthrough(),
 
@@ -607,10 +608,98 @@ export const TOOL_SCHEMAS = {
 
   app_nas_backup: z
     .object({
-      action: z.enum(["status", "save", "test", "sync_now"]),
+      action: z.enum([
+        "status",
+        "save",
+        "test",
+        "sync_now",
+        "list_conflicts",
+        "resolve_conflict",
+        "materialize_attachment",
+        "force_join_cluster",
+      ]),
       data: openObject.optional(),
+      conflictRelPath: z.string().nullish(),
+      resolution: z.enum(["keep_remote", "keep_local", "keep_both"]).nullish(),
+      relPath: z.string().nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "resolve_conflict" && !String(val.conflictRelPath || "").trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["conflictRelPath"],
+          message: "resolve_conflict 需要指定 conflictRelPath",
+        });
+      }
+      if (val.action === "materialize_attachment" && !String(val.relPath || "").trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["relPath"],
+          message: "materialize_attachment 需要指定 relPath",
+        });
+      }
+    }),
+
+  app_devices: z
+    .object({
+      action: z.enum([
+        "list",
+        "rename",
+        "set_feishu_role",
+        "takeover_feishu_host",
+        "revoke",
+        "export_pairing_bundle",
+        "import_pairing_bundle",
+      ]),
+      name: z.string().nullish(),
+      aliases: z.array(z.string()).nullish(),
+      targetDeviceId: z.string().nullish(),
+      feishuRole: z.enum(["primary", "standby", "worker"]).nullish(),
+      passphrase: z.string().nullish(),
+      bundle: z.string().nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "rename" && !String(val.name || "").trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["name"],
+          message: "rename 需要非空设备昵称 name",
+        });
+      }
+      if (val.action === "set_feishu_role" && !val.feishuRole) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["feishuRole"],
+          message: "set_feishu_role 需要指定 feishuRole (primary/standby/worker)",
+        });
+      }
+      if (val.action === "revoke" && !String(val.targetDeviceId || "").trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["targetDeviceId"],
+          message: "revoke 需要指定 targetDeviceId",
+        });
+      }
+      if (
+        (val.action === "export_pairing_bundle" || val.action === "import_pairing_bundle") &&
+        String(val.passphrase || "").trim().length < 6
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["passphrase"],
+          message: "一次性口令至少需要 6 位字符",
+        });
+      }
+      if (val.action === "import_pairing_bundle" && !String(val.bundle || "").trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["bundle"],
+          message: "import_pairing_bundle 需要粘贴加密配对包内容 bundle",
+        });
+      }
+    }),
 };
 
 /**

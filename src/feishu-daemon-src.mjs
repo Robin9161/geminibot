@@ -5,11 +5,20 @@ import path from "node:path";
 import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { checkAndPushDecisionReminders } from "./decision-store.mjs";
 import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
+import { createClusterRuntime } from "./lib/cluster-runtime.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
+import {
+  applyLocalDeviceOverlay,
+  extractLocalFieldsFromStore,
+  loadLocalDeviceState,
+  sanitizeStoreForSync,
+  saveLocalDeviceState,
+} from "./lib/local-device-store.mjs";
 import { setConfiguredTimezone } from "./lib/time.mjs";
 import {
   DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
+  getFeishuStatus,
   handleFeishuCardAction,
   handleFeishuMenuEvent,
   pushToFeishu,
@@ -18,7 +27,13 @@ import {
   stopFeishuBridge,
   writeDaemonHeartbeat,
 } from "./feishu-bridge.mjs";
-import { checkAndPushMorningBrief, createDaemonStateController, routeDaemonEvent } from "./lib/daemon-controller.mjs";
+import {
+  checkAndPushMorningBrief,
+  createDaemonStateController,
+  reconcileDaemonWriterLease,
+  resolveDaemonFeishuHostAllowed,
+  routeDaemonEvent,
+} from "./lib/daemon-controller.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { atomicWriteJson, CorruptFileError, readJsonStrict, rotateBackups, withFileLock } from "./lib/storage.mjs";
 import {
@@ -45,6 +60,7 @@ let lastConnectedBridgeFingerprint = "";
 let lastSyncedFeishu = null;
 let lastSyncedNas = null;
 let holdingWriterLease = false;
+let localDeviceState = null;
 const briefState = { lastBriefDate: null };
 
 function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
@@ -78,6 +94,9 @@ function applyBridgeOverlay(targetStore, bridgeCfg) {
     ...(bridgeCfg?.nasBackup || {}),
   };
   delete targetStore.studio.nasBackup.webdavPass;
+  if (localDeviceState) {
+    applyLocalDeviceOverlay(targetStore, localDeviceState);
+  }
 }
 
 const daemonCtrl = createDaemonStateController({
@@ -92,7 +111,9 @@ const daemonCtrl = createDaemonStateController({
 });
 
 async function reloadState({ reloadThreads = true } = {}) {
-  return daemonCtrl.reloadState({
+  const wsDir = getWorkspaceDir();
+  localDeviceState = await loadLocalDeviceState(wsDir).catch(() => localDeviceState);
+  const res = await daemonCtrl.reloadState({
     store,
     reloadThreads,
     onThreads: (t) => {
@@ -103,9 +124,15 @@ async function reloadState({ reloadThreads = true } = {}) {
     },
     onBaseline: recordSyncedBaseline,
   });
+  if (res?.ok && !res.recoveryMode) {
+    localDeviceState = extractLocalFieldsFromStore(store, localDeviceState);
+    await saveLocalDeviceState(wsDir, localDeviceState).catch(() => {});
+  }
+  return res;
 }
 
 async function syncBridgeConfigIfChanged() {
+  localDeviceState = await loadLocalDeviceState(getWorkspaceDir()).catch(() => localDeviceState);
   return daemonCtrl.syncBridgeIfChanged({
     store,
     onSecrets: (s) => {
@@ -190,7 +217,12 @@ function persistStore() {
         ? disk.bots.map((db) => {
             const local = (store.bots || []).find((b) => b.id === db.id);
             if (local && Number(local.updatedAt || 0) >= Number(db.updatedAt || 0)) return local;
-            return db;
+            return {
+              ...db,
+              ...(local?.agySessionId ? { agySessionId: local.agySessionId } : {}),
+              ...(local?.kbDirs ? { kbDirs: local.kbDirs } : {}),
+              ...(local?.mountedDirs ? { mountedDirs: local.mountedDirs } : {}),
+            };
           })
         : store.bots || [];
 
@@ -213,8 +245,15 @@ function persistStore() {
         bots: mergedBots,
         groups: disk?.groups || store.groups || [],
         sections: disk?.sections || store.sections || [],
+        ...(disk?.deletedEntities ? { deletedEntities: disk.deletedEntities } : {}),
       };
-      await atomicWriteJson(storePath, clean);
+      localDeviceState = extractLocalFieldsFromStore(clean, localDeviceState);
+      await saveLocalDeviceState(wsDir, localDeviceState).catch(() => {});
+      const diskPayload =
+        nextStudio?.nasBackup?.syncMode === "bidirectional"
+          ? sanitizeStoreForSync(clean, { stripMachineOnly: true })
+          : clean;
+      await atomicWriteJson(storePath, diskPayload);
       const st = await fs.stat(storePath).catch(() => null);
       daemonCtrl.updateStoreStat(st);
     });
@@ -224,7 +263,107 @@ function persistStore() {
   return run;
 }
 
-const persistThread = (tid) => saveThread(tid, threads[tid] || []);
+const persistThread = (tid) =>
+  saveThread(tid, threads[tid] || []).then((res) => {
+    clusterRuntime?.markDirtyRelPaths?.(["state/store.json", `state/threads/${tid}.jsonl`]);
+    return res;
+  });
+
+const daemonStoreMgrAdapter = {
+  getStore: () => store,
+  persistStore: () => persistStore(),
+  getLocalDeviceState: () => localDeviceState,
+  setLocalDeviceState: (next) => {
+    localDeviceState = next;
+  },
+  reloadAfterSync: async ({ reloadThreads = true } = {}) => {
+    await reloadState({ reloadThreads });
+    return { ok: true };
+  },
+};
+
+const clusterRuntime = createClusterRuntime({
+  getStore: () => store,
+  getThreads: () => threads,
+  getSecrets: () => secrets,
+  reloadSecretsFn: async () => {
+    secrets = await loadSecrets();
+    return secrets;
+  },
+  getStoreMgrFn: () => daemonStoreMgrAdapter,
+  persistStoreFn: persistStore,
+  getWorkspaceDirFn: getWorkspaceDir,
+  canRunClusterTasksFn: async () => {
+    if (daemonCtrl.isRecoveryMode()) return false;
+    const srv = await isServerOnline({ workspaceDir: getWorkspaceDir() });
+    return !srv.online && holdingWriterLease;
+  },
+  onBecomeFeishuHost: async () => {
+    await bootBridge();
+  },
+  onLoseFeishuHost: async () => {
+    stopFeishuBridge();
+  },
+  pushToFeishuFn: pushToFeishu,
+  sendFeishuMessageFn: sendFeishuMessage,
+  onExecuteDispatchTaskFn: async (task, { selfDevice, deliverLaterFn }) => {
+    if (daemonCtrl.isRecoveryMode()) return { silent: true };
+    if (!(await ensureLeaseBeforeLocalWrite())) return { silent: true };
+    await reloadState();
+    let settled = false;
+    let captured = null;
+    const activeBots = (store.bots || []).filter((b) => !b.archived);
+    const targetBot = task.botId
+      ? activeBots.find((b) => b.id === task.botId)
+      : task.botName
+      ? activeBots.find((b) => b.name === task.botName)
+      : null;
+    const wsDir = getWorkspaceDir();
+    const rawAttachments = Array.isArray(task.attachments) ? task.attachments : [];
+    for (const att of rawAttachments) {
+      if (att?.relPath && !fsSync.existsSync(path.join(wsDir, att.relPath))) {
+        await clusterRuntime.materializeAttachment(att.relPath).catch(() => {});
+      }
+    }
+    const toExecResult = (opts) => ({
+      replyText: opts.text || "",
+      card: opts.card || null,
+      modelId: opts.modelId || "",
+      botId: opts.botId || targetBot?.id || "",
+      roleName: opts.roleName || `${selfDevice?.name || "GeminiBot"}`,
+      headerTemplate: opts.headerTemplate || "orange",
+      footerActions: opts.footerActions || [],
+      title: opts.title || "",
+    });
+    const dispatchText = targetBot ? `@${targetBot.name} ${task.prompt}` : task.prompt;
+    await dispatchFeishuMessage({
+      store,
+      threads,
+      persistStore,
+      persistThread,
+      activeJobs,
+      getViewingThreadId: () => null,
+      chatId: task.chatId || store.studio?.feishu?.defaultChatId || "",
+      senderOpenId: task.senderOpenId || "",
+      text: dispatchText,
+      attachments: rawAttachments,
+      loadSecretsFn: loadSecrets,
+      secrets,
+      clusterRuntime: null,
+      sourceDeviceOverride: { deviceId: selfDevice?.deviceId || "", deviceName: selfDevice?.name || "" },
+      replyFn: async (opts) => {
+        if (!settled && !captured) {
+          captured = opts;
+        } else if (settled && deliverLaterFn) {
+          await deliverLaterFn(toExecResult(opts)).catch(() => {});
+        }
+      },
+    });
+    settled = true;
+    if (!captured) return { silent: true };
+    return toExecResult(captured);
+  },
+});
 
 async function ensureLeaseBeforeLocalWrite() {
   const res = await acquireWriterLease({
@@ -236,16 +375,33 @@ async function ensureLeaseBeforeLocalWrite() {
   return res.ok;
 }
 
+async function checkDaemonFeishuHostAllowed() {
+  const wsDir = getWorkspaceDir();
+  const isBidi = Boolean(store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional");
+  if (!isBidi) return true;
+  const srv = await isServerOnline({ workspaceDir: wsDir });
+  return resolveDaemonFeishuHostAllowed({
+    workspaceDir: wsDir,
+    isBidirectional: true,
+    serverOnline: Boolean(srv?.online),
+    isClusterHoldingHostFn: () => clusterRuntime.isHoldingFeishuHost(),
+    loadLocalDeviceStateFn: loadLocalDeviceState,
+  });
+}
+
 async function bootBridge() {
   await reloadState();
   lastConnectedBridgeFingerprint = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
-  if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
+  const localHostAllowed = await checkDaemonFeishuHostAllowed();
+  if (localHostAllowed && store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
     await startFeishuBridge({
       store,
       appSecret: secrets.feishuAppSecret,
       persistStore,
       saveAttachmentFn: saveAttachment,
       syncBeforeAuthFn: syncBridgeConfigIfChanged,
+      clusterRuntime,
+      isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
       onIncomingMessage: async (msg) => {
         if (daemonCtrl.isRecoveryMode()) {
           const reply =
@@ -279,6 +435,7 @@ async function bootBridge() {
               persistThread,
               activeJobs,
               getViewingThreadId: () => null,
+              clusterRuntime,
               loadSecretsFn: loadSecrets,
               secrets,
               ...msg,
@@ -313,6 +470,11 @@ async function bootBridge() {
               store,
               threads,
               persistStore,
+              persistThread,
+              activeJobs,
+              getViewingThreadId: () => null,
+              clusterRuntime,
+              isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
               loadSecretsFn: loadSecrets,
               secrets,
             });
@@ -349,6 +511,8 @@ async function bootBridge() {
               store,
               threads,
               persistStore,
+              clusterRuntime,
+              isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
               loadSecretsFn: loadSecrets,
               secrets,
             });
@@ -362,9 +526,29 @@ async function bootBridge() {
   await writeDaemonHeartbeat();
 }
 
+await reloadState().catch(() => {});
+if (!daemonCtrl.isRecoveryMode()) {
+  const initWs = getWorkspaceDir();
+  const initSrv = await isServerOnline({ workspaceDir: initWs }).catch(() => ({ online: false }));
+  const initLease = await reconcileDaemonWriterLease({
+    workspaceDir: initWs,
+    recoveryMode: false,
+    serverOnline: Boolean(initSrv?.online),
+    holdingWriterLease,
+    acquireFn: ({ workspaceDir }) => acquireWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    renewFn: ({ workspaceDir }) => renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    releaseFn: ({ workspaceDir }) => releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+  });
+  holdingWriterLease = initLease.holdingWriterLease;
+  if (holdingWriterLease && store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
+    await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => {});
+  }
+}
+
 await bootBridge().catch((err) => {
   log.error("Feishu daemon 初始化异常，进入待恢复守护态", { error: err });
 });
+clusterRuntime.start();
 log.info("Feishu daemon 启动完成", { recoveryMode: daemonCtrl.isRecoveryMode() });
 
 // 15 秒心跳：同步配置、根据 server 在线状态管理写入租约并写入守护进程心跳
@@ -372,14 +556,19 @@ setInterval(async () => {
   try {
     const wsDir = getWorkspaceDir();
     const srv = await isServerOnline({ workspaceDir: wsDir });
-    if (srv.online) {
-      if (holdingWriterLease) {
-        await releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
-        holdingWriterLease = false;
-      }
-    } else if (holdingWriterLease) {
-      const renewed = await renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
-      holdingWriterLease = renewed.ok;
+    const leaseStep = await reconcileDaemonWriterLease({
+      workspaceDir: wsDir,
+      recoveryMode: daemonCtrl.isRecoveryMode(),
+      serverOnline: Boolean(srv?.online),
+      holdingWriterLease,
+      acquireFn: ({ workspaceDir }) => acquireWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+      renewFn: ({ workspaceDir }) => renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+      releaseFn: ({ workspaceDir }) => releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    });
+    holdingWriterLease = leaseStep.holdingWriterLease;
+    if (leaseStep.action === "acquired" && store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
+      await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => {});
+      clusterRuntime.triggerDispatchPollNow?.();
     }
 
     await syncBridgeConfigIfChanged();
@@ -388,6 +577,17 @@ setInterval(async () => {
       await bootBridge();
       return;
     }
+    if (store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
+      const localHostAllowed = await checkDaemonFeishuHostAllowed();
+      const feishuConnected = getFeishuStatus(store.studio?.feishu, { ignoreDaemon: true }).state === "connected";
+      if (!localHostAllowed && feishuConnected) {
+        stopFeishuBridge();
+      } else if (localHostAllowed && !feishuConnected && store.studio?.feishu?.enabled && secrets.feishuAppSecret) {
+        await bootBridge();
+        return;
+      }
+    }
+    localDeviceState = await loadLocalDeviceState(wsDir).catch(() => localDeviceState);
     await daemonCtrl.pollChanges({
       store,
       onThreads: (t) => {
@@ -419,7 +619,7 @@ setInterval(async () => {
     if (srv.online) return;
 
     const cfg = store.studio?.nasBackup;
-    if (!cfg?.enabled || !cfg.schedule || cfg.schedule === "manual") return;
+    if (!cfg?.enabled || cfg.syncMode === "bidirectional" || !cfg.schedule || cfg.schedule === "manual") return;
     const intervalMs = cfg.schedule === "6h" ? 6 * 3600_000 : 24 * 3600_000;
     if (Date.now() - lastNasCheckMs < Math.min(intervalMs, 30 * 60_000)) return;
     if (!(await ensureLeaseBeforeLocalWrite())) return;
@@ -449,25 +649,31 @@ setInterval(async () => {
     if (srv.online) return;
     await reloadState({ reloadThreads: false });
     if (daemonCtrl.isRecoveryMode()) return;
-    await checkAndPushMorningBrief({
-      store,
-      threads,
-      readThreadFn: readThread,
-      pushToFeishuFn: pushToFeishu,
-      persistStoreFn: async () => {
-        if (await ensureLeaseBeforeLocalWrite()) {
-          await persistStore();
-        }
-      },
-      state: briefState,
-      secrets,
-    });
-    if (store.studio?.feishu?.enabled && !store.studio?.vacationMode && (await ensureLeaseBeforeLocalWrite())) {
-      await checkAndPushDecisionReminders({
+    if (!clusterRuntime.isBidirectionalActive() || clusterRuntime.isHoldingFeishuHost()) {
+      await checkAndPushMorningBrief({
         store,
-        secrets,
+        threads,
+        readThreadFn: readThread,
         pushToFeishuFn: pushToFeishu,
+        persistStoreFn: async () => {
+          if (await ensureLeaseBeforeLocalWrite()) {
+            await persistStore();
+          }
+        },
+        state: briefState,
+        secrets,
       });
+    }
+    if (store.studio?.feishu?.enabled && !store.studio?.vacationMode && (await ensureLeaseBeforeLocalWrite())) {
+      if (!clusterRuntime.isBidirectionalActive() || clusterRuntime.isHoldingFeishuHost()) {
+        await checkAndPushDecisionReminders({
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+          claimClusterRunFn: (p) => clusterRuntime.claimClusterRun(p),
+          completeClusterRunFn: (p) => clusterRuntime.completeClusterRun(p),
+        });
+      }
     }
   } catch (err) {
     log.warn("Daemon 早报检查推送异常", { error: err });
@@ -476,6 +682,9 @@ setInterval(async () => {
 
 const shutdown = async () => {
   log.info("Feishu daemon 收到退出信号，正在停止");
+  try {
+    await clusterRuntime.stop();
+  } catch {}
   stopFeishuBridge();
   try {
     closeAllIndexDbs();

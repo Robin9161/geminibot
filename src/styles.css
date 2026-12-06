@@ -20,6 +20,9 @@ html, body {
   --accent: #E87D3E;
   --accent-soft: rgba(232, 125, 62, 0.14);
   --accent-glow: rgba(232, 125, 62, 0.36);
+  --sb-thumb: rgba(128, 128, 128, 0.28);
+  --sb-thumb-hover: rgba(128, 128, 128, 0.48);
+  --sb-thumb-idle: rgba(128, 128, 128, 0.14);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   background: var(--bg-0);
   color: var(--fg-0);
@@ -27,6 +30,7 @@ html, body {
 }
 
 #app[data-skin="graphite"] {
+  color-scheme: dark;
   --bg-0: #121417;
   --bg-1: #171A1F;
   --bg-2: #1D2128;
@@ -40,10 +44,14 @@ html, body {
   --fg-2: #9AA0AE;
   --fg-3: #6C7280;
   --user-bg: #252A35;
+  --sb-thumb: rgba(255, 255, 255, 0.22);
+  --sb-thumb-hover: rgba(255, 255, 255, 0.38);
+  --sb-thumb-idle: rgba(255, 255, 255, 0.12);
   --shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
 }
 
 #app[data-skin="paper"] {
+  color-scheme: light;
   --bg-0: #FBF8F3;
   --bg-1: #F3EEE5;
   --bg-2: #FFFFFF;
@@ -57,7 +65,56 @@ html, body {
   --fg-2: #666057;
   --fg-3: #968F84;
   --user-bg: #EFE9DE;
+  --sb-thumb: rgba(30, 24, 18, 0.28);
+  --sb-thumb-hover: rgba(30, 24, 18, 0.48);
+  --sb-thumb-idle: rgba(30, 24, 18, 0.15);
   --shadow: 0 12px 30px rgba(45, 34, 22, 0.10);
+}
+
+/* 细滑圆角滚动条（消除 Windows WebView 暗色模式高亮白条与箭头） */
+#app *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+#app *::-webkit-scrollbar-track,
+#app *::-webkit-scrollbar-corner {
+  background: transparent;
+}
+#app *::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+#app *::-webkit-scrollbar-thumb {
+  background: var(--sb-thumb);
+  border-radius: 999px;
+}
+#app *::-webkit-scrollbar-thumb:hover {
+  background: var(--sb-thumb-hover);
+}
+#app .gb-sb-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+#app .gb-sb-scroll::-webkit-scrollbar-thumb {
+  background: var(--sb-thumb);
+}
+@media (hover: hover) {
+  #app .gb-sb-scroll::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb-idle);
+  }
+  #app .gb-sidebar:hover .gb-sb-scroll::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb);
+  }
+  #app .gb-sidebar:hover .gb-sb-scroll::-webkit-scrollbar-thumb:hover,
+  #app .gb-sb-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--sb-thumb-hover);
+  }
+}
+@supports not selector(::-webkit-scrollbar) {
+  #app * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--sb-thumb) transparent;
+  }
 }
 
 .gb-sr-only {

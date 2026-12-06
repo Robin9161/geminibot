@@ -675,10 +675,10 @@ describe("Phase 7 · 复盘与纠偏闭环改造", () => {
     }
   });
 
-  it("8. 23 工具 Schema 对齐、真实 MCP stdio 闭环与 JSDOM 交互（确认卡 / Today 表单 / Atlas 校准面板）", async () => {
-    // 8a. 23 工具总量与新动作校验
-    assert.equal(TOOLS_MANIFEST.length, 23);
-    assert.equal(Object.keys(TOOL_SCHEMAS).length, 23);
+  it("8. 24 工具 Schema 对齐、真实 MCP stdio 闭环与 JSDOM 交互（确认卡 / Today 表单 / Atlas 校准面板）", async () => {
+    // 8a. 24 工具总量与新动作校验
+    assert.equal(TOOLS_MANIFEST.length, 24);
+    assert.equal(Object.keys(TOOL_SCHEMAS).length, 24);
     assert.equal(validateToolArgs("app_msg_action", { action: "confirm_decision", threadId: "bot-1", msgId: "m1", decisionId: "dec-1", confidencePct: 80 }).ok, true);
     assert.equal(validateToolArgs("app_msg_action", { action: "confirm_decision", threadId: "bot-1" }).ok, false);
     assert.equal(validateToolArgs("app_persona", { action: "detect_patterns", yearMonth: "2026-12" }).ok, true);

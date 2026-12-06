@@ -1,4 +1,4 @@
-# GeminiBot v6.0.0 系统架构说明
+# GeminiBot v6.1.0 系统架构说明
 
 GeminiBot 是一个运行在 Antigravity 宿主环境内的 **MCP App（Ext-Apps）扩展**：后端通过标准输入输出（stdio）与宿主通信并管理本地工作区数据，前端打包为单文件交互界面挂载于宿主侧边栏或独立视图中。
 
@@ -14,8 +14,9 @@ GeminiBot 是一个运行在 Antigravity 宿主环境内的 **MCP App（Ext-Apps
                          v
 +-------------------------------------------------------------------+
 | bin/server.mjs (src/server-src.mjs)                               |
-|  - 23 个声明式 MCP 工具（tools-manifest.mjs + tool-schema.mjs）    |
+|  - 24 个声明式 MCP 工具（tools-manifest.mjs + tool-schema.mjs）    |
 |  - 单写者租约（.writer.lock.json） + state/inbox/ 消息收敛         |
+|  - cluster-runtime 异构 NAS 双向同步 / 90s 主控容灾 / @设备 派单   |
 |  - runner.mjs 调用本地 `agy` CLI（带跨平台 cmd.exe 参数安全转义）   |
 +--------+-----------------------------+------------------+---------+
          |                             |                  |
@@ -34,16 +35,16 @@ GeminiBot 是一个运行在 Antigravity 宿主环境内的 **MCP App（Ext-Apps
 
 ---
 
-## 2. MCP App 工具面（23 个工具）
+## 2. MCP App 工具面（24 个工具）
 
 前后端通信统一走 MCP `tools/call`，并在入口处使用 Zod Schema（`src/lib/tool-schema.mjs`）校验全部参数：
 
 - **UI 入口（1 个）**：`open_geminibot`（声明 `ui://geminibot/app.html` 资源以及 `aux_pane` / `global` 宿主入口）
-- **应用内部工具（22 个，`_meta.ui.visibility = ["app"]`）**：
+- **应用内部工具（23 个，`_meta.ui.visibility = ["app"]`）**：
   - 核心与会话：`app_bootstrap`、`app_get_thread`、`app_chat_send`、`app_msg_action`、`app_stop_job`
   - 伙伴与架构配置：`app_manage_bot`、`app_manage_group`、`app_manage_section`、`app_studio_config`、`app_routine_center`
   - 档案与协同：`app_drawer`、`app_calendar`、`app_canvas`、`app_pipeline_control`、`app_quick_capture`、`app_upload_attachment`、`app_fetch_url`
-  - 认知与诊断：`app_persona`、`app_insights`、`app_health`、`app_feishu`、`app_nas_backup`
+  - 认知、诊断与多设备：`app_persona`、`app_insights`、`app_health`、`app_feishu`、`app_nas_backup`、`app_devices`
 
 ---
 
@@ -100,4 +101,16 @@ GeminiBot 是一个运行在 Antigravity 宿主环境内的 **MCP App（Ext-Apps
 - **守护进程托管与运行协调**：由 `src/feishu-bridge.mjs` 负责系统后台服务的安装/卸载与状态探测，配合 `src/lib/daemon-controller.mjs` 处理崩溃恢复、定时早报协调及 `inbox` 事件路由：
   - **Windows**：通过系统原生 `schtasks` 创建计划任务在后台驻留 `bin/feishu-daemon.mjs`。
   - **macOS**：生成并加载用户级 `LaunchAgent` plist 托管 `bin/feishu-daemon.mjs`。
-- **本地额度管理**：`src/lib/quota-core.mjs` 记录每次调用的角色、任务类型与模型池，强制后台自动任务仅允许选用白名单或 `-low` 档模型，并提供每日总上限/后台上限触发后的自动软暂停机制。
+- **本地额度管理**：`src/lib/quota-core.mjs` 记录每次调用的角色、任务类型、设备来源（`dailyDeviceUsage` / `byDevice`）与模型池，强制后台自动任务仅允许选用白名单或 `-low` 档模型，并提供每日总上限/后台上限触发后的自动软暂停机制。
+
+---
+
+## 7. 绿联 NAS 异构双向无损同步与多设备飞书派单（v6.1.0）
+
+- **每设备独立连接配置（`local-device.json` & `device.json`）**：每台个人设备在系统安全目录保留独立设备标识与昵称/别名（`device.json`），以及各自访问同一 NAS 根目录的本地传输配置（`local-device.json`，不同步覆盖其它设备）：室内 Windows 可走本地挂载盘（`MountDirBackend`，如 `Z:\GeminiBot`），外出 macOS 笔记本可走 HTTPS WebDAV 穿透（`WebDavBackend`）。另提供 `AES-256-GCM` 加密配对迁移包（`GBPAIR1.`，15 分钟有效期）快捷迁移 NAS/飞书密钥。
+- **结构化增量合并与零丢失冲突护栏（`src/lib/sync-merge.mjs` & `src/lib/sync-engine.mjs`）**：
+  - 共享 NAS `sync/` 协调目录：`cluster.json`（集群防串库校验）、`devices/*.json`（25s 设备心跳）、`leases/feishu-host.json`（90s 唯一飞书长连接主控租约）、`dispatch/{inbox,pending-offline,running,outbox}`（跨设备派单状态机）、`locks/`（跨设备防并发会话锁与每日定时执行幂等锁）、`blobs/`（超阈值附件内容寻址惰性拉取）及 `deletes/`（实体软删除墓碑）。
+  - `store.json` 采用字段级三方合并并强制剔除本机连接配置；`threads/*.jsonl` 按 `id` 并集时间有序归并；双侧并发编辑的 Markdown / Canvas 文件自动保留 `.conflict-<设备>-<时间戳>` 副本并提供三按钮冲突解决；全链路始终排除 `.index.sqlite*` 与 `private: true` 私密日记不进入任何远端通知/上下文。
+- **单飞书机器人 `@设备` 派单与主控无缝容灾（`src/lib/cluster-runtime.mjs` & `src/feishu-bridge.mjs`）**：
+  - 全集群同时仅由持有 `90s` 租约的一台设备建立飞书 WebSocket 长连接；主控离线超时 > 90s 或主动让权时，带凭据的备援/首选设备自动接管并在飞书群/私聊下发切换通知（无飞书密钥的设备自动收敛为 `worker`，禁止抢占主控）。同机打开 Desktop UI（`server`）与后台守护（`feishu-daemon`）时由 `canRunClusterTasksFn` 严格互斥并在失租时立刻停止桥接。
+  - 飞书消息通过 `parseFeishuMentions` 支持 `@设备名`、`@别名`（大小写不敏感）与 `@角色` 自由组合：目标设备在线时写入 NAS `inbox/`，执行方（直发 REST 带 `uuid` 幂等去重，或无凭据节点写 `outbox/` 由主控代发）完成并附带 `📍 设备名 · 模型` 落款；目标设备离线时立即回复 **「📥 入队等上线执行 / ⚡ 改由当前主控代办」** 二选一 CAS 卡片，防止连点重复执行。

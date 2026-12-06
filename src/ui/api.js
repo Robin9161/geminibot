@@ -75,6 +75,7 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   if (d.feishuStatus) state.feishuStatus = d.feishuStatus;
   if (d.daemonStatus) state.daemonStatus = d.daemonStatus;
   if (d.nasInfo) state.nasEnv = d.nasInfo;
+  if (d.clusterSummary !== undefined) state.clusterSummary = d.clusterSummary;
   if (d.health) state.health = d.health;
   state.recoveryMode = Boolean(d.recoveryMode || d.health?.recoveryMode);
   state.recoveryInfo = d.recoveryInfo || d.health?.recoveryInfo || null;

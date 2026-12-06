@@ -265,7 +265,9 @@ export async function acquireOrRenewFeishuHostLease(
       if (holderDoc?.revoked) holderRevoked = true;
     }
     const isDesignatedPrimary = Boolean(
-      setAsPrimary || (reclaimIfPrimary && (cur.primaryDeviceId === deviceId || (!cur.primaryDeviceId && role === "primary")))
+      setAsPrimary ||
+        cur.primaryDeviceId === deviceId ||
+        (reclaimIfPrimary && !cur.primaryDeviceId && role === "primary")
     );
     const canAutoFailover = (isExpired || holderRevoked) && (allowFailoverTakeover || role === "primary" || isDesignatedPrimary);
 
@@ -500,6 +502,22 @@ export async function acquireRemoteJobLock(
   };
   await backend.putBuffer(lockPath, Buffer.from(JSON.stringify(payload, null, 2), "utf-8")).catch(() => {});
   return { ok: true, lock: payload };
+}
+
+export async function renewRemoteJobLock(
+  backend,
+  { threadId, deviceId, ttlMs = REMOTE_JOB_TTL_MS, nowFn = Date.now } = {}
+) {
+  if (!backend || !threadId || !deviceId) return { ok: false };
+  const lockPath = `sync/leases/active-job-${safeLockKey(threadId)}.json`;
+  const got = await backend.getBuffer(lockPath).catch(() => null);
+  const cur = readJsonFromGot(got);
+  if (!cur || cur.deviceId !== deviceId) return { ok: false };
+  const next = { ...cur, expiresAt: nowFn() + ttlMs };
+  await backend
+    .putBuffer(lockPath, Buffer.from(JSON.stringify(next, null, 2), "utf-8"), got?.etag ? { ifMatch: got.etag } : {})
+    .catch(() => {});
+  return { ok: true, lock: next };
 }
 
 export async function releaseRemoteJobLock(backend, { threadId, deviceId } = {}) {

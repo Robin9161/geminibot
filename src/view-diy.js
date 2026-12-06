@@ -61,7 +61,7 @@ export function renderDiyView(state) {
         <button type="button" role="tab" aria-selected="${tab === "routines" ? "true" : "false"}" class="gb-seg-btn ${tab === "routines" ? "active" : ""}" data-diy-tab="routines">${icon("clock", 13)}<span>定时任务</span></button>
         <button type="button" role="tab" aria-selected="${tab === "models" ? "true" : "false"}" class="gb-seg-btn ${tab === "models" ? "active" : ""}" data-diy-tab="models">${icon("cpu", 13)}<span>额度与模型</span></button>
         <button type="button" role="tab" aria-selected="${tab === "feishu" ? "true" : "false"}" class="gb-seg-btn ${tab === "feishu" ? "active" : ""}" data-diy-tab="feishu">${icon("smartphone", 13)}<span>连飞书</span></button>
-        <button type="button" role="tab" aria-selected="${tab === "nas" ? "true" : "false"}" class="gb-seg-btn ${tab === "nas" ? "active" : ""}" data-diy-tab="nas">${icon("hardDrive", 13)}<span>NAS 备份</span></button>
+        <button type="button" role="tab" aria-selected="${tab === "nas" ? "true" : "false"}" class="gb-seg-btn ${tab === "nas" ? "active" : ""}" data-diy-tab="nas">${icon("hardDrive", 13)}<span>NAS 与多设备</span></button>
         <button type="button" role="tab" aria-selected="${tab === "privacy" ? "true" : "false"}" class="gb-seg-btn ${tab === "privacy" ? "active" : ""}" data-diy-tab="privacy">${icon("shield", 13)}<span>隐私与数据边界</span></button>
       </div>
 
@@ -329,6 +329,19 @@ export function renderDiyView(state) {
                       <div style="font-size:18px;font-weight:800;margin-top:3px;">${breakdown.totals?.calls || 0}</div>
                     </div>
                   </div>
+                  ${
+                    breakdown.todayUsage?.byDevice && Object.keys(breakdown.todayUsage.byDevice).length > 0
+                      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center;">
+                          <span style="font-size:11.5px;color:var(--fg-2);">今日按设备分桶：</span>
+                          ${Object.values(breakdown.todayUsage.byDevice)
+                            .map(
+                              (d) =>
+                                `<span class="gb-badge-sm">${escapeHtml(d.deviceName || d.deviceId)} · ${d.calls} 次（后台 ${d.backgroundCalls || 0}）</span>`
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
                 </div>
 
                 <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:9px;">
@@ -665,8 +678,26 @@ export function renderDiyView(state) {
                       </div>`
                 }
 
+                <div class="gb-form-2col">
+                  <div>
+                    <span class="gb-field-label">同步工作模式</span>
+                    <select id="nas-sync-mode" class="gb-input" aria-label="同步工作模式">
+                      <option value="backup" ${nc.syncMode !== "bidirectional" ? "selected" : ""}>单向镜像备份（本机 → NAS）</option>
+                      <option value="bidirectional" ${nc.syncMode === "bidirectional" ? "selected" : ""}>多设备双向无损同步（Win ↔ NAS ↔ Mac 实时互通）</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span class="gb-field-label">大附件按需下载阈值</span>
+                    <select id="nas-lazy-thresh" class="gb-input" aria-label="大附件按需阈值">
+                      <option value="524288" ${Number(nc.lazyAttachmentThresholdBytes) === 524288 ? "selected" : ""}>512 KB 以上按需加载</option>
+                      <option value="1048576" ${!nc.lazyAttachmentThresholdBytes || Number(nc.lazyAttachmentThresholdBytes) === 1048576 ? "selected" : ""}>1 MB 以上按需加载（推荐）</option>
+                      <option value="5242880" ${Number(nc.lazyAttachmentThresholdBytes) === 5242880 ? "selected" : ""}>5 MB 以上按需加载</option>
+                    </select>
+                  </div>
+                </div>
+
                 <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
-                  <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="nas-en" ${nc.enabled ? "checked" : ""} /> 启用自动镜像同步</label>
+                  <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="nas-en" ${nc.enabled ? "checked" : ""} /> 启用自动同步</label>
                   <select id="nas-sched" class="gb-input gb-select-fit-sm" aria-label="同步频率">
                     <option value="manual" ${nc.schedule === "manual" ? "selected" : ""}>仅手动点同步</option>
                     <option value="6h" ${nc.schedule === "6h" ? "selected" : ""}>每 6 小时自动增量镜像</option>
@@ -684,7 +715,7 @@ export function renderDiyView(state) {
                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                   <button type="button" id="nas-test" class="gb-btn">${icon("zap", 14)}<span>测试连接</span></button>
                   <button type="button" id="nas-save" class="gb-btn">${icon("check", 14)}<span>保存配置</span></button>
-                  <button type="button" id="nas-sync" class="gb-btn gb-btn-primary">${icon("refresh", 14)}<span>立即备份到 NAS</span></button>
+                  <button type="button" id="nas-sync" class="gb-btn gb-btn-primary">${icon("refresh", 14)}<span>${nc.syncMode === "bidirectional" ? "立即双向同步" : "立即备份到 NAS"}</span></button>
                 </div>
 
                 <div style="font-size:11.5px;color:var(--fg-2);padding:8px 10px;border-radius:9px;background:var(--bg-1);">
@@ -692,7 +723,134 @@ export function renderDiyView(state) {
                   上次同步：${savedNc.lastSyncAt ? `${escapeHtml(savedNc.lastSyncAt)} · ${escapeHtml(savedNc.lastStatus || "")}` : "尚未执行过同步"}
                   ${savedNc.lastError ? `<div style="color:#F87171;margin-top:3px;">最近错误：${escapeHtml(savedNc.lastError)}</div>` : ""}
                 </div>
-              </div>`;
+
+                ${
+                  state.clusterSummary?.clusterMismatch || String(savedNc.lastError || "").includes("串库")
+                    ? `<div role="alert" style="padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);color:#F59E0B;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span>⚠️ 检测到 NAS 共享目录与本机当前工作区处于不同集群 ID（已自动保护不覆写）。确认无误后可强制合并接入：</span>
+                        <button type="button" id="nas-force-join" class="gb-mini-btn">确认合并加入集群</button>
+                      </div>`
+                    : ""
+                }
+
+                ${
+                  (state.syncConflicts || []).length
+                    ? `<div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+                        <div style="font-weight:700;font-size:13px;color:#F59E0B;">⚠️ 检测到 ${state.syncConflicts.length} 份双侧并发修改冲突副本（未丢弃任何内容）</div>
+                        ${state.syncConflicts
+                          .map(
+                            (c) => `<div style="padding:8px 10px;border-radius:9px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                              <div style="font-size:12px;min-width:0;">
+                                <strong>${escapeHtml(c.conflictRelPath)}</strong>
+                                <div style="font-size:11px;color:var(--fg-3);">原文件：<code>${escapeHtml(c.originalRelPath)}</code></div>
+                              </div>
+                              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                                <button type="button" class="gb-mini-btn" data-resolve-conflict="${escapeHtml(c.conflictRelPath)}" data-res-mode="keep_remote">保留远端主本</button>
+                                <button type="button" class="gb-mini-btn" data-resolve-conflict="${escapeHtml(c.conflictRelPath)}" data-res-mode="keep_local">用本地副本覆盖</button>
+                                <button type="button" class="gb-mini-btn" data-resolve-conflict="${escapeHtml(c.conflictRelPath)}" data-res-mode="keep_both">两者保留归档</button>
+                              </div>
+                            </div>`
+                          )
+                          .join("")}
+                      </div>`
+                    : ""
+                }
+              </div>
+
+              ${(() => {
+                const devData = state.devicesData || {};
+                const devIdentity = devData.deviceIdentity || { deviceId: state.clusterSummary?.deviceId || "", name: state.clusterSummary?.deviceName || "", aliases: state.clusterSummary?.aliases || [] };
+                const feishuRole = devData.feishuRole || state.clusterSummary?.feishuRole || "primary";
+                const holdingHost = Boolean(devData.holdingFeishuHost ?? state.clusterSummary?.holdingFeishuHost);
+                const lease = devData.lease || state.clusterSummary?.lease || null;
+                const devList = Array.isArray(devData.devices) ? devData.devices : [];
+                return `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                    <div>
+                      <div class="gb-row-inline" style="font-weight:700;font-size:14.5px;">${icon("smartphone", 16)}<span>多设备协同与飞书主控管理</span></div>
+                      <div style="font-size:12px;color:var(--fg-2);margin-top:3px;">查看全部个人设备在线状态，支持飞书 <code>@设备名 任务</code> 定向派单、90s 主控无缝容灾与加密配对迁移。</div>
+                    </div>
+                    <button type="button" id="dev-takeover-host" class="gb-mini-btn" ${holdingHost ? "disabled" : ""}>${holdingHost ? "👑 当前即飞书主控" : "⚡ 立即接管飞书主控"}</button>
+                  </div>
+
+                  <div class="gb-form-3col">
+                    <div>
+                      <span class="gb-field-label">本机设备名称（飞书 @设备名 用，不含空格/@）</span>
+                      <input id="dev-name" class="gb-input" value="${escapeHtml(devIdentity.name || "")}" placeholder="例如 家里Win / MacBook" />
+                    </div>
+                    <div>
+                      <span class="gb-field-label">别名（英文逗号分隔）</span>
+                      <input id="dev-aliases" class="gb-input" value="${escapeHtml((devIdentity.aliases || []).join(", "))}" placeholder="Win, 台式机" />
+                    </div>
+                    <div>
+                      <span class="gb-field-label">本机飞书长连接角色</span>
+                      <select id="dev-feishu-role" class="gb-input" aria-label="本机飞书角色">
+                        <option value="primary" ${feishuRole === "primary" ? "selected" : ""}>Primary · 首选飞书主控（推荐主力桌面端）</option>
+                        <option value="standby" ${feishuRole === "standby" ? "selected" : ""}>Standby · 备援主控（主控掉线>90s接管）</option>
+                        <option value="worker" ${feishuRole === "worker" ? "selected" : ""}>Worker · 纯执行节点（只响应 @设备名 派单）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" id="dev-rename-save" class="gb-btn">${icon("check", 14)}<span>保存设备名与别名</span></button>
+                    <button type="button" id="dev-role-save" class="gb-btn">${icon("sliders", 14)}<span>应用飞书角色</span></button>
+                  </div>
+
+                  ${
+                    devList.length
+                      ? `<div style="border-top:1px solid var(--bd);padding-top:10px;display:flex;flex-direction:column;gap:6px;">
+                          <div style="font-size:12px;font-weight:700;">集群设备清单（${devList.length} 台）</div>
+                          ${devList
+                            .map((d) => {
+                              const isHost = lease?.hostDeviceId === d.deviceId || d.holdingFeishuHost;
+                              return `<div style="padding:8px 10px;border-radius:9px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <div style="font-size:12px;">
+                                  <strong>${d.online ? "🟢" : "⚪"} ${escapeHtml(d.name)}</strong>
+                                  ${d.isSelf ? `<span class="gb-badge-sm" style="margin-left:4px;">本机</span>` : ""}
+                                  ${isHost ? `<span class="gb-badge-sm" style="margin-left:4px;color:var(--accent);">👑 飞书主控</span>` : ""}
+                                  ${d.isPrimaryHost ? `<span class="gb-badge-sm" style="margin-left:4px;">首选主控</span>` : ""}
+                                  <div style="font-size:11px;color:var(--fg-3);margin-top:2px;">ID: <code>${escapeHtml(d.deviceId)}</code> · 平台: ${escapeHtml(d.platform || "-")} · 角色: ${escapeHtml(d.feishuRole || "primary")}${d.aliases?.length ? ` · 别名: ${escapeHtml(d.aliases.join(" / "))}` : ""}</div>
+                                </div>
+                                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                  ${!d.isPrimaryHost ? `<button type="button" class="gb-mini-btn" data-set-primary-dev="${escapeHtml(d.deviceId)}" ${d.feishuRole === "worker" ? 'disabled title="worker 节点（未配飞书凭据）不可设为首选主控"' : ""}>设为首选主控</button>` : ""}
+                                  ${!d.isSelf ? `<button type="button" class="gb-mini-btn" style="color:#F87171;" data-revoke-dev="${escapeHtml(d.deviceId)}" data-revoke-name="${escapeHtml(d.name)}">吊销踢出</button>` : ""}
+                                </div>
+                              </div>`;
+                            })
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+
+                  <div style="border-top:1px solid var(--bd);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+                    <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("key", 14)}<span>加密配对迁移包（新设备快速迁移 NAS 密码与飞书凭据，15 分钟有效）</span></div>
+                    <div class="gb-form-2col">
+                      <div style="display:flex;flex-direction:column;gap:6px;">
+                        <span class="gb-field-label">导出本机加密配对包</span>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          <input id="pair-exp-pass" type="password" class="gb-input" style="flex:1;" placeholder="设置临时口令（至少 6 位）" />
+                          <button type="button" id="dev-pair-export" class="gb-btn">导出</button>
+                        </div>
+                        ${
+                          state.exportedPairingBundle
+                            ? `<textarea id="pair-exp-out" class="gb-input" rows="2" readonly style="font-size:11px;">${escapeHtml(state.exportedPairingBundle)}</textarea>`
+                            : ""
+                        }
+                      </div>
+                      <div style="display:flex;flex-direction:column;gap:6px;">
+                        <span class="gb-field-label">在新设备解密导入</span>
+                        <textarea id="pair-imp-bundle" class="gb-input" rows="2" style="font-size:11px;" placeholder="粘贴 GBPAIR1... 配对包字符串"></textarea>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          <input id="pair-imp-pass" type="password" class="gb-input" style="flex:1;" placeholder="输入导出时设置的口令" />
+                          <button type="button" id="dev-pair-import" class="gb-btn gb-btn-primary">导入配对</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>`;
+              })()}
+            `;
             })()
           : ""
       }
@@ -752,6 +910,85 @@ export function renderDiyView(state) {
   `;
 }
 
+export async function loadDiyTabData({ app, state, renderMain, showToast = defaultShowToast, tab = state?.diyTab, force = false } = {}) {
+  if (!state) return;
+  state.diyLoading ||= { models: false, feishu: false, nas: false };
+  state.diyErrors ||= { models: "", feishu: "", nas: "" };
+
+  if (tab === "models") {
+    state.diyLoading.models = true;
+    state.diyErrors.models = "";
+    renderMain?.();
+    try {
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "get_usage", ...(force ? { force: true } : {}) },
+        { silent: true }
+      );
+      if (!res.ok) {
+        state.diyErrors.models = res.error || "配额查询失败";
+        showToast?.(`⚠️ ${state.diyErrors.models}`);
+      } else {
+        state.quotaUsage = res.data;
+        state.diyErrors.models = "";
+      }
+    } finally {
+      state.diyLoading.models = false;
+      if (state.view === "diy" && state.diyTab === "models") renderMain?.();
+    }
+    return;
+  }
+
+  if (tab === "feishu") {
+    state.diyLoading.feishu = true;
+    state.diyErrors.feishu = "";
+    renderMain?.();
+    try {
+      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true });
+      if (!res.ok) {
+        state.diyErrors.feishu = res.error || "获取飞书状态失败";
+      } else {
+        if (res.data?.status) state.feishuStatus = res.data.status;
+        if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
+        if (res.data?.config) state.feishuHasSecret = Boolean(res.data.config.appSecret);
+        state.diyErrors.feishu = "";
+      }
+    } finally {
+      state.diyLoading.feishu = false;
+      if (state.view === "diy" && state.diyTab === "feishu") renderMain?.();
+    }
+    return;
+  }
+
+  if (tab === "nas") {
+    state.diyLoading.nas = true;
+    state.diyErrors.nas = "";
+    renderMain?.();
+    try {
+      const [res, devRes] = await Promise.all([
+        callTool(app, "app_nas_backup", { action: "status" }, { silent: true }),
+        callTool(app, "app_devices", { action: "list" }, { silent: true }),
+      ]);
+      if (!res.ok) {
+        state.diyErrors.nas = res.error || "探测 NAS 状态失败";
+      } else {
+        if (res.data?.env) state.nasEnv = res.data.env;
+        if (res.data?.clusterStatus) state.clusterSummary = res.data.clusterStatus;
+        state.syncConflicts = Array.isArray(res.data?.conflicts) ? res.data.conflicts : [];
+        state.diyErrors.nas = "";
+      }
+      if (devRes.ok) {
+        state.devicesData = devRes.data;
+        if (devRes.data?.status) state.clusterSummary = devRes.data.status;
+      }
+    } finally {
+      state.diyLoading.nas = false;
+      if (state.view === "diy" && state.diyTab === "nas") renderMain?.();
+    }
+  }
+}
+
 export function bindDiyView(ctx) {
   const {
     app,
@@ -801,6 +1038,9 @@ export function bindDiyView(ctx) {
       ...prev,
       enabled: Boolean(enEl.checked),
       mode,
+      syncMode: host.querySelector("#nas-sync-mode")?.value || prev.syncMode || state.studio?.nasBackup?.syncMode || "backup",
+      lazyAttachmentThresholdBytes:
+        Number(host.querySelector("#nas-lazy-thresh")?.value || prev.lazyAttachmentThresholdBytes || 1048576),
       schedule: host.querySelector("#nas-sched")?.value || prev.schedule || "manual",
       excludeThreads: Boolean(host.querySelector("#nas-exclude-threads")?.checked),
     };
@@ -828,65 +1068,9 @@ export function bindDiyView(ctx) {
     renderSidebarDOM?.();
   });
 
-  const loadModelsTab = async (force = false) => {
-    state.diyLoading.models = true;
-    state.diyErrors.models = "";
-    renderMain();
-    try {
-      const res = await callTool(
-        app,
-        "app_studio_config",
-        { action: "get_usage", ...(force ? { force: true } : {}) },
-        { silent: true }
-      );
-      if (!res.ok) {
-        state.diyErrors.models = res.error || "配额查询失败";
-        showToast(`⚠️ ${state.diyErrors.models}`);
-      } else {
-        state.quotaUsage = res.data;
-        state.diyErrors.models = "";
-      }
-    } finally {
-      state.diyLoading.models = false;
-      if (state.view === "diy" && state.diyTab === "models") renderMain();
-    }
-  };
-
-  const loadFeishuTab = async () => {
-    state.diyLoading.feishu = true;
-    state.diyErrors.feishu = "";
-    try {
-      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true });
-      if (!res.ok) {
-        state.diyErrors.feishu = res.error || "获取飞书状态失败";
-      } else {
-        if (res.data?.status) state.feishuStatus = res.data.status;
-        if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
-        if (res.data?.config) state.feishuHasSecret = Boolean(res.data.config.appSecret);
-        state.diyErrors.feishu = "";
-      }
-    } finally {
-      state.diyLoading.feishu = false;
-      if (state.view === "diy" && state.diyTab === "feishu") renderMain();
-    }
-  };
-
-  const loadNasTab = async () => {
-    state.diyLoading.nas = true;
-    state.diyErrors.nas = "";
-    try {
-      const res = await callTool(app, "app_nas_backup", { action: "status" }, { silent: true });
-      if (!res.ok) {
-        state.diyErrors.nas = res.error || "探测 NAS 状态失败";
-      } else {
-        if (res.data?.env) state.nasEnv = res.data.env;
-        state.diyErrors.nas = "";
-      }
-    } finally {
-      state.diyLoading.nas = false;
-      if (state.view === "diy" && state.diyTab === "nas") renderMain();
-    }
-  };
+  const loadModelsTab = (force = false) => loadDiyTabData({ app, state, renderMain, showToast, tab: "models", force });
+  const loadFeishuTab = () => loadDiyTabData({ app, state, renderMain, showToast, tab: "feishu" });
+  const loadNasTab = () => loadDiyTabData({ app, state, renderMain, showToast, tab: "nas" });
 
   host.querySelector("#diy-reopen-onboarding")?.addEventListener("click", () => {
     state.onboardingStep = 1;
@@ -921,12 +1105,10 @@ export function bindDiyView(ctx) {
         return;
       }
       if (state.diyTab === "feishu") {
-        renderMain();
         void loadFeishuTab();
         return;
       }
       if (state.diyTab === "nas") {
-        renderMain();
         void loadNasTab();
         return;
       }
@@ -1334,12 +1516,16 @@ export function bindDiyView(ctx) {
     return {
       enabled: Boolean(cur.enabled),
       mode: cur.mode || "webdav",
+      syncMode: cur.syncMode || "backup",
+      lazyAttachmentThresholdBytes: Number(cur.lazyAttachmentThresholdBytes || 1048576),
       schedule: cur.schedule || "manual",
       excludeThreads: Boolean(cur.excludeThreads),
     };
   };
   for (const id of [
     "#nas-en",
+    "#nas-sync-mode",
+    "#nas-lazy-thresh",
     "#nas-sched",
     "#nas-exclude-threads",
     "#nas-wd-url",
@@ -1422,7 +1608,7 @@ export function bindDiyView(ctx) {
   });
   host.querySelector("#nas-sync")?.addEventListener("click", async () => {
     const nasPayload = collectNas();
-    showToast("🔄 正在增量镜像同步到绿联 NAS…");
+    showToast("🔄 正在同步到绿联 NAS…");
     const saveRes = await callTool(
       app,
       "app_nas_backup",
@@ -1439,9 +1625,147 @@ export function bindDiyView(ctx) {
     );
     if (!res.ok) return;
     await refreshBootstrap();
+    await loadNasTab();
     state.diyDrafts.nas = null;
-    renderMain();
+    renderAll?.();
     showToast(`✅ ${res.data?.message || "同步完成"}`);
+  });
+
+  host.querySelector("#nas-force-join")?.addEventListener("click", () => {
+    confirmAction({
+      title: "确认加入此 NAS 集群",
+      message: "将本机集群 ID 切换为共享 NAS 上的集群并执行双向无损合并。仅限接入你自己的已有 NAS 库时操作，确定继续吗？",
+      confirmLabel: "确认合并加入",
+      danger: true,
+      onConfirm: async () => {
+        const res = await callTool(app, "app_nas_backup", { action: "force_join_cluster" }, { actionLabel: "加入 NAS 集群", showToast });
+        if (!res.ok) return;
+        await refreshBootstrap();
+        await loadNasTab();
+        renderAll?.();
+        showToast(`✅ ${res.data?.message || "已加入集群并完成同步"}`);
+      },
+    });
+  });
+
+  host.querySelectorAll("[data-resolve-conflict]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const conflictRelPath = b.dataset.resolveConflict;
+      const resolution = b.dataset.resMode || "keep_remote";
+      const res = await callTool(
+        app,
+        "app_nas_backup",
+        { action: "resolve_conflict", conflictRelPath, resolution },
+        { actionLabel: "处理同步冲突", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      await loadNasTab();
+      renderAll?.();
+      showToast(`✅ 冲突已处理：${res.data?.resolvedRelPath || conflictRelPath}`);
+    })
+  );
+
+  host.querySelector("#dev-rename-save")?.addEventListener("click", async () => {
+    const name = host.querySelector("#dev-name")?.value.trim() || "";
+    const aliases = (host.querySelector("#dev-aliases")?.value || "")
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await callTool(app, "app_devices", { action: "rename", name, aliases }, { actionLabel: "保存设备名", showToast });
+    if (!res.ok) return;
+    await refreshBootstrap();
+    await loadNasTab();
+    showToast(`✅ 本机已命名为「${res.data?.deviceIdentity?.name || name}」`);
+  });
+
+  host.querySelector("#dev-role-save")?.addEventListener("click", async () => {
+    const feishuRole = host.querySelector("#dev-feishu-role")?.value || "primary";
+    const res = await callTool(app, "app_devices", { action: "set_feishu_role", feishuRole }, { actionLabel: "切换飞书角色", showToast });
+    if (!res.ok) return;
+    await refreshBootstrap();
+    await loadNasTab();
+    showToast(`✅ 本机飞书角色已切换为 ${feishuRole}`);
+  });
+
+  host.querySelector("#dev-takeover-host")?.addEventListener("click", async () => {
+    const res = await callTool(app, "app_devices", { action: "takeover_feishu_host" }, { actionLabel: "接管飞书主控", showToast });
+    if (!res.ok) return;
+    await refreshBootstrap();
+    await loadNasTab();
+    renderSidebarDOM?.();
+    showToast("👑 本机已接管飞书长连接主控！");
+  });
+
+  host.querySelectorAll("[data-set-primary-dev]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const targetDeviceId = b.dataset.setPrimaryDev;
+      const res = await callTool(
+        app,
+        "app_devices",
+        { action: "set_feishu_role", targetDeviceId, feishuRole: "primary" },
+        { actionLabel: "指定首选主控", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      await loadNasTab();
+      showToast("✅ 已更新集群首选飞书主控归属");
+    })
+  );
+
+  host.querySelectorAll("[data-revoke-dev]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const targetDeviceId = b.dataset.revokeDev;
+      const devName = b.dataset.revokeName || targetDeviceId;
+      confirmAction({
+        title: `吊销并踢出设备「${devName}」`,
+        message: "吊销后该设备将不再参与飞书主控选主与设备清单显示（已同步的历史内容保留）。确定要吊销吗？",
+        confirmLabel: "确认吊销",
+        danger: true,
+        onConfirm: async () => {
+          const res = await callTool(app, "app_devices", { action: "revoke", targetDeviceId }, { actionLabel: "吊销设备", showToast });
+          if (!res.ok) return;
+          await refreshBootstrap();
+          await loadNasTab();
+          showToast(`🗑️ 已吊销设备「${devName}」`);
+        },
+      });
+    })
+  );
+
+  host.querySelector("#dev-pair-export")?.addEventListener("click", async () => {
+    const passphrase = host.querySelector("#pair-exp-pass")?.value || "";
+    const res = await callTool(
+      app,
+      "app_devices",
+      { action: "export_pairing_bundle", passphrase },
+      { actionLabel: "导出加密配对包", showToast }
+    );
+    if (!res.ok) return;
+    state.exportedPairingBundle = res.data?.bundle || "";
+    try {
+      await navigator.clipboard?.writeText(state.exportedPairingBundle);
+    } catch {}
+    renderMain();
+    showToast("🔐 已生成 15 分钟有效加密配对包并尝试复制到剪贴板");
+  });
+
+  host.querySelector("#dev-pair-import")?.addEventListener("click", async () => {
+    const bundle = host.querySelector("#pair-imp-bundle")?.value.trim() || "";
+    const passphrase = host.querySelector("#pair-imp-pass")?.value || "";
+    const res = await callTool(
+      app,
+      "app_devices",
+      { action: "import_pairing_bundle", bundle, passphrase },
+      { actionLabel: "导入加密配对包", showToast }
+    );
+    if (!res.ok) return;
+    state.diyDrafts.nas = null;
+    state.diyDrafts.feishu = null;
+    await refreshBootstrap();
+    await loadNasTab();
+    renderAll?.();
+    showToast("🎉 配对包解密导入成功，已接入集群并同步密钥！");
   });
 
   host.querySelector("#diy-export-json")?.addEventListener("click", async () => {
