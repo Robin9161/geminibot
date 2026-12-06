@@ -627,6 +627,22 @@ describe("Phase 10B · 绿联 NAS 异构双向无损同步（MountDir ↔ WebDAV
       assert.equal(secBots.includes("bot-2"), true);
       assert.equal(secBots.includes("bot-a"), true);
       assert.equal(secBots.includes("bot-b"), true);
+
+      // canvas/versions 保留 v2 包装壳 & .migrated.json 不参与同步
+      const mergedVers = mergeStructuredJsonByPath(
+        "state/canvas/versions/doc-1.json",
+        { schema: "geminibot.canvas.versions", version: 2, docId: "doc-1", versions: [{ id: "v2", ts: 200 }] },
+        { schema: "geminibot.canvas.versions", version: 2, docId: "doc-1", versions: [{ id: "v1", ts: 100 }] }
+      );
+      assert.equal(mergedVers.merged.schema, "geminibot.canvas.versions");
+      assert.equal(mergedVers.merged.version, 2);
+      assert.equal(mergedVers.merged.docId, "doc-1");
+      assert.equal(mergedVers.merged.versions.length, 2);
+
+      await fs.mkdir(path.join(wsA.dir, "state", "timeline"), { recursive: true });
+      await fs.writeFile(path.join(wsA.dir, "state", "timeline", ".migrated.json"), "{}", "utf-8");
+      const collected = await collectSyncFiles({ workspaceDir: wsA.dir });
+      assert.equal(collected.some((f) => f.relPath.endsWith(".migrated.json")), false);
     } finally {
       closeIndexDb(wsB);
       await fs.rm(nasRoot, { recursive: true, force: true });

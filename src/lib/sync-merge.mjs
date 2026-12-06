@@ -546,7 +546,7 @@ export function mergeStructuredJsonByPath(relPath, localObj, remoteObj, { baseOb
     const ym = norm.match(/(\d{4}-\d{2})/)?.[1] || "";
     return { mergeable: true, merged: { schema: "geminibot.timeline", version: 2, yearMonth: ym, items } };
   }
-  if (/^state\/canvas\/versions\/[^/]+\.json$/.test(norm)) {
+  if (/^state\/canvas\/versions\/([^/]+)\.json$/.test(norm)) {
     const unwrap = (o) => (Array.isArray(o) ? o : Array.isArray(o?.versions) ? o.versions : []);
     const merged = mergeEntityArray({
       baseArr: baseObj ? unwrap(baseObj) : null,
@@ -557,7 +557,17 @@ export function mergeStructuredJsonByPath(relPath, localObj, remoteObj, { baseOb
       nowMs,
     });
     merged.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
-    return { mergeable: true, merged: merged.slice(0, 25) };
+    const docId =
+      String(remoteObj?.docId || localObj?.docId || baseObj?.docId || norm.match(/^state\/canvas\/versions\/([^/]+)\.json$/)?.[1] || "");
+    return {
+      mergeable: true,
+      merged: {
+        schema: "geminibot.canvas.versions",
+        version: 2,
+        docId,
+        versions: merged.slice(0, 25),
+      },
+    };
   }
   if (/^state\/canvas\/[^/]+\.json$/.test(norm)) {
     const lTs = getEntityTs(localObj, "updatedAt");

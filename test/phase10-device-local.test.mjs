@@ -261,6 +261,28 @@ describe("Phase 10A · 设备身份、配置分层与 AES-GCM 加密配对包", 
       assert.equal(rawDisk.bots[0].agySessionId, "legacy-sess-win");
       assert.deepEqual(rawDisk.bots[0].kbDirs, ["D:\\LegacyVault"]);
       assert.deepEqual(rawDisk.bots[0].mountedDirs, ["Z:\\LegacyAssets"]);
+
+      // 回归验证 Major-2: store.json 与 bridge-config.json 同轮外部变更时绝不清零本机 botLocalMounts
+      s.studio.nasBackup.syncMode = "bidirectional";
+      await mgr.persistStore();
+      const futureMs = Date.now() + 20_000;
+      const diskStore = JSON.parse(await fs.readFile(path.join(ws.stateDir, "store.json"), "utf-8"));
+      diskStore.bots[0].updatedAt = Number(diskStore.bots[0].updatedAt || 0) + 5000;
+      diskStore.bots[0].tagline = "远端同步的新签名";
+      await fs.writeFile(path.join(ws.stateDir, "store.json"), JSON.stringify(diskStore, null, 2), "utf-8");
+      await fs.utimes(path.join(ws.stateDir, "store.json"), futureMs / 1000, futureMs / 1000);
+      await fs.writeFile(
+        path.join(ws.stateDir, "bridge-config.json"),
+        JSON.stringify({ feishu: { enabled: true }, nasBackup: { mode: "mount", mountPath: "Z:\\GeminiBot" } }, null, 2),
+        "utf-8"
+      );
+      await fs.utimes(path.join(ws.stateDir, "bridge-config.json"), futureMs / 1000, futureMs / 1000);
+      await mgr.persistStore();
+      const locAfter = await loadLocalDeviceState(ws.dir);
+      assert.deepEqual(locAfter.botLocalMounts[s.bots[0].id].kbDirs, ["D:\\LegacyVault"]);
+      assert.deepEqual(locAfter.botLocalMounts[s.bots[0].id].mountedDirs, ["Z:\\LegacyAssets"]);
+      assert.equal(mgr.getStore().bots[0].agySessionId, "legacy-sess-win");
+      assert.equal(mgr.getStore().bots[0].tagline, "远端同步的新签名");
     } finally {
       await ws.cleanup();
     }

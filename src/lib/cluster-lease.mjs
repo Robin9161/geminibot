@@ -446,13 +446,13 @@ export async function completeDailyRun(
     if (cur && cur.status === "done" && status !== "done") {
       return;
     }
-    const base = cur || {};
+    const { error: _oldErr, ...baseRest } = cur || {};
     const next = {
-      ...base,
+      ...baseRest,
       kind,
       key,
       date,
-      deviceId: deviceId || base.deviceId || "",
+      deviceId: deviceId || baseRest.deviceId || "",
       status: status === "done" ? "done" : "failed",
       finishedAt: now,
       updatedAt: now,

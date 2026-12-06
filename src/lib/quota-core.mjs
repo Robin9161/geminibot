@@ -151,10 +151,8 @@ export function resolveEffectiveDailyRow(routing = {}, dateStr = "", clusterDail
   const localTotal = Number(localRow.totalCalls || 0);
   const localBg = Number(localRow.backgroundCalls || 0);
   if (clusterTotal === 0) return localRow;
-  const byDevice = clusterRow.byDevice && typeof clusterRow.byDevice === "object" ? clusterRow.byDevice : null;
-  const deviceCount = byDevice ? Object.keys(byDevice).length : 0;
-  // 同日从旧版单机计数升级到按设备分桶时，避免遗漏当日升版前已消耗次数
-  if (deviceCount <= 1 && (localTotal > clusterTotal || localBg > clusterBg)) {
+  // 无论单机还是多机协同，同日升版过渡期间均以不低于单机已有计数的高水位为准
+  if (localTotal > clusterTotal || localBg > clusterBg) {
     return {
       ...clusterRow,
       totalCalls: Math.max(clusterTotal, localTotal),

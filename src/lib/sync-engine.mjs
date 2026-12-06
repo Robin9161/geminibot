@@ -111,6 +111,15 @@ async function writeBaseJsonCache(workspaceDir, relPath, textOrBuf) {
   }
 }
 
+async function deleteBaseJsonCache(workspaceDir, relPath) {
+  if (!isMergeableJsonRelPath(relPath)) return;
+  const p = getBaseJsonCachePath(workspaceDir, relPath);
+  await fs.unlink(p).catch(() => {});
+  if (relPath === "state/store.json") {
+    await fs.unlink(getBaseStoreCachePath(workspaceDir)).catch(() => {});
+  }
+}
+
 function shouldRefreshSearchIndexForRel(relPath) {
   if (!relPath || relPath.startsWith("state/threads/") || relPath.startsWith("attachments/")) return false;
   if (
@@ -309,25 +318,54 @@ async function loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJo
     return { ok: true, clusterId: localClusterId || remoteClusterId };
   }
 
-  // 远端尚未初始化 cluster.json -> 确保本地存在 clusterId 后初始化远端
+  // 远端尚未初始化 cluster.json -> 确保本地存在 clusterId 后原子抢占初始化远端
+  const hadLocalClusterId = Boolean(localClusterId);
   if (!localClusterId) {
     localClusterId = crypto.randomUUID();
     if (storeObj.studio) storeObj.studio.clusterId = localClusterId;
     await storeMgr?.persistStore?.().catch(() => {});
   }
-  await backend.putBuffer(
+  const initRes = await backend.putBuffer(
     clusterPath,
-    Buffer.from(JSON.stringify({ version: 1, clusterId: localClusterId, createdAt: nowFn() }, null, 2), "utf-8")
+    Buffer.from(JSON.stringify({ version: 1, clusterId: localClusterId, createdAt: nowFn() }, null, 2), "utf-8"),
+    { ifNoneMatch: "*" }
   );
+  if (initRes.conflict) {
+    const racedGot = await backend.getBuffer(clusterPath);
+    let racedDoc = null;
+    try {
+      if (racedGot.ok && racedGot.buffer) racedDoc = JSON.parse(racedGot.buffer.toString("utf-8"));
+    } catch {}
+    const winnerId = String(racedDoc?.clusterId || "").trim();
+    if (winnerId) {
+      if (hadLocalClusterId && winnerId !== localClusterId && !forceJoinCluster) {
+        return {
+          ok: false,
+          error: "CLUSTER_MISMATCH",
+          localClusterId,
+          remoteClusterId: winnerId,
+          message: `绿联 NAS 共享目录已被并发初始化为另一个集群（${winnerId.slice(0, 8)}），当前工作区集群为 ${localClusterId.slice(0, 8)}，已停止合并以防串库。`,
+        };
+      }
+      if (!hadLocalClusterId || forceJoinCluster) {
+        if (storeObj.studio) storeObj.studio.clusterId = winnerId;
+        localClusterId = winnerId;
+        await storeMgr?.persistStore?.().catch(() => {});
+      }
+      return { ok: true, clusterId: localClusterId };
+    }
+  }
   return { ok: true, clusterId: localClusterId };
 }
 
 async function loadMergedTombstones(backend, workspaceDir, nowMs) {
   const pendingPath = getPendingTombstonesPath(workspaceDir);
-  const pending = await readJsonStrict(pendingPath, {
-    fallback: () => ({ items: {} }),
-  }).catch(() => ({ items: {} }));
-  const localItems = pending?.items && typeof pending.items === "object" ? pending.items : {};
+  const pending = await withFileLock(pendingPath, () =>
+    readJsonStrict(pendingPath, {
+      fallback: () => ({ items: {} }),
+    })
+  ).catch(() => ({ items: {} }));
+  const localItems = pending?.items && typeof pending.items === "object" ? { ...pending.items } : {};
 
   let remoteEtag = null;
   let remoteItems = {};
@@ -373,6 +411,7 @@ async function syncMergedTombstonesBack(backend, workspaceDir, tombInfo, nowMs =
 
   let curEtag = tombInfo?.remoteEtag || "";
   let bodyItems = tombInfo?.merged || {};
+  let writeSucceeded = false;
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const payload = Buffer.from(JSON.stringify({ version: 1, items: bodyItems }, null, 2), "utf-8");
@@ -381,7 +420,10 @@ async function syncMergedTombstonesBack(backend, workspaceDir, tombInfo, nowMs =
       payload,
       curEtag ? { ifMatch: curEtag } : {}
     );
-    if (!putRes.conflict) break;
+    if (!putRes.conflict && putRes.ok !== false) {
+      writeSucceeded = true;
+      break;
+    }
 
     const latest = await backend.getBuffer("sync/tombstones.json").catch(() => null);
     curEtag = latest?.etag || "";
@@ -406,9 +448,27 @@ async function syncMergedTombstonesBack(backend, workspaceDir, tombInfo, nowMs =
     bodyItems = { ...filteredLatest, ...(tombInfo?.merged || {}) };
   }
 
+  if (!writeSucceeded) {
+    log.warn("sync/tombstones.json CAS 回写失败，保留本地待推送删除记录待下轮重试", {
+      dirtyCount: Object.keys(tombInfo?.localItems || {}).length,
+    });
+    return;
+  }
+
   if (dirty) {
     const p = getPendingTombstonesPath(workspaceDir);
-    await withFileLock(p, () => atomicWriteJson(p, { items: {} })).catch(() => {});
+    await withFileLock(p, async () => {
+      const curPending = await readJsonStrict(p, { fallback: () => ({ items: {} }) }).catch(() => ({ items: {} }));
+      const nextItems = curPending?.items && typeof curPending.items === "object" ? { ...curPending.items } : {};
+      for (const [rawKey, handledRec] of Object.entries(tombInfo.localItems || {})) {
+        const curRec = nextItems[rawKey];
+        if (!curRec) continue;
+        if (Number(curRec.deletedAt || 0) <= Number(handledRec?.deletedAt || 0)) {
+          delete nextItems[rawKey];
+        }
+      }
+      await atomicWriteJson(p, { items: nextItems });
+    }).catch(() => {});
   }
 }
 
@@ -512,11 +572,14 @@ export async function listConflictFiles(workspaceDir) {
  */
 export async function resolveConflictFile({ workspaceDir, conflictRelPath, resolution = "keep_remote" }) {
   const { normRel: conflictNorm, absPath: conflictAbs } = resolveSafeWorkspaceRel(workspaceDir, conflictRelPath);
-  if (!isConflictRelPath(conflictNorm) || !fsSync.existsSync(conflictAbs)) {
+  await assertPathSafeInsideWorkspace(workspaceDir, conflictAbs);
+  const lst = await fs.lstat(conflictAbs).catch(() => null);
+  if (!isConflictRelPath(conflictNorm) || !lst || lst.isSymbolicLink() || !lst.isFile()) {
     return { ok: false, error: "CONFLICT_NOT_FOUND", message: `未找到冲突文件：${conflictRelPath}` };
   }
   const origRel = conflictNorm.replace(/\.conflict-[^.]+(\.[^.]+)?$/i, "$1");
   const { absPath: origAbs } = resolveSafeWorkspaceRel(workspaceDir, origRel);
+  await assertPathSafeInsideWorkspace(workspaceDir, origAbs);
 
   if (resolution === "keep_local") {
     const buf = await fs.readFile(conflictAbs);
@@ -561,6 +624,7 @@ async function mergeAndPushTwoSided({
     if (!gotRemote.ok || !gotRemote.buffer) {
       const putRes = await backend.putBuffer(relPath, cleanLocal, { ifNoneMatch: "*" });
       if (putRes.ok) {
+        await writeBaseJsonCache(workspaceDir, relPath, cleanLocal);
         return {
           action: "pushed",
           localSha,
@@ -576,6 +640,7 @@ async function mergeAndPushTwoSided({
     const currentEtag = gotRemote.etag || remoteEntry?.etag || "";
 
     if (remoteSha === localSha) {
+      await writeBaseJsonCache(workspaceDir, relPath, cleanRemote);
       return {
         action: "noop",
         localSha,
@@ -737,6 +802,7 @@ export async function runBidirectionalSync({
             localTouched = true;
             if (shouldRefreshSearchIndexForRel(relPath)) localNonThreadMarkdownTouched = true;
           }
+          await deleteBaseJsonCache(workspaceDir, relPath);
           delete manifest.files[relPath];
           delete nextLazyFiles[relPath];
           continue;

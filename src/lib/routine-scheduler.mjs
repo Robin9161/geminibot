@@ -96,7 +96,7 @@ export function createRoutineScheduler({
   const inFlightBots = new Set();
   const routineRetryAfter = new Map();
   let cachedClusterDailyUsage = null;
-  let clusterUsageLoaded = false;
+  let cachedClusterUsageAtMs = 0;
 
   async function refreshClusterDailyUsage() {
     if (typeof getClusterDailyUsageFn !== "function") return null;
@@ -105,7 +105,7 @@ export function createRoutineScheduler({
       if (usage && typeof usage === "object") {
         cachedClusterDailyUsage = usage;
       }
-      clusterUsageLoaded = true;
+      cachedClusterUsageAtMs = nowFn();
       return cachedClusterDailyUsage;
     } catch {
       return cachedClusterDailyUsage;
@@ -355,11 +355,14 @@ export function createRoutineScheduler({
     if (store?.studio?.vacationMode) return [];
     const nowMs = nowFn();
     const { date, hhmm } = getLocalNow(nowMs);
-    if (typeof getClusterDailyUsageFn === "function" && !clusterUsageLoaded) {
-      refreshClusterDailyUsage().catch(() => {});
-      // 尚未载入跨设备预算汇总时，不擅自解除已有熔断，并先按当前状态谨慎判断
-      if (store?.studio?.modelRouting?.pausedByBudget) {
-        return [];
+    if (typeof getClusterDailyUsageFn === "function") {
+      const cacheStale = !cachedClusterUsageAtMs || nowMs - cachedClusterUsageAtMs >= 30_000;
+      if (cacheStale) {
+        refreshClusterDailyUsage().catch(() => {});
+        // 缓存未就绪或过期时，若当前已处于预算熔断，不凭旧缓存误解除熔断
+        if (store?.studio?.modelRouting?.pausedByBudget) {
+          return [];
+        }
       }
     }
     const budgetSync = syncBudgetPauseState(store, {

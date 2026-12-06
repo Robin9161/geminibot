@@ -418,6 +418,9 @@ export function createStoreManager({
         for (const g of store.groups) {
           g.pauseAfterBotIds ||= [];
         }
+        if (localDeviceState) {
+          applyLocalDeviceOverlayFn(store, localDeviceState);
+        }
         if (disk?.studio?.modelRouting && typeof disk.studio.modelRouting === "object") {
           store.studio.modelRouting ||= {};
           const lDaily = store.studio.modelRouting.dailyUsage || {};
@@ -468,7 +471,9 @@ export function createStoreManager({
           }
         }
       }
-      if (!bridgeChanged && localDeviceState) {
+      if (bridgeChanged && localDeviceState) {
+        applyLocalDeviceOverlayFn(store, localDeviceState);
+      } else if (!bridgeChanged && localDeviceState) {
         applyLocalDeviceOverlayFn(store, localDeviceState);
       }
 

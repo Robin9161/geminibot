@@ -335,7 +335,7 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
       assert.equal(winReclaim.holding, true);
       assert.equal(winReclaim.lease.hostDeviceId, "dev-win");
 
-      // 同日升版额度过渡：单机已有 12 次计数 + 新分桶仅 3 次 -> 取更高水位不漏算
+      // 同日升版额度过渡：单机已有 12 次计数 + 随后双设备新分桶合计 5 次 -> 仍取更高水位不漏算
       const eff = resolveEffectiveDailyRow(
         {
           dailyUsage: {
@@ -345,9 +345,9 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
         "2026-12-06",
         {
           "2026-12-06": {
-            totalCalls: 3,
+            totalCalls: 5,
             backgroundCalls: 1,
-            byDevice: { "dev-win": { calls: 3, backgroundCalls: 1 } },
+            byDevice: { "dev-win": { calls: 3, backgroundCalls: 1 }, "dev-mac": { calls: 2, backgroundCalls: 0 } },
           },
         }
       );
