@@ -1,6 +1,7 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { sanitizeHexColor } from "./ui/markdown.js";
 
 const DOMAIN_COLORS = {
   briefs: "#10B981",
@@ -126,7 +127,7 @@ function renderInsightsPanel(state) {
               (r) => `<div style="display:flex;align-items:center;gap:8px;font-size:12px;">
                 <span style="width:68px;flex-shrink:0;font-weight:600;">${escapeHtml(r.roleName)}</span>
                 <div style="flex:1;height:8px;border-radius:99px;background:var(--bg-3);overflow:hidden;">
-                  <div style="height:100%;width:${Math.round((r.count / maxRole) * 100)}%;background:${escapeHtml(r.color)};"></div>
+                  <div style="height:100%;width:${Math.round((r.count / maxRole) * 100)}%;background:${sanitizeHexColor(r.color, "#E87D3E")};"></div>
                 </div>
                 <span style="width:28px;text-align:right;color:var(--fg-2);">${r.count}</span>
               </div>`

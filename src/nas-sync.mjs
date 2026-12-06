@@ -4,13 +4,14 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import path from "node:path";
+import tls from "node:tls";
 import { promisify } from "node:util";
-import { getBeijingNow, WORKSPACE_DIR } from "./drawer-store.mjs";
+import { getBeijingNow, getWorkspaceDir, WORKSPACE_DIR } from "./drawer-store.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const MANIFEST_PATH = path.join(WORKSPACE_DIR, "state/.nas-sync-manifest.json");
 const ALLOWED_ENTRIES = ["diaries", "topics", "state", "attachments", "data", "archive", "README.md", "AGENTS.md"];
 const SKIP_BASENAMES = new Set([
   ".git",
@@ -23,6 +24,9 @@ const SKIP_BASENAMES = new Set([
   ".daemon-status.json",
 ]);
 
+const SSH_SAFE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const IPV6_PURE_RE = /^[0-9a-fA-F:]+$/;
+
 export const DEFAULT_NAS_CONFIG = {
   enabled: false,
   mode: "webdav",
@@ -31,7 +35,8 @@ export const DEFAULT_NAS_CONFIG = {
   webdavUser: "",
   webdavPass: "",
   webdavRemoteDir: "/GeminiBot",
-  allowSelfSigned: true,
+  allowSelfSigned: false,
+  tlsCertFingerprint: "",
   mountPath: "",
   sshHost: "",
   sshUser: "",
@@ -42,6 +47,51 @@ export const DEFAULT_NAS_CONFIG = {
   lastFilesSynced: 0,
   lastError: "",
 };
+
+function getManifestPath() {
+  return path.join(getWorkspaceDir(), "state/.nas-sync-manifest.json");
+}
+
+export function validateSshTarget({ sshHost, sshUser, sshPort = 22 } = {}) {
+  const user = String(sshUser || "").trim();
+  const host = String(sshHost || "").trim();
+  const port = Number(sshPort ?? 22);
+
+  if (!user || !SSH_SAFE_NAME_RE.test(user)) {
+    throw new Error("SSH 用户名格式不合法（禁止以 '-' 开头、禁止空格或特殊字符）");
+  }
+  if (!host || host.startsWith("-")) {
+    throw new Error("SSH 主机地址格式不合法（禁止以 '-' 开头）");
+  }
+  const isSafeHostnameOrV4 = SSH_SAFE_NAME_RE.test(host);
+  const isSafeIpv6 = IPV6_PURE_RE.test(host) && net.isIP(host) === 6;
+  if (!isSafeHostnameOrV4 && !isSafeIpv6) {
+    throw new Error("SSH 主机地址格式不合法（仅支持安全域名、IPv4 或纯 IPv6 地址）");
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("SSH 端口必须是 1 到 65535 之间的整数");
+  }
+  return { user, host, port };
+}
+
+export function normalizeTlsFingerprint(fp) {
+  const raw = String(fp || "").trim();
+  if (!raw) return "";
+  const cleaned = raw.replace(/^sha-?256:/i, "").replace(/[:\s]/g, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleaned)) {
+    throw new Error("WebDAV TLS 证书 SHA-256 指纹格式无效（需为 64 位十六进制字符）");
+  }
+  return cleaned;
+}
+
+export function getPlaintextWebdavWarning(cfg = {}) {
+  const urlStr = String(cfg?.webdavUrl || "").trim().toLowerCase();
+  const hasCreds = Boolean(String(cfg?.webdavUser || "").trim() || String(cfg?.webdavPass || "").trim());
+  if (urlStr.startsWith("http://") && hasCreds) {
+    return "⚠️ 安全警告：当前 WebDAV 使用明文 http:// 传输账号密码，建议改用 https:// 并配置 TLS 证书指纹。";
+  }
+  return "";
+}
 
 export function getNasEnvironmentInfo() {
   const hasUgreenApp = fsSync.existsSync("/Applications/UGREEN NAS.app");
@@ -55,11 +105,55 @@ export function getNasEnvironmentInfo() {
   return {
     hasUgreenApp,
     mountedVolumes,
-    workspacePath: WORKSPACE_DIR,
+    workspacePath: getWorkspaceDir(),
   };
 }
 
-function webdavRequest(targetUrl, { method = "PROPFIND", headers = {}, body = null, user = "", pass = "", allowSelfSigned = true } = {}) {
+function createPinnedTlsAgent(hostname, expectedFingerprint) {
+  const agent = new https.Agent({ keepAlive: false });
+  agent.createConnection = (opts, onReady) => {
+    let settled = false;
+    const done = (err, sock) => {
+      if (settled) return;
+      settled = true;
+      onReady(err, sock);
+    };
+    const sniHost = opts.servername || hostname;
+    const sock = tls.connect({
+      host: opts.host,
+      port: opts.port,
+      ...(sniHost && net.isIP(sniHost) === 0 ? { servername: sniHost } : {}),
+      rejectUnauthorized: false,
+    });
+    sock.once("error", (err) => done(err));
+    sock.once("secureConnect", () => {
+      try {
+        const peer = sock.getPeerCertificate(false);
+        const actualFp = String(peer?.fingerprint256 || "").replace(/:/g, "").toLowerCase();
+        if (!actualFp || actualFp !== expectedFingerprint) {
+          const err = new Error(
+            `WebDAV TLS 证书 SHA-256 指纹不匹配（期望 ${expectedFingerprint}，实际 ${actualFp || "无证书"}）`
+          );
+          err.code = "TLS_FINGERPRINT_MISMATCH";
+          sock.destroy(err);
+          done(err);
+          return;
+        }
+        done(null, sock);
+      } catch (err) {
+        sock.destroy(err);
+        done(err);
+      }
+    });
+    return sock;
+  };
+  return agent;
+}
+
+export function webdavRequest(
+  targetUrl,
+  { method = "PROPFIND", headers = {}, body = null, user = "", pass = "", allowSelfSigned = false, tlsCertFingerprint = "" } = {}
+) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -68,14 +162,36 @@ function webdavRequest(targetUrl, { method = "PROPFIND", headers = {}, body = nu
       reject(new Error("WebDAV 地址格式无效，请检查 http:// 或 https://"));
       return;
     }
+    if (!["http:", "https:"].includes(parsed.protocol)) {
+      reject(new Error("WebDAV 仅支持 http:// 或 https:// 协议"));
+      return;
+    }
+
     const isHttps = parsed.protocol === "https:";
     const mod = isHttps ? https : http;
+    let expectedFp = "";
+    try {
+      expectedFp = isHttps ? normalizeTlsFingerprint(tlsCertFingerprint) : "";
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
     const reqHeaders = { ...headers };
     if (user) {
       reqHeaders.Authorization = "Basic " + Buffer.from(`${user}:${pass || ""}`).toString("base64");
     }
     if (body !== null && body !== undefined) {
       reqHeaders["Content-Length"] = Buffer.byteLength(body);
+    }
+
+    const tlsOpts = {};
+    if (isHttps) {
+      if (expectedFp) {
+        tlsOpts.agent = createPinnedTlsAgent(parsed.hostname, expectedFp);
+      } else {
+        tlsOpts.rejectUnauthorized = !Boolean(allowSelfSigned);
+      }
     }
 
     const req = mod.request(
@@ -87,7 +203,7 @@ function webdavRequest(targetUrl, { method = "PROPFIND", headers = {}, body = nu
         method,
         headers: reqHeaders,
         timeout: 15_000,
-        ...(isHttps ? { rejectUnauthorized: !allowSelfSigned } : {}),
+        ...tlsOpts,
       },
       (res) => {
         const chunks = [];
@@ -137,11 +253,17 @@ export async function testNasConnection(cfg = {}) {
   }
 
   if (mode === "ssh") {
-    const host = String(cfg.sshHost || "").trim();
-    const user = String(cfg.sshUser || "").trim();
-    const port = Number(cfg.sshPort || 22);
+    let validated;
+    try {
+      validated = validateSshTarget(cfg);
+    } catch (e) {
+      return { ok: false, error: "INVALID_SSH_TARGET", message: e.message };
+    }
+    const { user, host, port } = validated;
     const rdir = String(cfg.sshRemoteDir || "/volume1/GeminiBot").trim();
-    if (!host || !user) return { ok: false, message: "请填写绿联 NAS 的主机地址与 SSH 用户名" };
+    if (!rdir || /[\r\n\0]/.test(rdir)) {
+      return { ok: false, error: "INVALID_SSH_TARGET", message: "SSH 远程目录格式不合法" };
+    }
     try {
       const safeDir = rdir.replace(/'/g, "'\\''");
       const { stdout } = await execFileAsync(
@@ -155,6 +277,7 @@ export async function testNasConnection(cfg = {}) {
           "ConnectTimeout=7",
           "-o",
           "StrictHostKeyChecking=accept-new",
+          "--",
           `${user}@${host}`,
           `mkdir -p '${safeDir}' && echo OK`,
         ],
@@ -170,28 +293,53 @@ export async function testNasConnection(cfg = {}) {
   // WebDAV
   const urlStr = String(cfg.webdavUrl || "").trim();
   if (!urlStr) return { ok: false, message: "请填写绿联 NAS 的 WebDAV 访问地址" };
+  const warning = getPlaintextWebdavWarning(cfg);
   try {
     const res = await webdavRequest(urlStr, {
       method: "PROPFIND",
       headers: { Depth: "0" },
       user: cfg.webdavUser,
       pass: cfg.webdavPass,
-      allowSelfSigned: cfg.allowSelfSigned !== false,
+      allowSelfSigned: cfg.allowSelfSigned === true,
+      tlsCertFingerprint: cfg.tlsCertFingerprint || "",
     });
     const latencyMs = Date.now() - t0;
     if (res.statusCode === 401 || res.statusCode === 403) {
-      return { ok: false, statusCode: res.statusCode, latencyMs, message: `账号或密码校验失败（HTTP ${res.statusCode}）` };
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        latencyMs,
+        ...(warning ? { warning } : {}),
+        message: `账号或密码校验失败（HTTP ${res.statusCode}）`,
+      };
     }
     if ([200, 204, 207, 301, 302, 405].includes(res.statusCode)) {
-      return { ok: true, statusCode: res.statusCode, latencyMs, message: `WebDAV 连接正常（HTTP ${res.statusCode}，${latencyMs}ms）` };
+      return {
+        ok: true,
+        statusCode: res.statusCode,
+        latencyMs,
+        ...(warning ? { warning } : {}),
+        message: `WebDAV 连接正常（HTTP ${res.statusCode}，${latencyMs}ms）${warning ? `；${warning}` : ""}`,
+      };
     }
-    return { ok: false, statusCode: res.statusCode, latencyMs, message: `服务器返回状态 HTTP ${res.statusCode}` };
+    return {
+      ok: false,
+      statusCode: res.statusCode,
+      latencyMs,
+      ...(warning ? { warning } : {}),
+      message: `服务器返回状态 HTTP ${res.statusCode}`,
+    };
   } catch (e) {
-    return { ok: false, message: `WebDAV 连接失败：${e.message}` };
+    return {
+      ok: false,
+      ...(warning ? { warning } : {}),
+      message: `WebDAV 连接失败：${e.message}`,
+    };
   }
 }
 
 async function collectSyncFiles() {
+  const wsDir = getWorkspaceDir();
   const files = [];
   const walk = async (absPath, relPath) => {
     const st = await fs.stat(absPath).catch(() => null);
@@ -208,7 +356,7 @@ async function collectSyncFiles() {
     }
   };
   for (const entry of ALLOWED_ENTRIES) {
-    await walk(path.join(WORKSPACE_DIR, entry), entry);
+    await walk(path.join(wsDir, entry), entry);
   }
   return files;
 }
@@ -223,6 +371,7 @@ function parseRsyncCount(stdout) {
 }
 
 function buildRsyncArgs(targetDest, extra = []) {
+  const wsDir = getWorkspaceDir();
   const args = [
     "-az",
     "--delete",
@@ -241,7 +390,7 @@ function buildRsyncArgs(targetDest, extra = []) {
   for (const f of ["README.md", "AGENTS.md"]) {
     args.push(`--include=/${f}`);
   }
-  args.push("--exclude=*", `${WORKSPACE_DIR}/`, targetDest);
+  args.push("--exclude=*", `${wsDir}/`, targetDest);
   return args;
 }
 
@@ -282,15 +431,15 @@ export async function syncToNas(cfg = {}) {
   }
 
   if (mode === "ssh") {
-    const host = String(cfg.sshHost || "").trim();
-    const user = String(cfg.sshUser || "").trim();
-    const port = Number(cfg.sshPort || 22);
+    const { user, host, port } = validateSshTarget(cfg);
     const rdir = String(cfg.sshRemoteDir || "/volume1/GeminiBot").trim();
-    if (!host || !user) throw new Error("请先填写 NAS SSH 主机和用户名");
+    if (!rdir || /[\r\n\0]/.test(rdir)) {
+      throw new Error("SSH 远程目录格式不合法");
+    }
     const safeDir = rdir.replace(/'/g, "'\\''");
     await execFileAsync(
       "ssh",
-      ["-p", String(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", `${user}@${host}`, `mkdir -p '${safeDir}'`],
+      ["-p", String(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8", "--", `${user}@${host}`, `mkdir -p '${safeDir}'`],
       { timeout: 12_000 }
     );
     const dest = `${user}@${host}:${rdir.endsWith("/") ? rdir : `${rdir}/`}`;
@@ -309,15 +458,18 @@ export async function syncToNas(cfg = {}) {
   // WebDAV incremental mirror
   const urlStr = String(cfg.webdavUrl || "").trim();
   if (!urlStr) throw new Error("请先填写绿联 NAS WebDAV 地址");
+  const warning = getPlaintextWebdavWarning(cfg);
   const auth = {
     user: cfg.webdavUser || "",
     pass: cfg.webdavPass || "",
-    allowSelfSigned: cfg.allowSelfSigned !== false,
+    allowSelfSigned: cfg.allowSelfSigned === true,
+    tlsCertFingerprint: cfg.tlsCertFingerprint || "",
   };
   const remoteBase = String(cfg.webdavRemoteDir || "/GeminiBot").replace(/^\/+|\/+$/g, "");
+  const manifestPath = getManifestPath();
   let manifest = {};
   try {
-    manifest = JSON.parse(await fs.readFile(MANIFEST_PATH, "utf-8"));
+    manifest = JSON.parse(await fs.readFile(manifestPath, "utf-8"));
   } catch {}
 
   const files = await collectSyncFiles();
@@ -355,8 +507,8 @@ export async function syncToNas(cfg = {}) {
     filesSynced++;
   }
 
-  await fs.mkdir(path.dirname(MANIFEST_PATH), { recursive: true });
-  await fs.writeFile(MANIFEST_PATH, JSON.stringify(nextManifest, null, 2), "utf-8");
+  await fs.mkdir(path.dirname(manifestPath), { recursive: true });
+  await fs.writeFile(manifestPath, JSON.stringify(nextManifest, null, 2), "utf-8");
 
   return {
     ok: true,
@@ -364,6 +516,7 @@ export async function syncToNas(cfg = {}) {
     filesSynced,
     totalScanned: files.length,
     syncedAt: nowStr,
+    ...(warning ? { warning } : {}),
     message:
       filesSynced > 0
         ? `已增量镜像同步 ${filesSynced} 个变更文件至绿联 NAS（共扫描 ${files.length} 个核心文件）`

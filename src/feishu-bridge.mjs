@@ -7,6 +7,7 @@ import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { addTopicCard, getBeijingDate, getBeijingNow, listMdFiles, loadTopicCards, WORKSPACE_DIR } from "./drawer-store.mjs";
 import { syncToNas } from "./nas-sync.mjs";
+import { getFeishuPairPath, writeSecuredJsonFile } from "./secrets-store.mjs";
 import { runBotDmTurn, runMasterOrchestratorTurn } from "./runner.mjs";
 
 export const DEFAULT_FEISHU_CONFIG = {
@@ -15,8 +16,206 @@ export const DEFAULT_FEISHU_CONFIG = {
   autoPushBriefs: true,
   defaultChatId: "",
   activeBotId: "",
+  ownerOpenIds: [],
+  allowGroupChat: false,
   lastError: "",
 };
+
+const PAIR_CODE_TTL_MS = 10 * 60_000;
+const PAIR_MAX_ATTEMPTS = 5;
+const MAX_FEISHU_MEDIA_BYTES = 8 * 1024 * 1024;
+const SENDER_RATE_LIMIT_MAX = 6;
+const SENDER_RATE_LIMIT_WINDOW_MS = 60_000;
+
+let lastPairDisplay = null;
+let pairQueue = Promise.resolve();
+const senderRateBuckets = new Map();
+const rejectNoticeBuckets = new Map();
+
+function enqueuePairOp(fn) {
+  const run = pairQueue.then(fn, fn);
+  pairQueue = run.catch(() => {});
+  return run;
+}
+
+export function generateFeishuPairCode({ ttlMs = PAIR_CODE_TTL_MS, nowFn = Date.now, pairPath = null } = {}) {
+  return enqueuePairOp(async () => {
+    const targetPath = pairPath || getFeishuPairPath();
+    const code = String(crypto.randomInt(100000, 1000000));
+    const salt = crypto.randomBytes(16).toString("hex");
+    const codeHash = crypto.createHash("sha256").update(`${salt}:${code}`).digest("hex");
+    const expiresAt = nowFn() + ttlMs;
+    await writeSecuredJsonFile(targetPath, { salt, codeHash, expiresAt, attempts: 0 });
+    lastPairDisplay = { pairPath: targetPath, code, codeHash, expiresAt };
+    return {
+      ok: true,
+      code,
+      expiresAt,
+      expiresInSeconds: Math.max(1, Math.round(ttlMs / 1000)),
+    };
+  });
+}
+
+export function clearFeishuPairCode({ pairPath = null } = {}) {
+  return enqueuePairOp(async () => {
+    const targetPath = pairPath || getFeishuPairPath();
+    if (!pairPath || lastPairDisplay?.pairPath === targetPath) {
+      lastPairDisplay = null;
+    }
+    await fs.unlink(targetPath).catch((err) => {
+      if (err?.code !== "ENOENT") throw err;
+    });
+  });
+}
+
+export function getFeishuPairCodeStatus({ nowFn = Date.now, pairPath = null } = {}) {
+  const targetPath = pairPath || getFeishuPairPath();
+  let rec = null;
+  try {
+    rec = JSON.parse(fsSync.readFileSync(targetPath, "utf-8"));
+  } catch {
+    return { active: false };
+  }
+  const expiresAt = Number(rec?.expiresAt || 0);
+  const attempts = Number(rec?.attempts || 0);
+  if (!rec?.salt || !rec?.codeHash || !expiresAt || nowFn() > expiresAt || attempts >= PAIR_MAX_ATTEMPTS) {
+    try {
+      fsSync.unlinkSync(targetPath);
+    } catch {}
+    if (lastPairDisplay?.pairPath === targetPath) lastPairDisplay = null;
+    return { active: false };
+  }
+  const showCode =
+    lastPairDisplay && lastPairDisplay.pairPath === targetPath && lastPairDisplay.codeHash === rec.codeHash
+      ? lastPairDisplay.code
+      : undefined;
+  return {
+    active: true,
+    ...(showCode ? { code: showCode } : {}),
+    expiresAt,
+    remainingSeconds: Math.max(0, Math.ceil((expiresAt - nowFn()) / 1000)),
+  };
+}
+
+export function verifyAndConsumePairCode(inputCode, { nowFn = Date.now, pairPath = null } = {}) {
+  return enqueuePairOp(async () => {
+    const targetPath = pairPath || getFeishuPairPath();
+    let rec = null;
+    try {
+      rec = JSON.parse(await fs.readFile(targetPath, "utf-8"));
+    } catch {
+      return { ok: false, reason: "NO_ACTIVE_CODE" };
+    }
+    const expiresAt = Number(rec?.expiresAt || 0);
+    if (!rec?.salt || !rec?.codeHash || !expiresAt) {
+      return { ok: false, reason: "NO_ACTIVE_CODE" };
+    }
+    if (Number(rec.attempts || 0) >= PAIR_MAX_ATTEMPTS) {
+      await fs.unlink(targetPath).catch((err) => {
+        if (err?.code !== "ENOENT") throw err;
+      });
+      if (lastPairDisplay?.pairPath === targetPath) lastPairDisplay = null;
+      return { ok: false, reason: "INVALID_CODE" };
+    }
+    if (nowFn() > expiresAt) {
+      await fs.unlink(targetPath).catch((err) => {
+        if (err?.code !== "ENOENT") throw err;
+      });
+      if (lastPairDisplay?.pairPath === targetPath) lastPairDisplay = null;
+      return { ok: false, reason: "EXPIRED" };
+    }
+    const nextAttempts = Number(rec.attempts || 0) + 1;
+    const recordFailedAttempt = async () => {
+      if (nextAttempts >= PAIR_MAX_ATTEMPTS) {
+        await fs.unlink(targetPath).catch((err) => {
+          if (err?.code !== "ENOENT") throw err;
+        });
+        if (lastPairDisplay?.pairPath === targetPath) lastPairDisplay = null;
+      } else {
+        await writeSecuredJsonFile(targetPath, {
+          salt: rec.salt,
+          codeHash: rec.codeHash,
+          expiresAt,
+          attempts: nextAttempts,
+        });
+      }
+    };
+
+    const cand = String(inputCode || "").trim();
+    if (!/^\d{6}$/.test(cand)) {
+      await recordFailedAttempt();
+      return { ok: false, reason: "INVALID_CODE" };
+    }
+    const candDigest = crypto.createHash("sha256").update(`${rec.salt}:${cand}`).digest();
+    const expectedDigest = Buffer.from(String(rec.codeHash), "hex");
+    const matched = expectedDigest.length === candDigest.length && crypto.timingSafeEqual(candDigest, expectedDigest);
+    if (!matched) {
+      await recordFailedAttempt();
+      return { ok: false, reason: "INVALID_CODE" };
+    }
+
+    await fs.unlink(targetPath).catch((err) => {
+      if (err?.code !== "ENOENT") throw err;
+    });
+    if (lastPairDisplay?.pairPath === targetPath) lastPairDisplay = null;
+    return { ok: true };
+  });
+}
+
+export function isAuthorized(cfgOrStore, openId, chatType = "p2p") {
+  const cfg = cfgOrStore?.studio?.feishu || cfgOrStore || {};
+  const owners = Array.isArray(cfg.ownerOpenIds) ? cfg.ownerOpenIds.filter(Boolean) : [];
+  if (!owners.length) {
+    return { ok: false, reason: "NOT_PAIRED" };
+  }
+  const oid = String(openId || "").trim();
+  if (!oid || !owners.includes(oid)) {
+    return { ok: false, reason: "NOT_OWNER" };
+  }
+  if (chatType && chatType !== "p2p" && !cfg.allowGroupChat) {
+    return { ok: false, reason: "GROUP_NOT_ALLOWED" };
+  }
+  return { ok: true };
+}
+
+export function resetFeishuRateLimits() {
+  senderRateBuckets.clear();
+  rejectNoticeBuckets.clear();
+}
+
+export function checkSenderRateLimit(
+  openId,
+  { limit = SENDER_RATE_LIMIT_MAX, windowMs = SENDER_RATE_LIMIT_WINDOW_MS, nowFn = Date.now } = {}
+) {
+  const key = String(openId || "").trim() || "__anon__";
+  const now = nowFn();
+  const cutoff = now - windowMs;
+  const arr = (senderRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (arr.length >= limit) {
+    senderRateBuckets.set(key, arr);
+    return {
+      ok: false,
+      count: arr.length,
+      retryAfterSec: Math.max(1, Math.ceil((arr[0] + windowMs - now) / 1000)),
+    };
+  }
+  arr.push(now);
+  senderRateBuckets.set(key, arr);
+  return { ok: true, count: arr.length };
+}
+
+function shouldSendRejectNotice(openId, nowFn = Date.now) {
+  const key = String(openId || "").trim() || "__anon__";
+  const now = nowFn();
+  const arr = (rejectNoticeBuckets.get(key) || []).filter((ts) => ts > now - 60_000);
+  if (arr.length >= 2) {
+    rejectNoticeBuckets.set(key, arr);
+    return false;
+  }
+  arr.push(now);
+  rejectNoticeBuckets.set(key, arr);
+  return true;
+}
 
 const DAEMON_LABEL = "com.geminibot.feishu-daemon";
 const PLIST_PATH = path.join(os.homedir(), "Library/LaunchAgents", `${DAEMON_LABEL}.plist`);
@@ -144,14 +343,23 @@ export async function uninstallFeishuDaemon() {
 
 export function getFeishuStatus(cfg = {}, { ignoreDaemon = false } = {}) {
   const daemon = getDaemonStatus();
+  const ownerOpenIds = Array.isArray(cfg?.ownerOpenIds) ? cfg.ownerOpenIds.filter(Boolean) : [];
+  const base = {
+    appId: cfg?.appId || bridge.appId || "",
+    defaultChatId: cfg?.defaultChatId || "",
+    activeBotId: cfg?.activeBotId || "",
+    autoPushBriefs: cfg?.autoPushBriefs !== false,
+    ownerOpenIds,
+    ownerBound: ownerOpenIds.length > 0,
+    allowGroupChat: Boolean(cfg?.allowGroupChat),
+    pairCode: getFeishuPairCodeStatus(),
+  };
   if (!ignoreDaemon && daemon.running) {
     return {
+      ...base,
+      appId: cfg?.appId || "",
       connected: daemon.feishuState === "connected",
       state: daemon.feishuState || "connecting",
-      appId: cfg?.appId || "",
-      defaultChatId: cfg?.defaultChatId || "",
-      activeBotId: cfg?.activeBotId || "",
-      autoPushBriefs: cfg?.autoPushBriefs !== false,
       lastMessageAt: daemon.lastMessageAt || bridge.lastMessageAt,
       lastError: daemon.lastError || "",
       managedByDaemon: true,
@@ -159,12 +367,9 @@ export function getFeishuStatus(cfg = {}, { ignoreDaemon = false } = {}) {
     };
   }
   return {
+    ...base,
     connected: bridge.state === "connected",
     state: bridge.state,
-    appId: cfg?.appId || bridge.appId || "",
-    defaultChatId: cfg?.defaultChatId || "",
-    activeBotId: cfg?.activeBotId || "",
-    autoPushBriefs: cfg?.autoPushBriefs !== false,
     lastMessageAt: bridge.lastMessageAt,
     lastError: bridge.lastError || cfg?.lastError || "",
     managedByDaemon: false,
@@ -225,21 +430,46 @@ function extractPostText(contentObj) {
   return lines.join("\n").trim();
 }
 
-async function readStreamToBuffer(res) {
+export async function readStreamToBuffer(res, maxBytes = MAX_FEISHU_MEDIA_BYTES) {
   if (!res) return null;
-  if (Buffer.isBuffer(res)) return res;
-  if (typeof res.getReadableStream === "function") {
-    const stream = res.getReadableStream();
+  if (Buffer.isBuffer(res)) {
+    if (res.length > maxBytes) {
+      const err = new Error("附件超过 8MB 大小上限");
+      err.code = "FILE_TOO_LARGE";
+      throw err;
+    }
+    return res;
+  }
+  const collect = async (iter) => {
     const chunks = [];
-    for await (const ch of stream) chunks.push(ch);
+    let total = 0;
+    for await (const ch of iter) {
+      const buf = Buffer.isBuffer(ch) ? ch : Buffer.from(ch);
+      total += buf.length;
+      if (total > maxBytes) {
+        if (typeof iter.destroy === "function") iter.destroy();
+        const err = new Error("附件超过 8MB 大小上限");
+        err.code = "FILE_TOO_LARGE";
+        throw err;
+      }
+      chunks.push(buf);
+    }
     return Buffer.concat(chunks);
+  };
+  if (typeof res.getReadableStream === "function") {
+    return collect(res.getReadableStream());
   }
   if (typeof res[Symbol.asyncIterator] === "function") {
-    const chunks = [];
-    for await (const ch of res) chunks.push(ch);
-    return Buffer.concat(chunks);
+    return collect(res);
   }
-  if (res.data && Buffer.isBuffer(res.data)) return res.data;
+  if (res.data && Buffer.isBuffer(res.data)) {
+    if (res.data.length > maxBytes) {
+      const err = new Error("附件超过 8MB 大小上限");
+      err.code = "FILE_TOO_LARGE";
+      throw err;
+    }
+    return res.data;
+  }
   return null;
 }
 
@@ -570,7 +800,31 @@ async function switchFeishuBot({ store, persistStore, botId = "" }) {
   return bot;
 }
 
-export async function handleFeishuCardAction({ val, chatId = "", openId = "", store, threads = {}, persistStore, loadSecretsFn, secrets = {} }) {
+export async function handleFeishuCardAction({
+  val,
+  chatId = "",
+  openId = "",
+  chatType = "p2p",
+  store,
+  threads = {},
+  persistStore,
+  loadSecretsFn,
+  secrets = {},
+}) {
+  const auth = isAuthorized(store, openId, chatType);
+  if (!auth.ok) {
+    return {
+      toast: {
+        type: "error",
+        content:
+          auth.reason === "NOT_PAIRED"
+            ? "⛔ 机器人尚未配对主人，请先在桌面端生成配对码"
+            : auth.reason === "GROUP_NOT_ALLOWED"
+            ? "⛔ 未开启群聊卡片操作权限"
+            : "⛔ 未授权操作：仅限已绑定主人使用",
+      },
+    };
+  }
   if (!val || typeof val !== "object") return { toast: { type: "info", content: "已收到操作" } };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
 
@@ -635,6 +889,8 @@ export async function handleFeishuCardAction({ val, chatId = "", openId = "", st
 }
 
 export async function handleFeishuMenuEvent({ eventKey = "", chatId = "", openId = "", store, threads = {}, persistStore, loadSecretsFn, secrets = {} }) {
+  const auth = isAuthorized(store, openId, "p2p");
+  if (!auth.ok) return { ok: false, error: auth.reason };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
   if (eventKey === "open_panel") {
     await sendFeishuMessage({ chatId: targetChat, openId, card: buildControlPanelCard(store) });
@@ -780,6 +1036,8 @@ export async function dispatchFeishuMessage({
       userText: promptText,
       effort: "low",
       attachments,
+      isUntrustedInput: true,
+      untrustedSource: "feishu",
       onReplyComplete: async (replyMsg, speaker) => {
         await replyFn?.({
           title: "",
@@ -838,7 +1096,14 @@ export async function dispatchFeishuMessage({
   }
 
   // 4. Default Master Orchestrator mode
-  const masterResult = await runMasterOrchestratorTurn({ store, threads, userText: clean, attachments });
+  const masterResult = await runMasterOrchestratorTurn({
+    store,
+    threads,
+    userText: clean,
+    attachments,
+    isUntrustedInput: true,
+    untrustedSource: "feishu",
+  });
   if (masterResult.mode === "delegate") {
     const delegatedBot = activeBots.find((b) => b.id === masterResult.botId);
     if (delegatedBot) {
@@ -895,6 +1160,297 @@ export async function dispatchFeishuMessage({
   });
 }
 
+export function createFeishuEventHandlers({
+  store,
+  restClient = null,
+  persistStore,
+  saveAttachmentFn,
+  onIncomingMessage,
+  onCardAction,
+  onBotMenu,
+  syncBeforeAuthFn = null,
+  pairPath = null,
+  sendReplyFn = (opts) => sendFeishuMessage(opts),
+  nowFn = Date.now,
+  maxMediaBytes = MAX_FEISHU_MEDIA_BYTES,
+  rateLimitPerMin = SENDER_RATE_LIMIT_MAX,
+} = {}) {
+  const replyNotice = async (chatId, text, headerTemplate = "red", roleName = "🔐 GeminiBot 安全网关") => {
+    if (!chatId) return;
+    try {
+      await sendReplyFn({ chatId, text, headerTemplate, roleName });
+    } catch {}
+  };
+
+  return {
+    "im.message.receive_v1": async (data) => {
+      try {
+        if (data?.sender?.sender_type === "app") return;
+        const msg = data?.message;
+        if (!msg?.message_id || recordSeen(msg.message_id)) return;
+        if (syncBeforeAuthFn) await syncBeforeAuthFn().catch(() => {});
+
+        const chatId = String(msg.chat_id || "").trim();
+        const rawMsgChatType = String(msg.chat_type || "").trim();
+        const defaultChatId = String(store?.studio?.feishu?.defaultChatId || "").trim();
+        const chatType = rawMsgChatType
+          ? rawMsgChatType
+          : chatId && defaultChatId && chatId === defaultChatId
+          ? "p2p"
+          : "group";
+        const senderOpenId = String(data?.sender?.sender_id?.open_id || "").trim();
+
+        let parsedContent = {};
+        try {
+          parsedContent = JSON.parse(msg.content || "{}");
+        } catch {}
+
+        // 1) 配对绑定命令仅在尚未绑定主人且私聊环境下允许生效
+        if (msg.message_type === "text") {
+          const rawCmd = String(parsedContent.text || "").replace(/@_user_\d+/g, "").trim();
+          const bindMatch = rawCmd.match(/^(?:\/绑定|\/bind)(?:\s+(.*))?$/i);
+          if (bindMatch) {
+            store.studio ||= {};
+            store.studio.feishu ||= { ...DEFAULT_FEISHU_CONFIG };
+            const existingOwners = Array.isArray(store.studio.feishu.ownerOpenIds)
+              ? store.studio.feishu.ownerOpenIds.filter(Boolean)
+              : [];
+            if (existingOwners.length > 0) {
+              if (shouldSendRejectNotice(senderOpenId, nowFn)) {
+                await replyNotice(chatId, "❌ 机器人已绑定主人，已拒绝本次配对请求。");
+              }
+              return;
+            }
+            if (rawMsgChatType !== "p2p") {
+              await replyNotice(chatId, "❌ 仅支持在显式私聊（p2p）中完成首次配对绑定。");
+              return;
+            }
+            if (!senderOpenId) {
+              await replyNotice(chatId, "❌ 未获取到飞书用户 OpenID，无法完成配对。");
+              return;
+            }
+            const verifyRes = await verifyAndConsumePairCode(bindMatch[1] || "", { nowFn, pairPath });
+            if (!verifyRes.ok) {
+              await replyNotice(
+                chatId,
+                verifyRes.reason === "EXPIRED"
+                  ? "❌ 配对码已过期，请在桌面端重新生成。"
+                  : "❌ 配对码无效或尚未生成，请在 GeminiBot 桌面端「DIY → 连飞书」生成 6 位配对码。"
+              );
+              return;
+            }
+            store.studio.feishu.ownerOpenIds = [senderOpenId];
+            if (chatId) store.studio.feishu.defaultChatId = chatId;
+            await persistStore?.();
+            await replyNotice(
+              chatId,
+              "✅ **主人身份配对成功！**\n已绑定你的飞书 OpenID 并锁定当前私聊会话作为推送目标。现在可直接对话或发送 `/菜单` 打开主控台。",
+              "green",
+              "🔐 GeminiBot 安全配对"
+            );
+            return;
+          }
+        }
+
+        // 2) 统一鉴权（未配对 / 非主人 / 未开群聊权限）
+        const auth = isAuthorized(store, senderOpenId, chatType);
+        if (!auth.ok) {
+          if (auth.reason === "NOT_PAIRED") {
+            if (chatType === "p2p" && shouldSendRejectNotice(senderOpenId, nowFn)) {
+              await replyNotice(
+                chatId,
+                "🔒 机器人尚未配对主人。请先在 GeminiBot 桌面端「DIY → 连飞书」生成 6 位配对码，并在私聊发送 `/绑定 配对码`。",
+                "orange"
+              );
+            }
+          } else if (auth.reason === "NOT_OWNER") {
+            if (chatType === "p2p" && shouldSendRejectNotice(senderOpenId, nowFn)) {
+              await replyNotice(chatId, "⛔ 未授权访问：仅限已绑定主人使用。");
+            }
+          } else if (auth.reason === "GROUP_NOT_ALLOWED") {
+            if (shouldSendRejectNotice(chatId || senderOpenId, nowFn)) {
+              await replyNotice(
+                chatId,
+                "⛔ 当前未开启群聊交互（请在桌面端 DIY → 连飞书 开启“允许群聊触发”）。",
+                "orange"
+              );
+            }
+          }
+          return;
+        }
+
+        const { date, hhmm } = getBeijingNow(nowFn());
+        bridge.lastMessageAt = `${date} ${hhmm}`;
+
+        // 3) 按发送者滑动窗口限流（默认每分钟 6 条）
+        const rl = checkSenderRateLimit(senderOpenId, { limit: rateLimitPerMin, nowFn });
+        if (!rl.ok) {
+          await replyNotice(
+            chatId,
+            `⏳ 发送过于频繁（每分钟上限 ${rateLimitPerMin} 条），请在 ${rl.retryAfterSec} 秒后再试。`,
+            "orange",
+            "⏳ GeminiBot 限流保护"
+          );
+          return;
+        }
+
+        // 4) 解析消息类型与附件（大文件、失败与不支持类型给出明确反馈）
+        let text = "";
+        const attachments = [];
+        const mType = msg.message_type;
+
+        if (mType === "text") {
+          text = String(parsedContent.text || "").replace(/@_user_\d+/g, "").trim();
+        } else if (mType === "post") {
+          text = extractPostText(parsedContent);
+        } else if (mType === "image" || mType === "audio" || mType === "file") {
+          const isImg = mType === "image";
+          const fileKey = isImg ? parsedContent.image_key : parsedContent.file_key;
+          if (!fileKey || !restClient || !saveAttachmentFn) {
+            await replyNotice(chatId, "⚠️ 附件资源信息缺失或桥接未就绪，暂无法接收。");
+            return;
+          }
+          try {
+            const res = await restClient.im.v1.messageResource.get({
+              path: { message_id: msg.message_id, file_key: fileKey },
+              params: { type: isImg ? "image" : "file" },
+            });
+            const buf = await readStreamToBuffer(res, maxMediaBytes);
+            if (!buf?.length) {
+              await replyNotice(chatId, "⚠️ 下载的附件内容为空，请重新发送。");
+              return;
+            }
+            if (isImg) {
+              attachments.push(
+                await saveAttachmentFn({
+                  name: `feishu-${Date.now()}.png`,
+                  mime: "image/png",
+                  base64: buf.toString("base64"),
+                })
+              );
+              text = "这是我从飞书发来的一张图片，请帮我看一下并整理归档。";
+            } else if (mType === "audio") {
+              attachments.push(
+                await saveAttachmentFn({
+                  name: `feishu-voice-${Date.now()}.opus`,
+                  mime: "audio/opus",
+                  base64: buf.toString("base64"),
+                })
+              );
+              text = "这是我从飞书发来的一段语音条消息，请识别语音内容或帮我整理成日记碎片。";
+            } else {
+              const fname = parsedContent.file_name || `feishu-file-${Date.now()}.bin`;
+              attachments.push(
+                await saveAttachmentFn({
+                  name: fname,
+                  mime: "application/octet-stream",
+                  base64: buf.toString("base64"),
+                })
+              );
+              text = `这是我从飞书传来的文件《${fname}》，请帮我阅读并总结要点。`;
+            }
+          } catch (err) {
+            const isTooLarge = err?.code === "FILE_TOO_LARGE" || /8MB/.test(String(err?.message || ""));
+            await replyNotice(
+              chatId,
+              isTooLarge
+                ? "⚠️ 附件体积超过 8MB 限制，请压缩或拆分后再发送。"
+                : `⚠️ 附件下载或处理失败：${err?.message || "未知错误"}`
+            );
+            return;
+          }
+        } else {
+          await replyNotice(
+            chatId,
+            `⚠️ 暂不支持该消息类型（${mType || "unknown"}），当前支持文字、富文本、图片、语音条和 8MB 以内文件。`,
+            "orange",
+            "⚠️ GeminiBot 消息提示"
+          );
+          return;
+        }
+
+        if (!text && !attachments.length) return;
+        await onIncomingMessage?.({
+          chatId,
+          chatType,
+          senderOpenId,
+          messageId: msg.message_id,
+          text,
+          attachments,
+          replyFn: async (opts) => sendReplyFn({ chatId, ...opts }),
+        });
+      } catch (err) {
+        bridge.lastError = err.message;
+      }
+    },
+
+    "card.action.trigger": async (data) => {
+      try {
+        if (syncBeforeAuthFn) await syncBeforeAuthFn().catch(() => {});
+        const val = data?.action?.value;
+        const rawCardChatId = String(data?.context?.open_chat_id || data?.open_chat_id || "").trim();
+        const defaultChatId = String(store?.studio?.feishu?.defaultChatId || "").trim();
+        const cardChatId = rawCardChatId || defaultChatId;
+        const cardOpenId = String(data?.operator?.open_id || "").trim();
+        const rawChatType = String(data?.context?.chat_type || data?.chat_type || "").trim();
+        const cardChatType = rawChatType
+          ? rawChatType
+          : defaultChatId && rawCardChatId && rawCardChatId === defaultChatId
+          ? "p2p"
+          : "group";
+
+        const auth = isAuthorized(store, cardOpenId, cardChatType);
+        if (!auth.ok) {
+          return {
+            toast: {
+              type: "error",
+              content:
+                auth.reason === "NOT_PAIRED"
+                  ? "⛔ 机器人尚未配对主人，请先在桌面端配对"
+                  : auth.reason === "GROUP_NOT_ALLOWED"
+                  ? "⛔ 未开启群聊卡片交互权限"
+                  : "⛔ 未授权操作：仅限已绑定主人使用",
+            },
+          };
+        }
+
+        if (onCardAction) {
+          return await onCardAction({ val, chatId: cardChatId, openId: cardOpenId, chatType: cardChatType });
+        }
+        return await handleFeishuCardAction({
+          val,
+          chatId: cardChatId,
+          openId: cardOpenId,
+          chatType: cardChatType,
+          store,
+          persistStore,
+        });
+      } catch (e) {
+        bridge.lastError = e.message;
+        return { toast: { type: "error", content: `操作失败：${e.message}` } };
+      }
+    },
+
+    "application.bot.menu_v6": async (data) => {
+      try {
+        if (syncBeforeAuthFn) await syncBeforeAuthFn().catch(() => {});
+        const eventKey = data?.event_key || "";
+        const openId = String(data?.operator?.operator_id?.open_id || "").trim();
+        const chatId = store?.studio?.feishu?.defaultChatId || "";
+        const auth = isAuthorized(store, openId, "p2p");
+        if (!auth.ok) {
+          return { ok: false, error: auth.reason };
+        }
+        if (eventKey && onBotMenu) {
+          await onBotMenu({ eventKey, chatId, openId });
+        }
+      } catch (e) {
+        bridge.lastError = e.message;
+      }
+    },
+  };
+}
+
 export async function startFeishuBridge({
   store,
   appSecret = "",
@@ -903,6 +1459,7 @@ export async function startFeishuBridge({
   onIncomingMessage,
   onCardAction,
   onBotMenu,
+  syncBeforeAuthFn = null,
 }) {
   stopFeishuBridge();
   const cfg = store?.studio?.feishu || {};
@@ -929,112 +1486,17 @@ export async function startFeishuBridge({
     bridge.restClient = restClient;
     bridge.wsClient = wsClient;
 
-    const eventDispatcher = new Lark.EventDispatcher({}).register({
-      "im.message.receive_v1": async (data) => {
-        try {
-          if (data?.sender?.sender_type === "app") return;
-          const msg = data?.message;
-          if (!msg?.message_id || recordSeen(msg.message_id)) return;
-
-          const chatId = msg.chat_id;
-          const { date, hhmm } = getBeijingNow();
-          bridge.lastMessageAt = `${date} ${hhmm}`;
-
-          if (chatId && store.studio?.feishu && store.studio.feishu.defaultChatId !== chatId) {
-            store.studio.feishu.defaultChatId = chatId;
-            await persistStore?.();
-          }
-
-          let parsedContent = {};
-          try {
-            parsedContent = JSON.parse(msg.content || "{}");
-          } catch {}
-
-          let text = "";
-          const attachments = [];
-          if (msg.message_type === "text") {
-            text = String(parsedContent.text || "").replace(/@_user_\d+/g, "").trim();
-          } else if (msg.message_type === "post") {
-            text = extractPostText(parsedContent);
-          } else if (msg.message_type === "image" && parsedContent.image_key && saveAttachmentFn) {
-            try {
-              const res = await restClient.im.v1.messageResource.get({
-                path: { message_id: msg.message_id, file_key: parsedContent.image_key },
-                params: { type: "image" },
-              });
-              const buf = await readStreamToBuffer(res);
-              if (buf?.length) {
-                attachments.push(await saveAttachmentFn({ name: `feishu-${Date.now()}.png`, mime: "image/png", base64: buf.toString("base64") }));
-                text = "这是我从飞书发来的一张图片，请帮我看一下并整理归档。";
-              }
-            } catch {}
-          } else if (msg.message_type === "audio" && parsedContent.file_key && saveAttachmentFn) {
-            try {
-              const res = await restClient.im.v1.messageResource.get({
-                path: { message_id: msg.message_id, file_key: parsedContent.file_key },
-                params: { type: "file" },
-              });
-              const buf = await readStreamToBuffer(res);
-              if (buf?.length) {
-                attachments.push(await saveAttachmentFn({ name: `feishu-voice-${Date.now()}.opus`, mime: "audio/opus", base64: buf.toString("base64") }));
-                text = "这是我从飞书发来的一段语音条消息，请识别语音内容或帮我整理成日记碎片。";
-              }
-            } catch {}
-          } else if (msg.message_type === "file" && parsedContent.file_key && saveAttachmentFn) {
-            try {
-              const res = await restClient.im.v1.messageResource.get({
-                path: { message_id: msg.message_id, file_key: parsedContent.file_key },
-                params: { type: "file" },
-              });
-              const buf = await readStreamToBuffer(res);
-              if (buf?.length) {
-                const fname = parsedContent.file_name || `feishu-file-${Date.now()}.bin`;
-                attachments.push(await saveAttachmentFn({ name: fname, mime: "application/octet-stream", base64: buf.toString("base64") }));
-                text = `这是我从飞书传来的文件《${fname}》，请帮我阅读并总结要点。`;
-              }
-            } catch {}
-          }
-
-          if (!text && !attachments.length) return;
-          await onIncomingMessage?.({
-            chatId,
-            messageId: msg.message_id,
-            text,
-            attachments,
-            replyFn: async (opts) => sendFeishuMessage({ chatId, ...opts }),
-          });
-        } catch (err) {
-          bridge.lastError = err.message;
-        }
-      },
-      "card.action.trigger": async (data) => {
-        try {
-          const val = data?.action?.value;
-          const cardChatId = data?.context?.open_chat_id || data?.open_chat_id || store?.studio?.feishu?.defaultChatId || "";
-          const cardOpenId = data?.operator?.open_id || "";
-          if (onCardAction) return await onCardAction({ val, chatId: cardChatId, openId: cardOpenId });
-          if (val && typeof val === "object" && val.action === "pin_topic" && val.title) {
-            await addTopicCard({ title: val.title, category: "飞书早报收入", note: val.note || "" });
-            return { toast: { type: "success", content: "📌 已收入本地选题看板！" } };
-          }
-        } catch (e) {
-          bridge.lastError = e.message;
-        }
-        return { toast: { type: "info", content: "操作已收到" } };
-      },
-      "application.bot.menu_v6": async (data) => {
-        try {
-          const eventKey = data?.event_key || "";
-          const openId = data?.operator?.operator_id?.open_id || "";
-          const chatId = store?.studio?.feishu?.defaultChatId || "";
-          if (eventKey && onBotMenu) {
-            await onBotMenu({ eventKey, chatId, openId });
-          }
-        } catch (e) {
-          bridge.lastError = e.message;
-        }
-      },
+    const handlers = createFeishuEventHandlers({
+      store,
+      restClient,
+      persistStore,
+      saveAttachmentFn,
+      onIncomingMessage,
+      onCardAction,
+      onBotMenu,
+      syncBeforeAuthFn,
     });
+    const eventDispatcher = new Lark.EventDispatcher({}).register(handlers);
 
     await wsClient.start({ eventDispatcher });
     bridge.state = "connected";

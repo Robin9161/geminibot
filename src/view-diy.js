@@ -226,7 +226,7 @@ export function renderDiyView(state) {
                   </div>
                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                     <span class="gb-badge-sm" style="color:var(--accent);">${icon(activeFsBot ? "lock" : "sliders", 11)}<span>${activeFsBot ? `当前锁定：${escapeHtml(activeFsBot.name)}` : "当前：主控模式"}</span></span>
-                    <span class="gb-badge-sm" style="color:#10B981;">${icon("shield", 11)}<span>Secret 仅存本机 0600</span></span>
+                    <span class="gb-badge-sm" style="color:#10B981;">${icon("shield", 11)}<span>Secret 独立隔离存储</span></span>
                     <span class="gb-badge-sm" style="color:${fSt.connected ? "#10B981" : fSt.state === "error" ? "#EF4444" : "var(--fg-2)"};">
                       ${fSt.connected ? (fSt.managedByDaemon ? "● 后台运行中" : "● 已连接") : fSt.state === "error" ? "● 连接异常" : "○ 未连接"}
                     </span>
@@ -237,13 +237,40 @@ export function renderDiyView(state) {
 
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
                   <div><span class="gb-field-label">飞书 App ID</span><input id="fs-appid" class="gb-input" value="${escapeHtml(fsCfg.appId || "")}" placeholder="cli_xxxxxxxxxx" /></div>
-                  <div><span class="gb-field-label">飞书 App Secret（只存本机 .secrets.local.json）</span><input id="fs-secret" type="password" class="gb-input" value="${fsCfg.appSecret || state.feishuHasSecret ? "••••••" : ""}" placeholder="填入 App Secret" /></div>
+                  <div><span class="gb-field-label">飞书 App Secret（独立存系统安全目录，绝不入工作区）</span><input id="fs-secret" type="password" class="gb-input" value="${fsCfg.appSecret || state.feishuHasSecret ? "••••••" : ""}" placeholder="填入 App Secret" /></div>
                 </div>
+                <div style="font-size:11px;color:var(--fg-3);">密钥存储位置：Windows 保存在 <code>%APPDATA%\\geminibot\\secrets.json</code>（<code>icacls</code> 仅当前用户可读）；macOS/Linux 保存在 <code>~/.config/geminibot/secrets.json</code>（权限 <code>0600</code>）。</div>
                 <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:12.5px;">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="fs-enabled" ${fsCfg.enabled ? "checked" : ""} /> 启用长连接收发手机消息</label>
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="fs-push" ${fsCfg.autoPushBriefs !== false ? "checked" : ""} /> 每日简报生成后发到飞书</label>
-                  <span style="font-size:11.5px;color:var(--fg-3);">当前绑定会话：${escapeHtml(fsCfg.defaultChatId || fSt.defaultChatId || "在飞书给机器人发一句话即自动绑定")}</span>
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="fs-allow-group" ${fsCfg.allowGroupChat ? "checked" : ""} /> 允许已绑定主人在群聊触发（默认仅限私聊）</label>
                 </div>
+
+                ${(() => {
+                  const owners = Array.isArray(fsCfg.ownerOpenIds) ? fsCfg.ownerOpenIds.filter(Boolean) : [];
+                  const pair = state.feishuPairCode?.active ? state.feishuPairCode : fSt.pairCode?.active ? fSt.pairCode : null;
+                  const maskId = (id) => (id.length > 10 ? `${id.slice(0, 6)}...${id.slice(-4)}` : id);
+                  return `<div style="padding:12px 14px;border-radius:11px;background:var(--bg-1);border:1px solid ${owners.length ? "rgba(16,185,129,0.35)" : "var(--accent)"};display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                      <div style="font-size:12.5px;font-weight:700;">
+                        ${owners.length
+                          ? `🔐 已绑定主人（${owners.map((o) => escapeHtml(maskId(o))).join("、")}）· 会话：${escapeHtml(fsCfg.defaultChatId || fSt.defaultChatId || "已绑定")}`
+                          : "🔒 尚未绑定主人账号（默认拒绝一切外部飞书消息与按钮回调）"}
+                      </div>
+                      <div style="display:flex;gap:8px;">
+                        ${owners.length
+                          ? `<button id="fs-unbind" class="gb-mini-btn gb-btn-danger">${icon("x", 12)}<span>解除主人绑定</span></button>`
+                          : `<button id="fs-pair-gen" class="gb-mini-btn" style="color:var(--accent);font-weight:700;">${icon("key", 12)}<span>生成配对码</span></button>`}
+                      </div>
+                    </div>
+                    ${pair && !owners.length
+                      ? `<div style="padding:8px 10px;border-radius:8px;background:var(--accent-soft);font-size:12.5px;">
+                          配对码：<strong style="font-size:16px;letter-spacing:2px;color:var(--accent);">${escapeHtml(pair.code)}</strong>（10 分钟内单次有效）<br/>
+                          请在飞书私聊给机器人发送：<code>/绑定 ${escapeHtml(pair.code)}</code>
+                        </div>`
+                      : ""}
+                  </div>`;
+                })()}
                 <div style="display:flex;gap:10px;flex-wrap:wrap;">
                   <button id="fs-test" class="gb-btn">${icon("zap", 14)}<span>测试凭据</span></button>
                   <button id="fs-save" class="gb-btn gb-btn-primary">${icon("link", 14)}<span>保存并连接</span></button>
@@ -265,7 +292,7 @@ export function renderDiyView(state) {
                   <strong>3 步接入清单（飞书开放平台 open.feishu.cn 免费自建企业应用）：</strong><br/>
                   1. 添加应用能力 → 开启<strong>「机器人」</strong>；权限管理勾选 <code>im:message</code>、<code>im:message:send_as_bot</code>、<code>im:resource</code>；<br/>
                   2. 事件与回调 → 事件配置与回调配置均选<strong>「使用长连接」</strong>，订阅事件 <code>im.message.receive_v1</code>、<code>application.bot.menu_v6</code> 与卡片回调 <code>card.action.trigger</code>；<br/>
-                  3. 发布版本（1.0 个人可见即可）→ 在飞书里对机器人发一句话即完成绑定！
+                  3. 发布版本（1.0 个人可见即可）→ 在上方点击「生成配对码」，并在飞书私聊里发送 <code>/绑定 6位数字</code> 完成主人身份验证绑定！
                 </div>
               </div>`;
             })()
@@ -317,8 +344,18 @@ export function renderDiyView(state) {
                         </div>
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
                           <div><span class="gb-field-label">绿联账号</span><input id="nas-wd-user" class="gb-input" value="${escapeHtml(nc.webdavUser || "")}" /></div>
-                          <div><span class="gb-field-label">密码</span><input id="nas-wd-pass" type="password" class="gb-input" value="${nc.webdavPass ? "••••••" : ""}" /></div>
+                          <div><span class="gb-field-label">密码（存系统安全密钥文件）</span><input id="nas-wd-pass" type="password" class="gb-input" value="${nc.webdavPass ? "••••••" : ""}" /></div>
                         </div>
+                        <div>
+                          <span class="gb-field-label">TLS 证书 SHA-256 指纹（可选，使用自签名 HTTPS 证书时推荐填写以固定验证）</span>
+                          <input id="nas-wd-fp" class="gb-input" value="${escapeHtml(nc.tlsCertFingerprint || "")}" placeholder="例如：AB:CD:EF:...（64位十六进制 SHA-256 指纹）" />
+                        </div>
+                        <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--fg-2);">
+                          <input type="checkbox" id="nas-allow-self-signed" ${nc.allowSelfSigned === true ? "checked" : ""} /> 允许未校验证书的自签名 HTTPS（不推荐，建议优先填写上方证书指纹）
+                        </label>
+                        ${String(nc.webdavUrl || "").trim().toLowerCase().startsWith("http://") && (nc.webdavUser || nc.webdavPass)
+                          ? `<div style="padding:7px 10px;border-radius:8px;background:rgba(245,158,11,0.14);color:#F59E0B;font-size:11.5px;">⚠️ 明文风险警告：当前 WebDAV 使用明文 <code>http://</code> 传输账号密码，建议切换为 <code>https://</code> 并配置证书指纹。</div>`
+                          : ""}
                       </div>`
                     : mode === "mount"
                     ? `<div style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
@@ -491,6 +528,26 @@ export function bindDiyView(ctx) {
     appId: host.querySelector("#fs-appid")?.value.trim() || "",
     appSecret: host.querySelector("#fs-secret")?.value.trim() || "",
     autoPushBriefs: Boolean(host.querySelector("#fs-push")?.checked),
+    allowGroupChat: Boolean(host.querySelector("#fs-allow-group")?.checked),
+  });
+  host.querySelector("#fs-pair-gen")?.addEventListener("click", async () => {
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "generate_pair_code" } });
+    const sc = res.structuredContent || {};
+    if (sc.ok) {
+      state.feishuPairCode = { active: true, code: sc.code, expiresAt: sc.expiresAt };
+      renderMain();
+      showToast(`🔑 配对码已生成：${sc.code}（10 分钟内有效）`);
+    } else {
+      showToast(`⚠️ ${sc.message || "生成配对码失败"}`);
+    }
+  });
+  host.querySelector("#fs-unbind")?.addEventListener("click", async () => {
+    const res = await app.callServerTool({ name: "app_feishu", arguments: { action: "unbind_owner" } });
+    state.feishuPairCode = null;
+    if (res.structuredContent?.status) state.feishuStatus = res.structuredContent.status;
+    await refreshBootstrap();
+    renderMain();
+    showToast("🔓 已解除飞书主人绑定");
   });
   host.querySelector("#fs-test")?.addEventListener("click", async () => {
     const d = collectFeishu();
@@ -543,6 +600,8 @@ export function bindDiyView(ctx) {
       base.webdavRemoteDir = host.querySelector("#nas-wd-dir")?.value.trim() || "/GeminiBot";
       base.webdavUser = host.querySelector("#nas-wd-user")?.value.trim() || "";
       base.webdavPass = host.querySelector("#nas-wd-pass")?.value || "";
+      base.tlsCertFingerprint = host.querySelector("#nas-wd-fp")?.value.trim() || "";
+      base.allowSelfSigned = Boolean(host.querySelector("#nas-allow-self-signed")?.checked);
     } else if (mode === "mount") {
       base.mountPath = host.querySelector("#nas-mp")?.value.trim() || "";
     } else {
@@ -567,22 +626,49 @@ export function bindDiyView(ctx) {
     })
   );
   host.querySelector("#nas-test")?.addEventListener("click", async () => {
-    const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "test", data: collectNas() } });
-    showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "连接失败"}`);
+    try {
+      const saveRes = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
+      if (saveRes.structuredContent && saveRes.structuredContent.ok === false) {
+        showToast(`⚠️ ${saveRes.structuredContent.details?.[0] || saveRes.structuredContent.error || "NAS 配置校验失败"}`);
+        return;
+      }
+      const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "test" } });
+      await refreshBootstrap();
+      renderMain();
+      showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "连接失败"}`);
+    } catch (err) {
+      showToast(`⚠️ 测试失败：${err?.message || "参数或连接异常"}`);
+    }
   });
   host.querySelector("#nas-save")?.addEventListener("click", async () => {
-    await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
-    await refreshBootstrap();
-    renderMain();
-    showToast("💾 已保存绿联 NAS 同步配置");
+    try {
+      const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
+      if (res.structuredContent && res.structuredContent.ok === false) {
+        showToast(`⚠️ ${res.structuredContent.details?.[0] || res.structuredContent.error || "NAS 配置校验失败"}`);
+        return;
+      }
+      await refreshBootstrap();
+      renderMain();
+      showToast(res.structuredContent?.warning ? res.structuredContent.warning : "💾 已保存绿联 NAS 同步配置");
+    } catch (err) {
+      showToast(`⚠️ 保存失败：${err?.message || "参数校验异常"}`);
+    }
   });
   host.querySelector("#nas-sync")?.addEventListener("click", async () => {
     showToast("🔄 正在增量镜像同步到绿联 NAS…");
-    await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
-    const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "sync_now", data: collectNas() } });
-    await refreshBootstrap();
-    renderMain();
-    showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "同步失败"}`);
+    try {
+      const saveRes = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "save", data: collectNas() } });
+      if (saveRes.structuredContent && saveRes.structuredContent.ok === false) {
+        showToast(`⚠️ ${saveRes.structuredContent.details?.[0] || saveRes.structuredContent.error || "NAS 配置校验失败"}`);
+        return;
+      }
+      const res = await app.callServerTool({ name: "app_nas_backup", arguments: { action: "sync_now" } });
+      await refreshBootstrap();
+      renderMain();
+      showToast(res.structuredContent?.ok ? `✅ ${res.structuredContent.message}` : `⚠️ ${res.structuredContent?.message || "同步失败"}`);
+    } catch (err) {
+      showToast(`⚠️ 同步失败：${err?.message || "参数或连接异常"}`);
+    }
   });
 
   host.querySelector("#diy-export-json")?.addEventListener("click", async () => {

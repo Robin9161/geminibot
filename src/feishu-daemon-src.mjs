@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { BRIDGE_CONFIG_PATH, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { saveAttachment, getBeijingDate, WORKSPACE_DIR } from "./drawer-store.mjs";
 import {
+  DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
   handleFeishuCardAction,
   handleFeishuMenuEvent,
@@ -11,7 +13,7 @@ import {
   stopFeishuBridge,
   writeDaemonHeartbeat,
 } from "./feishu-bridge.mjs";
-import { syncToNas } from "./nas-sync.mjs";
+import { DEFAULT_NAS_CONFIG, syncToNas } from "./nas-sync.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { loadSecrets } from "./secrets-store.mjs";
 import { loadAllThreads, saveThread } from "./thread-store.mjs";
@@ -26,18 +28,43 @@ let secrets = { feishuAppSecret: "", nasWebdavPass: "" };
 const activeJobs = new Map();
 let writeChain = Promise.resolve();
 let lastStoreMtime = 0;
+let lastStoreSize = 0;
 let lastBridgeConfigMtime = 0;
+let lastBridgeConfigSize = 0;
+let lastConnectedBridgeFingerprint = "";
+let lastSyncedFeishu = null;
+let lastSyncedNas = null;
+
+function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
+  const secretHash = appSecret
+    ? crypto.createHash("sha256").update(String(appSecret)).digest("hex")
+    : "";
+  return JSON.stringify({
+    enabled: Boolean(feishuCfg?.enabled),
+    appId: String(feishuCfg?.appId || "").trim(),
+    secretHash,
+  });
+}
+
+function recordSyncedBaseline() {
+  lastSyncedFeishu = structuredClone(store.studio?.feishu || { ...DEFAULT_FEISHU_CONFIG });
+  lastSyncedNas = structuredClone(store.studio?.nasBackup || { ...DEFAULT_NAS_CONFIG });
+}
 
 function applyBridgeOverlay(targetStore, bridgeCfg) {
   targetStore.studio ||= {};
-  if (bridgeCfg?.feishu) {
-    targetStore.studio.feishu = { ...(targetStore.studio.feishu || {}), ...bridgeCfg.feishu };
-    delete targetStore.studio.feishu.appSecret;
-  }
-  if (bridgeCfg?.nasBackup) {
-    targetStore.studio.nasBackup = { ...(targetStore.studio.nasBackup || {}), ...bridgeCfg.nasBackup };
-    delete targetStore.studio.nasBackup.webdavPass;
-  }
+  targetStore.studio.feishu = {
+    ...DEFAULT_FEISHU_CONFIG,
+    ...(targetStore.studio.feishu || {}),
+    ...(bridgeCfg?.feishu || {}),
+  };
+  delete targetStore.studio.feishu.appSecret;
+  targetStore.studio.nasBackup = {
+    ...DEFAULT_NAS_CONFIG,
+    ...(targetStore.studio.nasBackup || {}),
+    ...(bridgeCfg?.nasBackup || {}),
+  };
+  delete targetStore.studio.nasBackup.webdavPass;
 }
 
 async function reloadState({ reloadThreads = true } = {}) {
@@ -62,23 +89,84 @@ async function reloadState({ reloadThreads = true } = {}) {
 
   if (reloadThreads) threads = await loadAllThreads(legacyMap);
   secrets = loadedSecrets;
+  recordSyncedBaseline();
   lastStoreMtime = st?.mtimeMs || Date.now();
+  lastStoreSize = st?.size || 0;
   lastBridgeConfigMtime = bst?.mtimeMs || 0;
+  lastBridgeConfigSize = bst?.size || 0;
+}
+
+async function syncBridgeConfigIfChanged() {
+  const [bst, loadedSecrets] = await Promise.all([
+    fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
+    loadSecrets(),
+  ]);
+  secrets = loadedSecrets;
+  const changed = Boolean(bst && (bst.mtimeMs !== lastBridgeConfigMtime || bst.size !== lastBridgeConfigSize));
+  if (!changed) return false;
+  const bridgeCfg = await loadBridgeConfig();
+  applyBridgeOverlay(store, bridgeCfg);
+  recordSyncedBaseline();
+  lastBridgeConfigMtime = bst.mtimeMs;
+  lastBridgeConfigSize = bst.size;
+  return true;
+}
+
+function mergeLocalFieldDiffs(diskBase, localCur, baseline, allowedKeys) {
+  const merged = { ...diskBase };
+  for (const k of allowedKeys) {
+    const localVal = localCur?.[k];
+    const baseVal = baseline?.[k];
+    if (localVal !== undefined && JSON.stringify(localVal) !== JSON.stringify(baseVal)) {
+      merged[k] = localVal;
+    }
+  }
+  return merged;
 }
 
 function persistStore() {
-  writeChain = writeChain.then(async () => {
+  const op = async () => {
+    const [diskBridge, rawDisk] = await Promise.all([
+      loadBridgeConfig(),
+      fs.readFile(STORE_PATH, "utf-8").then((s) => JSON.parse(s)).catch(() => null),
+    ]);
+    const disk = rawDisk;
+
+    const diskFeishuBase = {
+      ...DEFAULT_FEISHU_CONFIG,
+      ...(disk?.studio?.feishu || {}),
+      ...(diskBridge?.feishu || {}),
+    };
+    const diskNasBase = {
+      ...DEFAULT_NAS_CONFIG,
+      ...(disk?.studio?.nasBackup || {}),
+      ...(diskBridge?.nasBackup || {}),
+    };
+
+    // 仅合并本 daemon 进程明确修改的字段（如本进程配对产生的 ownerOpenIds/defaultChatId、卡片切角 activeBotId 或 NAS 运行态），保留桌面端在磁盘上的外部更新
+    const mergedFeishu = mergeLocalFieldDiffs(
+      diskFeishuBase,
+      store.studio?.feishu,
+      lastSyncedFeishu,
+      ["ownerOpenIds", "defaultChatId", "activeBotId", "lastError"]
+    );
+    const mergedNas = mergeLocalFieldDiffs(
+      diskNasBase,
+      store.studio?.nasBackup,
+      lastSyncedNas,
+      ["lastSyncAt", "lastStatus", "lastFilesSynced", "lastError"]
+    );
+    delete mergedFeishu.appSecret;
+    delete mergedNas.webdavPass;
+
     await saveBridgeConfig({
-      feishu: store.studio?.feishu,
-      nasBackup: store.studio?.nasBackup,
+      feishu: mergedFeishu,
+      nasBackup: mergedNas,
     });
     const bst = await fs.stat(BRIDGE_CONFIG_PATH).catch(() => null);
     lastBridgeConfigMtime = bst?.mtimeMs || Date.now();
+    lastBridgeConfigSize = bst?.size || 0;
 
-    let disk = null;
-    try {
-      disk = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
-    } catch {}
     const mergedBots = Array.isArray(disk?.bots)
       ? disk.bots.map((db) => {
           const local = (store.bots || []).find((b) => b.id === db.id);
@@ -87,35 +175,51 @@ function persistStore() {
         })
       : store.bots || [];
 
+    const nextStudio = {
+      ...(disk?.studio || {}),
+      feishu: mergedFeishu,
+      nasBackup: mergedNas,
+    };
+    store.studio = nextStudio;
+    recordSyncedBaseline();
+
     const clean = {
       version: 5,
       storageMode: "split_threads",
-      studio: {
-        ...(disk?.studio || {}),
-        ...(store.studio || {}),
-      },
+      studio: nextStudio,
       bots: mergedBots,
       groups: disk?.groups || store.groups || [],
       sections: disk?.sections || store.sections || [],
     };
-    const tmp = `${STORE_PATH}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
-    await fs.rename(tmp, STORE_PATH);
-    lastStoreMtime = (await fs.stat(STORE_PATH).catch(() => null))?.mtimeMs || Date.now();
-  });
-  return writeChain;
+    const tmp = `${STORE_PATH}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
+      await fs.rename(tmp, STORE_PATH);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
+    const st = await fs.stat(STORE_PATH).catch(() => null);
+    lastStoreMtime = st?.mtimeMs || Date.now();
+    lastStoreSize = st?.size || 0;
+  };
+  const run = writeChain.then(op, op);
+  writeChain = run.catch(() => {});
+  return run;
 }
 
 const persistThread = (tid) => saveThread(tid, threads[tid] || []);
 
 async function bootBridge() {
   await reloadState();
+  lastConnectedBridgeFingerprint = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
   if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
     await startFeishuBridge({
       store,
       appSecret: secrets.feishuAppSecret,
       persistStore,
       saveAttachmentFn: saveAttachment,
+      syncBeforeAuthFn: syncBridgeConfigIfChanged,
       onIncomingMessage: async (msg) => {
         await dispatchFeishuMessage({
           store,
@@ -129,11 +233,12 @@ async function bootBridge() {
           ...msg,
         });
       },
-      onCardAction: async ({ val, chatId, openId }) =>
+      onCardAction: async ({ val, chatId, openId, chatType }) =>
         handleFeishuCardAction({
           val,
           chatId,
           openId,
+          chatType,
           store,
           threads,
           persistStore,
@@ -164,15 +269,14 @@ log.info("Feishu daemon 启动完成");
 // Watch bridge-config changes for reconnects; reload store metadata silently without dropping WS
 setInterval(async () => {
   try {
-    const [bst, st] = await Promise.all([
-      fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
-      fs.stat(STORE_PATH).catch(() => null),
-    ]);
-    if (bst && bst.mtimeMs > lastBridgeConfigMtime + 500) {
+    await syncBridgeConfigIfChanged();
+    const nextFp = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
+    if (nextFp !== lastConnectedBridgeFingerprint) {
       await bootBridge();
       return;
     }
-    if (st && st.mtimeMs > lastStoreMtime + 500) {
+    const st = await fs.stat(STORE_PATH).catch(() => null);
+    if (st && (st.mtimeMs !== lastStoreMtime || st.size !== lastStoreSize)) {
       await reloadState({ reloadThreads: false });
     }
     await writeDaemonHeartbeat();

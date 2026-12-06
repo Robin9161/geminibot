@@ -25,12 +25,13 @@ import {
   loadTimeline,
   loadTopicCards,
   markTimelineRead,
+  readDrawerDoc,
   safeResolve,
   saveAttachment,
+  saveDrawerDoc,
   saveTopicCards,
   searchReferenceSnippets,
   searchWorkspaceDocs,
-  splitDiarySections,
   updateTopicCard,
   WORKSPACE_DIR,
 } from "./drawer-store.mjs";
@@ -42,8 +43,10 @@ import {
   saveCanvasDoc,
 } from "./canvas-store.mjs";
 import {
+  clearFeishuPairCode,
   DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
+  generateFeishuPairCode,
   getDaemonStatus,
   getFeishuStatus,
   handleFeishuCardAction as bridgeHandleFeishuCardAction,
@@ -58,6 +61,8 @@ import {
 import {
   DEFAULT_NAS_CONFIG,
   getNasEnvironmentInfo,
+  getPlaintextWebdavWarning,
+  normalizeTlsFingerprint,
   syncToNas,
   testNasConnection,
 } from "./nas-sync.mjs";
@@ -86,6 +91,7 @@ import {
 } from "./runner.mjs";
 import { BRIDGE_CONFIG_PATH, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
+import { applyImportedPack, sanitizeMemories } from "./lib/pack-import.mjs";
 import { validateToolArgs } from "./lib/tool-schema.mjs";
 import { APP_URI, TOOLS_MANIFEST } from "./lib/tools-manifest.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
@@ -105,7 +111,9 @@ const activeJobs = new Map();
 let viewingThreadId = null;
 let writeChain = Promise.resolve();
 let lastStoreMtime = 0;
+let lastStoreSize = 0;
 let lastBridgeConfigMtime = 0;
+let lastBridgeConfigSize = 0;
 const persistThread = (tid) => saveThread(tid, threads[tid] || []);
 
 function applyBridgeOverlay(targetStore, bridgeCfg) {
@@ -241,6 +249,7 @@ async function loadStore() {
     const st = await fs.stat(STORE_PATH).catch(() => null);
     const raw = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
     lastStoreMtime = st?.mtimeMs || Date.now();
+    lastStoreSize = st?.size || 0;
     const legacyThreads = raw.threads;
     if (legacyThreads && typeof legacyThreads === "object" && Object.keys(legacyThreads).length) {
       migrated = true;
@@ -275,6 +284,7 @@ async function loadStore() {
     const [bridgeCfg, bst] = await Promise.all([loadBridgeConfig(), fs.stat(BRIDGE_CONFIG_PATH).catch(() => null)]);
     applyBridgeOverlay(store, bridgeCfg);
     lastBridgeConfigMtime = bst?.mtimeMs || 0;
+    lastBridgeConfigSize = bst?.size || 0;
 
     store.studio.modelRouting = {
       autoFallback: true,
@@ -300,6 +310,7 @@ async function loadStore() {
     const [bridgeCfg, bst] = await Promise.all([loadBridgeConfig(), fs.stat(BRIDGE_CONFIG_PATH).catch(() => null)]);
     applyBridgeOverlay(store, bridgeCfg);
     lastBridgeConfigMtime = bst?.mtimeMs || 0;
+    lastBridgeConfigSize = bst?.size || 0;
     threads = await loadAllThreads();
     for (const b of store.bots) {
       if (!threads[b.id]?.length) {
@@ -334,14 +345,15 @@ async function syncExternalStoreChanges({ includeThreads = true } = {}) {
       fs.stat(STORE_PATH).catch(() => null),
       fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
     ]);
-    const storeChanged = Boolean(st && st.mtimeMs > lastStoreMtime + 500);
-    const bridgeChanged = Boolean(bst && bst.mtimeMs > lastBridgeConfigMtime + 500);
+    const storeChanged = Boolean(st && (st.mtimeMs !== lastStoreMtime || st.size !== lastStoreSize));
+    const bridgeChanged = Boolean(bst && (bst.mtimeMs !== lastBridgeConfigMtime || bst.size !== lastBridgeConfigSize));
     if (!storeChanged && !bridgeChanged) return false;
 
     secrets = await loadSecrets();
     if (storeChanged) {
       const disk = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
       lastStoreMtime = st.mtimeMs;
+      lastStoreSize = st.size;
       if (disk?.studio?.feishu) {
         store.studio ||= {};
         store.studio.feishu = { ...DEFAULT_FEISHU_CONFIG, ...disk.studio.feishu };
@@ -364,7 +376,10 @@ async function syncExternalStoreChanges({ includeThreads = true } = {}) {
     }
     const bridgeCfg = await loadBridgeConfig();
     applyBridgeOverlay(store, bridgeCfg);
-    if (bst) lastBridgeConfigMtime = bst.mtimeMs;
+    if (bst) {
+      lastBridgeConfigMtime = bst.mtimeMs;
+      lastBridgeConfigSize = bst.size;
+    }
 
     if (includeThreads && storeChanged) {
       threads = await loadAllThreads();
@@ -383,10 +398,11 @@ async function persistBridgeConfig() {
   });
   const bst = await fs.stat(BRIDGE_CONFIG_PATH).catch(() => null);
   lastBridgeConfigMtime = bst?.mtimeMs || Date.now();
+  lastBridgeConfigSize = bst?.size || 0;
 }
 
 function persistStore() {
-  writeChain = writeChain.then(async () => {
+  const op = async () => {
     await syncExternalStoreChanges({ includeThreads: false });
     await fs.mkdir(path.dirname(STORE_PATH), { recursive: true });
     const clean = {
@@ -397,12 +413,21 @@ function persistStore() {
       groups: store.groups || [],
       sections: store.sections || [],
     };
-    const tmp = STORE_PATH + ".tmp";
-    await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
-    await fs.rename(tmp, STORE_PATH);
-    lastStoreMtime = (await fs.stat(STORE_PATH).catch(() => null))?.mtimeMs || Date.now();
-  });
-  return writeChain;
+    const tmp = `${STORE_PATH}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
+      await fs.rename(tmp, STORE_PATH);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
+    const st = await fs.stat(STORE_PATH).catch(() => null);
+    lastStoreMtime = st?.mtimeMs || Date.now();
+    lastStoreSize = st?.size || 0;
+  };
+  const run = writeChain.then(op, op);
+  writeChain = run.catch(() => {});
+  return run;
 }
 
 function serializeJob(job) {
@@ -483,11 +508,16 @@ function triggerRoutine(bot, { auto = false } = {}) {
   });
 }
 
+async function persistBridgeAndStore() {
+  await persistBridgeConfig();
+  await persistStore();
+}
+
 async function handleFeishuIncoming(msg) {
   await dispatchFeishuMessage({
     store,
     threads,
-    persistStore,
+    persistStore: persistBridgeAndStore,
     persistThread,
     activeJobs,
     getViewingThreadId: () => viewingThreadId,
@@ -503,7 +533,7 @@ async function handleFeishuCardAction(payload) {
     ...evt,
     store,
     threads,
-    persistStore,
+    persistStore: persistBridgeAndStore,
     loadSecretsFn: loadSecrets,
     secrets,
   });
@@ -514,7 +544,7 @@ async function handleFeishuBotMenu(payload) {
     ...payload,
     store,
     threads,
-    persistStore,
+    persistStore: persistBridgeAndStore,
     loadSecretsFn: loadSecrets,
     secrets,
   });
@@ -583,8 +613,9 @@ if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feis
   void startFeishuBridge({
     store,
     appSecret: secrets.feishuAppSecret,
-    persistStore,
+    persistStore: persistBridgeAndStore,
     saveAttachmentFn: saveAttachment,
+    syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
     onIncomingMessage: handleFeishuIncoming,
     onCardAction: handleFeishuCardAction,
     onBotMenu: handleFeishuBotMenu,
@@ -639,6 +670,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_bootstrap") {
+    await syncExternalStoreChanges({ includeThreads: false });
     const [idx, canvasDocs, atlas] = await Promise.all([getDrawerIndex(), loadCanvasDocs(), loadPersonaAtlas(store)]);
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
     const nasInfo = getNasEnvironmentInfo();
@@ -862,7 +894,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         quickCapsules: Array.isArray(data.quickCapsules) && data.quickCapsules.length ? data.quickCapsules : ["✨ 从核心问题出发聊聊", "📋 输出3行行动建议"],
         tagline: String(data.tagline || "自定义职能角色").trim(),
         systemPrompt: String(data.systemPrompt || "你是用户的专属 AI 同事。").trim(),
-        memories: Array.isArray(data.memories) ? data.memories : [],
+        memories: sanitizeMemories(data.memories, 40),
         routine: data.routine || null,
         pinned: Boolean(data.pinned),
         archived: false,
@@ -918,7 +950,33 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "toggle_pin") { bot.pinned = !bot.pinned; await persistStore(); return ok({ ok: true, bot }); }
     if (action === "toggle_archive") { bot.archived = !bot.archived; await persistStore(); return ok({ ok: true, bot }); }
     if (action === "reset_session") { bot.agySessionId = null; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "update_memories") { bot.memories = Array.isArray(data.memories) ? data.memories : []; await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "update_memories") { bot.memories = sanitizeMemories(data.memories, 40); await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "approve_memory" || action === "reject_memory") {
+      bot.pendingMemories ||= [];
+      bot.memories ||= [];
+      const targetId = String(args.memoryId || data.memoryId || "").trim();
+      const targetText = String(args.text || data.text || "").trim();
+      const matchIdx = bot.pendingMemories.findIndex((pm) => {
+        if (typeof pm === "object" && pm) {
+          if (targetId && pm.id === targetId) return true;
+          if (targetText && pm.text === targetText) return true;
+          return false;
+        }
+        return targetText && String(pm) === targetText;
+      });
+      if (matchIdx === -1) {
+        return ok({ ok: false, error: "PENDING_MEMORY_NOT_FOUND", message: "未找到指定的待确认记忆" });
+      }
+      const [item] = bot.pendingMemories.splice(matchIdx, 1);
+      const memText = typeof item === "object" && item ? String(item.text || "").trim() : String(item || "").trim();
+      if (action === "approve_memory" && memText) {
+        const exists = bot.memories.some((x) => (typeof x === "string" ? x : x?.text) === memText);
+        if (!exists) bot.memories.unshift(memText);
+        if (bot.memories.length > 40) bot.memories = bot.memories.slice(0, 40);
+      }
+      await persistStore();
+      return ok({ ok: true, bot, memories: bot.memories, pendingMemories: bot.pendingMemories });
+    }
     if (action === "update_routine") { bot.routine = data.routine; await persistStore(); return ok({ ok: true, bot }); }
     if (action === "run_routine_now") { triggerRoutine(bot, { auto: false }); return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) }); }
     if (action === "delete") {
@@ -1036,15 +1094,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const { action, relPath, content, query, topicId, artifactId, status, data = {} } = args;
     if (action === "index") return ok(await getDrawerIndex());
     if (action === "read") {
-      const fp = safeResolve(relPath);
-      const text = await fs.readFile(fp, "utf-8");
-      const parsedDiary = relPath.startsWith("diaries/entries/") ? splitDiarySections(text) : null;
-      return ok({ relPath, absPath: fp, text, parsedDiary });
+      try {
+        return ok(await readDrawerDoc(relPath));
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "FORBIDDEN_PATH", message: err.message },
+          isError: true,
+        };
+      }
     }
     if (action === "save") {
-      const fp = safeResolve(relPath);
-      await fs.writeFile(fp, String(content ?? ""), "utf-8");
-      return ok({ ok: true, relPath });
+      try {
+        return ok(await saveDrawerDoc(relPath, content));
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "FORBIDDEN_PATH", message: err.message },
+          isError: true,
+        };
+      }
     }
     if (action === "search") return ok({ results: await searchWorkspaceDocs(query) });
     if (action === "ref_search") return ok({ refs: await searchReferenceSnippets(query) });
@@ -1141,10 +1210,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, packJson: JSON.stringify(payload, null, 2) });
     }
     if (action === "import_pack") {
-      const parsed = JSON.parse(String(packJson || "{}"));
-      if (parsed.studio) store.studio = { ...store.studio, ...parsed.studio };
+      applyImportedPack(store, packJson);
       await persistStore();
-      return ok({ ok: true, studio: store.studio });
+      return ok({ ok: true, studio: store.studio, bots: store.bots, groups: store.groups, sections: store.sections });
     }
     if (action === "get_usage") {
       return ok(await fetchAgyUsage());
@@ -1283,6 +1351,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_feishu") {
     const { action, data = {}, text } = args;
+    await syncExternalStoreChanges({ includeThreads: false });
     secrets = await loadSecrets();
     if (action === "status") {
       return ok({
@@ -1295,6 +1364,33 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "test") {
       const appSecret = data.appSecret && !String(data.appSecret).startsWith("••••") ? data.appSecret : secrets.feishuAppSecret;
       return ok(await testFeishuConnection({ appId: data.appId || store.studio?.feishu?.appId, appSecret }));
+    }
+    if (action === "generate_pair_code") {
+      const owners = Array.isArray(store.studio?.feishu?.ownerOpenIds)
+        ? store.studio.feishu.ownerOpenIds.filter(Boolean)
+        : [];
+      if (owners.length > 0) {
+        return ok({ ok: false, error: "ALREADY_BOUND", message: "当前已绑定主人账号，如需重新配对请先解除绑定。" });
+      }
+      const pair = await generateFeishuPairCode();
+      return ok({
+        ok: true,
+        ...pair,
+        message: `配对码已生成：${pair.code}（10 分钟内有效，请在飞书私聊发送 /绑定 ${pair.code}）`,
+      });
+    }
+    if (action === "unbind_owner") {
+      store.studio.feishu ||= { ...DEFAULT_FEISHU_CONFIG };
+      store.studio.feishu.ownerOpenIds = [];
+      store.studio.feishu.defaultChatId = "";
+      await clearFeishuPairCode();
+      await persistBridgeConfig();
+      await persistStore();
+      return ok({
+        ok: true,
+        status: getFeishuStatus(store.studio.feishu),
+        config: { ...store.studio.feishu, appSecret: secrets.feishuAppSecret ? "••••••" : "" },
+      });
     }
     if (action === "push_test") {
       return ok(
@@ -1322,8 +1418,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         await startFeishuBridge({
           store,
           appSecret: secrets.feishuAppSecret,
-          persistStore,
+          persistStore: persistBridgeAndStore,
           saveAttachmentFn: saveAttachment,
+          syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
           onIncomingMessage: handleFeishuIncoming,
           onCardAction: handleFeishuCardAction,
           onBotMenu: handleFeishuBotMenu,
@@ -1335,6 +1432,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       store.studio.feishu ||= { ...DEFAULT_FEISHU_CONFIG };
       for (const k of ["enabled", "appId", "autoPushBriefs", "defaultChatId"]) {
         if (data[k] !== undefined) store.studio.feishu[k] = data[k];
+      }
+      if (data.allowGroupChat !== undefined) {
+        store.studio.feishu.allowGroupChat = Boolean(data.allowGroupChat);
       }
       delete store.studio.feishu.appSecret;
       if (data.appSecret && !String(data.appSecret).startsWith("••••")) {
@@ -1351,8 +1451,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const status = await startFeishuBridge({
           store,
           appSecret: secrets.feishuAppSecret,
-          persistStore,
+          persistStore: persistBridgeAndStore,
           saveAttachmentFn: saveAttachment,
+          syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
           onIncomingMessage: handleFeishuIncoming,
           onCardAction: handleFeishuCardAction,
           onBotMenu: handleFeishuBotMenu,
@@ -1366,17 +1467,37 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_nas_backup") {
     const { action, data = {} } = args;
+    await syncExternalStoreChanges({ includeThreads: false });
     store.studio.nasBackup ||= { ...DEFAULT_NAS_CONFIG };
     secrets = await loadSecrets();
     if (action === "status") {
+      const warning = getPlaintextWebdavWarning({ ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass });
       return ok({
         ok: true,
         config: { ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass ? "••••••" : "" },
         env: getNasEnvironmentInfo(),
+        ...(warning ? { warning } : {}),
       });
     }
     if (action === "save") {
-      for (const k of ["enabled", "mode", "schedule", "webdavUrl", "webdavUser", "webdavRemoteDir", "allowSelfSigned", "mountPath", "sshHost", "sshUser", "sshPort", "sshRemoteDir"]) {
+      if (data.tlsCertFingerprint !== undefined) {
+        normalizeTlsFingerprint(data.tlsCertFingerprint);
+      }
+      for (const k of [
+        "enabled",
+        "mode",
+        "schedule",
+        "webdavUrl",
+        "webdavUser",
+        "webdavRemoteDir",
+        "allowSelfSigned",
+        "tlsCertFingerprint",
+        "mountPath",
+        "sshHost",
+        "sshUser",
+        "sshPort",
+        "sshRemoteDir",
+      ]) {
         if (data[k] !== undefined) store.studio.nasBackup[k] = data[k];
       }
       delete store.studio.nasBackup.webdavPass;
@@ -1385,21 +1506,54 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       await persistBridgeConfig();
       await persistStore();
-      return ok({ ok: true, config: { ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass ? "••••••" : "" } });
+      const warning = getPlaintextWebdavWarning({ ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass });
+      return ok({
+        ok: true,
+        config: { ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass ? "••••••" : "" },
+        ...(warning ? { warning } : {}),
+      });
     }
+
+    const NAS_OVERRIDE_FIELDS = [
+      "mode",
+      "webdavUrl",
+      "webdavUser",
+      "webdavPass",
+      "webdavRemoteDir",
+      "allowSelfSigned",
+      "tlsCertFingerprint",
+      "mountPath",
+      "sshHost",
+      "sshUser",
+      "sshPort",
+      "sshRemoteDir",
+    ];
+    if (
+      (action === "test" || action === "sync_now") &&
+      data &&
+      typeof data === "object" &&
+      NAS_OVERRIDE_FIELDS.some((k) => Object.hasOwn(data, k) && data[k] !== undefined)
+    ) {
+      return ok({
+        ok: false,
+        error: "TARGET_OVERRIDE_NOT_ALLOWED",
+        message: "出于安全限制，测试与同步仅使用已保存的配置，请先保存配置。",
+      });
+    }
+
     if (action === "test") {
       const cfg = {
+        ...DEFAULT_NAS_CONFIG,
         ...store.studio.nasBackup,
-        ...data,
-        webdavPass: data.webdavPass && !String(data.webdavPass).startsWith("••••") ? data.webdavPass : secrets.nasWebdavPass,
+        webdavPass: secrets.nasWebdavPass || "",
       };
       return ok(await testNasConnection(cfg));
     }
     if (action === "sync_now") {
       const cfg = {
+        ...DEFAULT_NAS_CONFIG,
         ...store.studio.nasBackup,
-        ...data,
-        webdavPass: data.webdavPass && !String(data.webdavPass).startsWith("••••") ? data.webdavPass : secrets.nasWebdavPass,
+        webdavPass: secrets.nasWebdavPass || "",
       };
       try {
         const res = await syncToNas(cfg);

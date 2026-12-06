@@ -1,5 +1,5 @@
-import { marked } from "marked";
 import { escapeHtml } from "./drawer.js";
+import { bindRemoteImageButtons, renderMd } from "./ui/markdown.js";
 
 function renderTokenDiffHtml(oldText, newText) {
   const tokenize = (s) => {
@@ -125,7 +125,7 @@ export function renderCanvasPane(state) {
       <div class="gb-canvas-body">
         ${
           preview
-            ? `<div class="gb-bubble" style="max-width:none;height:100%;overflow-y:auto;">${marked.parse(doc.content || "")}</div>`
+            ? `<div class="gb-bubble" style="max-width:none;height:100%;overflow-y:auto;">${renderMd(doc.content || "")}</div>`
             : `<textarea id="cvs-editor" class="gb-canvas-editor" placeholder="在这里直接编辑，或在上方鼠标划选一段文字再点击下方局部重写…">${escapeHtml(doc.content || "")}</textarea>`
         }
       </div>
@@ -321,4 +321,5 @@ export function bindCanvasPane({ app, state, renderMain, refreshBootstrap, showT
     renderMain();
     showToast("✅ 已替换并保存新版本");
   });
+  bindRemoteImageButtons(pane);
 }

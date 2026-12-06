@@ -129,7 +129,7 @@ export function renderTodayView(state) {
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
                     <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("newspaper", 15)}<span>${escapeHtml(mods.briefs?.name || "每日简报")}</span></span>
-                    <span class="gb-badge-sm">${latestBrief?.date || "最新"}</span>
+                    <span class="gb-badge-sm">${escapeHtml(latestBrief?.date || "最新")}</span>
                   </div>
                   <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${escapeHtml(latestBrief?.title || "暂无简报")}</div>
                   <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${escapeHtml(latestBrief?.preview || "点「问选题师」就能生成今天的简报。")}</div>

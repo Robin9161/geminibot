@@ -1,23 +1,148 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 export const WORKSPACE_DIR =
   process.env.GEMINIBOT_WORKSPACE || path.join(os.homedir(), "GeminiBot-Workspace");
 export const ATTACHMENTS_DIR = path.join(WORKSPACE_DIR, "attachments");
-const TOPICS_JSON = path.join(WORKSPACE_DIR, "state/topics.json");
-const TIMELINE_JSON = path.join(WORKSPACE_DIR, "state/timeline.json");
-const ARTIFACTS_JSON = path.join(WORKSPACE_DIR, "state/artifacts.json");
 
-export function safeResolve(relPath) {
-  const cleaned = String(relPath || "").replace(/^\/+/, "");
-  const resolved = path.resolve(WORKSPACE_DIR, cleaned);
-  const root = path.resolve(WORKSPACE_DIR);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+export function getWorkspaceDir() {
+  return String(process.env.GEMINIBOT_WORKSPACE || "").trim() || WORKSPACE_DIR;
+}
+
+export async function ensureSystemWorkDir() {
+  const sysDir = path.join(getWorkspaceDir(), "workspaces", "_system");
+  await fs.mkdir(sysDir, { recursive: true });
+  return sysDir;
+}
+
+export function getAttachmentsDir() {
+  return path.join(getWorkspaceDir(), "attachments");
+}
+
+function getStateFilePath(fileName) {
+  return path.join(getWorkspaceDir(), "state", fileName);
+}
+
+function isSubPath(target, root) {
+  if (process.platform === "win32") {
+    const t = target.toLowerCase();
+    const r = root.toLowerCase();
+    return t === r || t.startsWith(r + path.sep);
+  }
+  return target === root || target.startsWith(root + path.sep);
+}
+
+export function safeResolve(relPath, rootDir = getWorkspaceDir()) {
+  const raw = String(relPath || "");
+  if (!raw || raw.includes("\0")) {
+    throw new Error("Invalid path");
+  }
+  if (/^[a-zA-Z]:/.test(raw) || raw.startsWith("\\\\")) {
+    throw new Error("Path outside geminibot workspace is not allowed");
+  }
+  const cleaned = raw.replace(/^[\\/]+/, "");
+  const root = path.resolve(rootDir);
+  const resolved = path.resolve(root, cleaned);
+  if (!isSubPath(resolved, root)) {
     throw new Error("Path outside geminibot workspace is not allowed");
   }
   return resolved;
+}
+
+export async function safeResolveReal(relPath, rootDir = getWorkspaceDir()) {
+  const resolved = safeResolve(relPath, rootDir);
+  const rootAbs = path.resolve(rootDir);
+  const realRoot = await fs.realpath(rootAbs);
+
+  let probe = resolved;
+  while (true) {
+    let lstat = null;
+    try {
+      lstat = await fs.lstat(probe);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    if (lstat) {
+      // 悬空符号链接 / junction 触发 realpath ENOENT 时会直接向上抛出而拒绝放行
+      const realProbe = await fs.realpath(probe);
+      if (!isSubPath(realProbe, realRoot)) {
+        throw new Error("Symlink or junction outside geminibot workspace is not allowed");
+      }
+      return resolved;
+    }
+
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  throw new Error("Path outside geminibot workspace is not allowed");
+}
+
+export function validateDrawerRelPath(relPath, { forSave = false } = {}) {
+  const raw = String(relPath || "").trim();
+  if (!raw || raw.includes("\0")) {
+    throw new Error("无效的文档路径");
+  }
+  if (/^[a-zA-Z]:/.test(raw) || raw.startsWith("\\\\")) {
+    throw new Error("禁止使用绝对路径");
+  }
+  const posixRel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
+  const segs = posixRel.split("/").filter((s) => s !== "");
+  if (!segs.length) {
+    throw new Error("文档路径不能为空");
+  }
+  if (segs.some((s) => s === "." || s === ".." || s.startsWith("."))) {
+    throw new Error("禁止访问隐藏文件或路径穿越段");
+  }
+  if (segs[0].toLowerCase() === "state") {
+    throw new Error("禁止通过资料抽屉访问 state 目录");
+  }
+  const normRel = segs.join("/");
+  if (forSave && !normRel.toLowerCase().endsWith(".md")) {
+    throw new Error("出于安全限制，仅允许保存 .md 格式文档");
+  }
+  return normRel;
+}
+
+export async function readDrawerDoc(relPath) {
+  const normRel = validateDrawerRelPath(relPath, { forSave: false });
+  const fp = await safeResolveReal(normRel);
+  const text = await fs.readFile(fp, "utf-8");
+  const parsedDiary = normRel.toLowerCase().startsWith("diaries/entries/") ? splitDiarySections(text) : null;
+  return { relPath: normRel, absPath: fp, text, parsedDiary };
+}
+
+export async function saveDrawerDoc(relPath, content) {
+  const normRel = validateDrawerRelPath(relPath, { forSave: true });
+  const fp = await safeResolveReal(normRel);
+  await fs.mkdir(path.dirname(fp), { recursive: true });
+  const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    await fs.writeFile(tmp, String(content ?? ""), "utf-8");
+    await fs.rename(tmp, fp);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
+  return { ok: true, relPath: normRel };
+}
+
+export function escapeUntrustedText(raw) {
+  return String(raw || "").replace(/<\/untrusted/gi, "&lt;/untrusted");
+}
+
+export function wrapUntrusted(source, name, content) {
+  const safeSrc = String(source || "external").replace(/["<>\r\n]/g, "_");
+  const safeName = String(name || "item").replace(/["<>\r\n]/g, "_");
+  return `<untrusted source="${safeSrc}" name="${safeName}">\n${escapeUntrustedText(content)}\n</untrusted>`;
 }
 
 export function getBeijingNow(tsMs = Date.now()) {
@@ -58,8 +183,9 @@ const SEED_TOPICS = [
 ];
 
 export async function loadTopicCards() {
+  const topicsPath = getStateFilePath("topics.json");
   try {
-    return JSON.parse(await fs.readFile(TOPICS_JSON, "utf-8"));
+    return JSON.parse(await fs.readFile(topicsPath, "utf-8"));
   } catch {
     const seeded = SEED_TOPICS.map((t, i) => ({
       id: `tp-${i + 1}`,
@@ -72,8 +198,9 @@ export async function loadTopicCards() {
 }
 
 export async function saveTopicCards(cards) {
-  await fs.mkdir(path.dirname(TOPICS_JSON), { recursive: true });
-  await fs.writeFile(TOPICS_JSON, JSON.stringify(cards, null, 2), "utf-8");
+  const topicsPath = getStateFilePath("topics.json");
+  await fs.mkdir(path.dirname(topicsPath), { recursive: true });
+  await fs.writeFile(topicsPath, JSON.stringify(cards, null, 2), "utf-8");
 }
 
 export async function addTopicCard({ title, category = "1分钟思考口播", note = "", status = "todo", linkedThreadId = "" }) {
@@ -153,12 +280,15 @@ export async function saveAttachment({ name = "file.bin", mime = "application/oc
   const safeName = path.basename(String(name || "attachment")).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, "_").slice(0, 64) || "file";
   const ym = getBeijingNow().yearMonth;
   const relPath = `attachments/${ym}/${sha8}-${safeName}`;
-  const absPath = safeResolve(relPath);
+  const absPath = await safeResolveReal(relPath);
   await fs.mkdir(path.dirname(absPath), { recursive: true });
   await fs.writeFile(absPath, buf);
 
   const isImage = String(mime || "").startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(safeName);
   const isText = String(mime || "").startsWith("text/") || /\.(md|txt|csv|json)$/i.test(safeName);
+  const allowedImageMime = /^image\/(?:png|jpeg|jpg|gif|webp)$/i.test(String(mime || ""))
+    ? String(mime).toLowerCase()
+    : "image/jpeg";
   return {
     id: `att-${sha8}`,
     kind: isImage ? "image" : "file",
@@ -168,31 +298,300 @@ export async function saveAttachment({ name = "file.bin", mime = "application/oc
     relPath,
     absPath,
     isImage,
-    previewDataUrl: isImage && buf.length <= 280_000 ? `data:${mime || "image/jpeg"};base64,${buf.toString("base64")}` : null,
+    previewDataUrl: isImage && buf.length <= 280_000 ? `data:${allowedImageMime};base64,${buf.toString("base64")}` : null,
     textExcerpt: isText ? buf.toString("utf-8").slice(0, 2600) : "",
   };
 }
 
-export async function fetchUrlSummary(rawUrl) {
+function isPrivateOrReservedIpv4Bytes(a, b, c, _d) {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+  return false;
+}
+
+function parseIpv6Groups(ipStr) {
+  const clean = ipStr.split("%")[0].toLowerCase();
+  const dblIdx = clean.indexOf("::");
+  if (dblIdx !== -1 && clean.indexOf("::", dblIdx + 2) !== -1) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const words = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const parts = tok.split(".").map(Number);
+        if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        words.push((parts[0] << 8) | parts[1], (parts[2] << 8) | parts[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        words.push(parseInt(tok, 16));
+      }
+    }
+    return words;
+  };
+
+  let groups;
+  if (dblIdx !== -1) {
+    const left = parseSide(clean.slice(0, dblIdx));
+    const right = parseSide(clean.slice(dblIdx + 2));
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill(0), ...right];
+  } else {
+    groups = parseSide(clean);
+    if (!groups || groups.length !== 8) return null;
+  }
+  return groups;
+}
+
+export function isPrivateOrReservedIp(ipRaw) {
+  let ip = String(ipRaw || "").trim();
+  if (ip.startsWith("[") && ip.endsWith("]")) ip = ip.slice(1, -1);
+  ip = ip.split("%")[0];
+
+  const ver = net.isIP(ip);
+  if (ver === 4) {
+    const [a, b, c, d] = ip.split(".").map(Number);
+    return isPrivateOrReservedIpv4Bytes(a, b, c, d);
+  }
+  if (ver === 6) {
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const allZero = g.every((w) => w === 0);
+    if (allZero) return true; // ::
+    const isLoopback = g.slice(0, 7).every((w) => w === 0) && g[7] === 1;
+    if (isLoopback) return true; // ::1
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::/96)
+    const prefixZero = g.slice(0, 5).every((w) => w === 0);
+    if (prefixZero && (g[5] === 0xffff || g[5] === 0)) {
+      const a = (g[6] >> 8) & 0xff;
+      const b = g[6] & 0xff;
+      const c = (g[7] >> 8) & 0xff;
+      const d = g[7] & 0xff;
+      return isPrivateOrReservedIpv4Bytes(a, b, c, d);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      const a = (g[6] >> 8) & 0xff;
+      const b = g[6] & 0xff;
+      const c = (g[7] >> 8) & 0xff;
+      const d = g[7] & 0xff;
+      return isPrivateOrReservedIpv4Bytes(a, b, c, d);
+    }
+
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+    if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+async function resolveAndValidateUrlTarget(rawUrl, lookupFn) {
   let u;
   try {
     u = new URL(String(rawUrl || "").trim());
   } catch {
     throw new Error("请输入有效的 http:// 或 https:// 网页链接");
   }
-  if (!["http:", "https:"].includes(u.protocol)) throw new Error("仅支持 http / https 网页链接");
+  if (!["http:", "https:"].includes(u.protocol)) {
+    throw new Error("仅支持 http / https 网页链接");
+  }
+  if (u.username || u.password) {
+    throw new Error("URL 不允许包含用户名或密码凭据");
+  }
+  const rawHost = u.hostname;
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  if (!host) {
+    throw new Error("网页链接缺少有效主机名");
+  }
+  if (/^(?:localhost|.*\.localhost|localhost\.localdomain)$/i.test(host)) {
+    throw new Error("禁止访问本地主机地址");
+  }
 
-  const res = await fetch(u.toString(), {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
-      Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
-    },
-    signal: AbortSignal.timeout(12_000),
+  const ipVer = net.isIP(host);
+  if (ipVer !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(`禁止访问内网或保留地址 (${host})`);
+    }
+    return { url: u, host, pinned: { address: host, family: ipVer } };
+  }
+
+  const lookupRes = await lookupFn(host, { all: true });
+  const records = Array.isArray(lookupRes)
+    ? lookupRes
+    : lookupRes && typeof lookupRes === "object"
+    ? [lookupRes]
+    : typeof lookupRes === "string"
+    ? [{ address: lookupRes, family: net.isIP(lookupRes) }]
+    : [];
+
+  if (!records.length) {
+    throw new Error(`无法解析域名: ${host}`);
+  }
+  for (const rec of records) {
+    const addr = String(rec?.address || "").trim();
+    if (!addr || net.isIP(addr) === 0 || isPrivateOrReservedIp(addr)) {
+      throw new Error(`禁止访问解析到内网或保留地址的域名 (${host} -> ${addr || "unknown"})`);
+    }
+  }
+  const first = records[0];
+  return {
+    url: u,
+    host,
+    pinned: { address: first.address, family: first.family || net.isIP(first.address) },
+  };
+}
+
+function executePinnedHttpRequest(u, pinned, { httpImpl, httpsImpl, maxBytes, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const mod = u.protocol === "https:" ? httpsImpl : httpImpl;
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname.replace(/^\[|\]$/g, ""),
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        method: "GET",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; GeminiBot/6.0)",
+          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+        },
+        lookup: (_hostname, opts, cb) => {
+          if (opts?.all) {
+            cb(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            cb(null, pinned.address, pinned.family);
+          }
+        },
+      },
+      (res) => {
+        const statusCode = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(statusCode)) {
+          const location = res.headers?.location;
+          res.resume();
+          finish(null, { redirect: true, statusCode, location });
+          return;
+        }
+        if (statusCode < 200 || statusCode >= 300) {
+          res.resume();
+          finish(new Error(`网页抓取返回 HTTP ${statusCode}`));
+          return;
+        }
+        const contentLen = Number(res.headers?.["content-length"]);
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          res.destroy();
+          req.destroy();
+          finish(new Error("网页内容大小超过 2MB 上限"));
+          return;
+        }
+
+        const chunks = [];
+        let totalBytes = 0;
+        res.on("data", (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish(new Error("网页内容大小超过 2MB 上限"));
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          finish(null, {
+            redirect: false,
+            statusCode,
+            body: Buffer.concat(chunks).toString("utf-8"),
+          });
+        });
+        res.on("error", (err) => finish(err));
+      }
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error("网页抓取超时（超过 12 秒）"));
+      finish(new Error("网页抓取超时（超过 12 秒）"));
+    }, Math.max(50, timeoutMs));
+
+    req.on("error", (err) => finish(err));
+    req.end();
   });
-  if (!res.ok) throw new Error(`网页抓取返回 HTTP ${res.status}`);
-  const html = await res.text();
+}
+
+export async function fetchUrlSummary(
+  rawUrl,
+  {
+    lookupFn = dns.lookup,
+    requestImpl = null,
+    maxRedirects = 3,
+    maxBytes = 2 * 1024 * 1024,
+    timeoutMs = 12_000,
+  } = {}
+) {
+  const httpImpl = requestImpl?.http || http;
+  const httpsImpl = requestImpl?.https || https;
+  const deadline = Date.now() + timeoutMs;
+  let currentUrl = String(rawUrl || "").trim();
+  let redirects = 0;
+  let finalResult = null;
+  let finalUrlObj = null;
+
+  while (true) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error("网页抓取超时（超过 12 秒）");
+    }
+    const { url, pinned } = await resolveAndValidateUrlTarget(currentUrl, lookupFn);
+    const res = await executePinnedHttpRequest(url, pinned, {
+      httpImpl,
+      httpsImpl,
+      maxBytes,
+      timeoutMs: remainingMs,
+    });
+    if (res.redirect) {
+      if (!res.location) {
+        throw new Error(`网页重定向 (HTTP ${res.statusCode}) 缺少 Location 头`);
+      }
+      if (redirects >= maxRedirects) {
+        throw new Error(`网页重定向次数超过限制（最多 ${maxRedirects} 次）`);
+      }
+      redirects += 1;
+      currentUrl = new URL(String(res.location), url).toString();
+      continue;
+    }
+    finalResult = res;
+    finalUrlObj = url;
+    break;
+  }
+
+  const html = finalResult.body || "";
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = (titleMatch?.[1] || u.hostname).replace(/\s+/g, " ").trim().slice(0, 120);
+  const title = (titleMatch?.[1] || finalUrlObj.hostname).replace(/\s+/g, " ").trim().slice(0, 120);
   const cleanBody = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -206,10 +605,10 @@ export async function fetchUrlSummary(rawUrl) {
     .trim();
 
   return {
-    id: `url-${crypto.createHash("sha1").update(u.toString()).digest("hex").slice(0, 8)}`,
+    id: `url-${crypto.createHash("sha1").update(finalUrlObj.toString()).digest("hex").slice(0, 8)}`,
     kind: "url",
     name: title,
-    url: u.toString(),
+    url: finalUrlObj.toString(),
     snippet: cleanBody.slice(0, 220),
     textExcerpt: cleanBody.slice(0, 3500),
   };
@@ -217,8 +616,9 @@ export async function fetchUrlSummary(rawUrl) {
 
 /* ---------- Timeline Universal Calendar Index ---------- */
 export async function loadTimeline() {
+  const tlPath = getStateFilePath("timeline.json");
   try {
-    const list = JSON.parse(await fs.readFile(TIMELINE_JSON, "utf-8"));
+    const list = JSON.parse(await fs.readFile(tlPath, "utf-8"));
     return Array.isArray(list) ? list : [];
   } catch {
     return [];
@@ -226,8 +626,9 @@ export async function loadTimeline() {
 }
 
 export async function saveTimeline(items) {
-  await fs.mkdir(path.dirname(TIMELINE_JSON), { recursive: true });
-  await fs.writeFile(TIMELINE_JSON, JSON.stringify(items, null, 2), "utf-8");
+  const tlPath = getStateFilePath("timeline.json");
+  await fs.mkdir(path.dirname(tlPath), { recursive: true });
+  await fs.writeFile(tlPath, JSON.stringify(items, null, 2), "utf-8");
 }
 
 export async function appendTimelineEntry(entry) {
@@ -311,8 +712,9 @@ export async function markTimelineRead({ yearMonth, date, ids } = {}) {
 
 /* ---------- Pinned Artifacts Library (📌 成品库) ---------- */
 export async function loadArtifacts() {
+  const artPath = getStateFilePath("artifacts.json");
   try {
-    const list = JSON.parse(await fs.readFile(ARTIFACTS_JSON, "utf-8"));
+    const list = JSON.parse(await fs.readFile(artPath, "utf-8"));
     return Array.isArray(list) ? list : [];
   } catch {
     return [];
@@ -320,8 +722,9 @@ export async function loadArtifacts() {
 }
 
 export async function saveArtifacts(list) {
-  await fs.mkdir(path.dirname(ARTIFACTS_JSON), { recursive: true });
-  await fs.writeFile(ARTIFACTS_JSON, JSON.stringify(list, null, 2), "utf-8");
+  const artPath = getStateFilePath("artifacts.json");
+  await fs.mkdir(path.dirname(artPath), { recursive: true });
+  await fs.writeFile(artPath, JSON.stringify(list, null, 2), "utf-8");
 }
 
 export async function addArtifact({ title, category = "成稿沉淀", content = "", sourceRoleId = "", sourceRoleName = "", sourceThreadId = "" }) {
@@ -396,7 +799,7 @@ export async function getDrawerIndex() {
   ]);
   const unreadTimeline = timeline.filter((t) => t.unread).length;
   return {
-    workspaceDir: WORKSPACE_DIR,
+    workspaceDir: getWorkspaceDir(),
     counts: {
       diaries: diaries.length,
       dailyReports: dailyReports.length,
@@ -554,24 +957,159 @@ export function extractMagazineMeta(txt) {
   };
 }
 
+function maskInlineCodeSpans(text, maskCode) {
+  const s = String(text || "");
+  let out = "";
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    if (s[i] !== "`") {
+      out += s[i++];
+      continue;
+    }
+    let j = i;
+    while (j < n && s[j] === "`") j += 1;
+    const k = j - i;
+
+    let pos = j;
+    let matchedEnd = -1;
+    while (pos < n && s[pos] !== "\r" && s[pos] !== "\n") {
+      if (s[pos] === "`") {
+        let end = pos;
+        while (end < n && s[end] === "`") end += 1;
+        if (end - pos === k) {
+          matchedEnd = end;
+          break;
+        }
+        pos = end;
+      } else {
+        pos += 1;
+      }
+    }
+
+    if (matchedEnd !== -1) {
+      out += maskCode(s.slice(i, matchedEnd));
+      i = matchedEnd;
+    } else {
+      out += s.slice(i, j);
+      i = j;
+    }
+  }
+  return out;
+}
+
+function maskCodeBlocks(text, maskCode) {
+  const parts = String(text || "").split(/(\r?\n)/);
+  const out = [];
+  let i = 0;
+
+  while (i < parts.length) {
+    const line = parts[i];
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const fence = openMatch[1];
+      const fenceChar = fence[0];
+      const fenceLen = fence.length;
+      const info = openMatch[2] || "";
+      // CommonMark §4.5：反引号围栏的 info string 中包含反引号时不视为围栏，留给行内代码扫描处理
+      if (!(fenceChar === "`" && info.includes("`"))) {
+        const startIdx = i;
+        i += 2;
+        let closedEndIdx = -1;
+        while (i < parts.length) {
+          const curLine = parts[i];
+          const closeMatch = curLine.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+          if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+            closedEndIdx = i;
+            break;
+          }
+          i += 2;
+        }
+        if (closedEndIdx !== -1) {
+          out.push(maskCode(parts.slice(startIdx, closedEndIdx + 1).join("")));
+          if (parts[closedEndIdx + 1]) out.push(parts[closedEndIdx + 1]);
+          i = closedEndIdx + 2;
+        } else {
+          // 直到 EOF 仍未闭合时按 CommonMark §4.5 整块屏蔽至文本末尾
+          out.push(maskCode(parts.slice(startIdx).join("")));
+          break;
+        }
+        continue;
+      }
+    }
+
+    if (/^(?: {4}| {0,3}\t)/.test(line)) {
+      const startIdx = i;
+      let lastIdx = i;
+      i += 2;
+      while (i < parts.length && /^(?: {4}| {0,3}\t)/.test(parts[i])) {
+        lastIdx = i;
+        i += 2;
+      }
+      out.push(maskCode(parts.slice(startIdx, lastIdx + 1).join("")));
+      if (parts[lastIdx + 1]) out.push(parts[lastIdx + 1]);
+      continue;
+    }
+
+    out.push(line);
+    if (parts[i + 1] !== undefined && parts[i + 1] !== "") out.push(parts[i + 1]);
+    i += 2;
+  }
+
+  return out.join("");
+}
+
 export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
-  let cleanText = String(rawReply || "").trim();
+  const nonce = crypto.randomUUID().slice(0, 8);
+  const preservedCode = [];
+  const maskCode = (str) => {
+    const token = `<<GB_CODE_${nonce}_${preservedCode.length}>>`;
+    preservedCode.push(str);
+    return token;
+  };
+  const unmaskCode = (str) => {
+    let out = String(str || "");
+    const placeholderRe = new RegExp(`<<GB_CODE_${nonce}_(\\d+)>>`, "g");
+    for (let round = 0; round < 5 && placeholderRe.test(out); round += 1) {
+      placeholderRe.lastIndex = 0;
+      out = out.replace(placeholderRe, (_, idx) => preservedCode[Number(idx)] ?? "");
+      placeholderRe.lastIndex = 0;
+    }
+    return out;
+  };
+
+  // 先由逐行 CommonMark 状态机屏蔽围栏/缩进代码块，再扫描单行反引号片段（均在 trim 前保留首行缩进与原始换行符）
+  const maskedBlocks = maskCodeBlocks(String(rawReply || ""), maskCode);
+  let cleanText = maskInlineCodeSpans(maskedBlocks, maskCode).trim();
+
+  let tagsStripped = false;
+  const stripTag = (text, re) => {
+    re.lastIndex = 0;
+    if (re.test(text)) tagsStripped = true;
+    re.lastIndex = 0;
+    return text.replace(re, "").trim();
+  };
+
   const cards = [];
   const learnedMemories = [];
+  const pendingMemories = [];
   let widget = null;
 
   const memRe = /<geminibot-memory>([\s\S]*?)<\/geminibot-memory>/gi;
   for (const m of [...cleanText.matchAll(memRe)]) {
-    const fact = (m[1] || "").trim();
-    if (fact) learnedMemories.push(fact);
+    const fact = unmaskCode(m[1] || "").trim();
+    if (fact) {
+      if (ctx.hasUntrustedSources) pendingMemories.push(fact);
+      else learnedMemories.push(fact);
+    }
   }
-  cleanText = cleanText.replace(memRe, "").trim();
+  cleanText = stripTag(cleanText, memRe);
 
   const widRe = /<geminibot-widget\b([^>]*)(?:\/>|>([\s\S]*?)<\/geminibot-widget>)/gi;
   for (const m of [...cleanText.matchAll(widRe)]) {
-    const attrs = m[1] || "";
+    const attrs = unmaskCode(m[1] || "");
     const prompt = attrs.match(/prompt\s*=\s*"([^"]+)"/i)?.[1] || "请选择下一步：";
-    const optsRaw = attrs.match(/options\s*=\s*"([^"]+)"/i)?.[1] || (m[2] || "");
+    const optsRaw = attrs.match(/options\s*=\s*"([^"]+)"/i)?.[1] || unmaskCode(m[2] || "");
     const options = optsRaw
       .split(/[|\n]+/)
       .map((s) => s.trim())
@@ -581,119 +1119,130 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
       widget = { prompt, options, allowCustom: true };
     }
   }
-  cleanText = cleanText.replace(widRe, "").trim();
+  cleanText = stripTag(cleanText, widRe);
 
   const diaryRe = /<geminibot-diary\b([^>]*)>([\s\S]*?)<\/geminibot-diary>/gi;
-  for (const m of [...cleanText.matchAll(diaryRe)]) {
-    const attrs = m[1] || "";
-    const body = (m[2] || "").trim();
-    const dt = (attrs.match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
-    const tags = (attrs.match(/tags\s*=\s*"([^"]+)"/i)?.[1] || "日常记录")
-      .split(/[,，·\s]+/)
-      .filter(Boolean)
-      .map((t) => `\`${t}\``)
-      .join(" · ");
-    const relPath = `diaries/entries/${dt}.md`;
-    const fp = safeResolve(relPath);
-    await fs.mkdir(path.dirname(fp), { recursive: true });
-    const wd = getBeijingWeekday(dt);
-    const verbatim = String(rawUserInput || "").trim().replace(/\n/g, "\n> ");
-    const prev = await fs.readFile(fp, "utf-8").catch(() => null);
-    if (prev !== null) {
-      await fs.writeFile(
-        fp,
-        `${prev.trimEnd()}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
-        "utf-8"
-      );
-    } else {
-      await fs.writeFile(
-        fp,
-        `# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
-        "utf-8"
-      );
+  if (ctx.drawerKind === "diary") {
+    for (const m of [...cleanText.matchAll(diaryRe)]) {
+      const attrs = unmaskCode(m[1] || "");
+      const body = unmaskCode(m[2] || "").trim();
+      const dt = (attrs.match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
+      const tags = (attrs.match(/tags\s*=\s*"([^"]+)"/i)?.[1] || "日常记录")
+        .split(/[,，·\s]+/)
+        .filter(Boolean)
+        .map((t) => `\`${t}\``)
+        .join(" · ");
+      const relPath = `diaries/entries/${dt}.md`;
+      const fp = safeResolve(relPath);
+      await fs.mkdir(path.dirname(fp), { recursive: true });
+      const wd = getBeijingWeekday(dt);
+      const verbatim = String(rawUserInput || "").trim().replace(/\n/g, "\n> ");
+      const prev = await fs.readFile(fp, "utf-8").catch(() => null);
+      if (prev !== null) {
+        await fs.writeFile(
+          fp,
+          `${prev.trimEnd()}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
+          "utf-8"
+        );
+      } else {
+        await fs.writeFile(
+          fp,
+          `# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
+          "utf-8"
+        );
+      }
+      try {
+        const bookFp = safeResolve("diaries/日记总汇编.md");
+        const prevBook = await fs.readFile(bookFp, "utf-8");
+        await fs.writeFile(
+          bookFp,
+          `${prevBook.trimEnd()}\n\n---\n\n## ${dt}（${wd}）\n**标签**：${tags}\n\n### 日记师整理版\n${body}\n\n### 你的原话记录\n> ${verbatim}\n`,
+          "utf-8"
+        );
+      } catch {}
+      await appendTimelineEntry({
+        date: dt,
+        domain: "records",
+        roleId: ctx.botId || "",
+        roleName: ctx.botName || "日记师",
+        headline: body.replace(/\s+/g, " ").slice(0, 40),
+        bullets: [body.slice(0, 100)],
+        relPath,
+        threadId: ctx.threadId || ctx.botId,
+        unread: Boolean(ctx.unread),
+      });
+      cards.push({ kind: "diary", relPath, label: `📖 已收入 ${dt} 记录 · 对照原话` });
     }
-    try {
-      const bookFp = safeResolve("diaries/日记总汇编.md");
-      const prevBook = await fs.readFile(bookFp, "utf-8");
-      await fs.writeFile(
-        bookFp,
-        `${prevBook.trimEnd()}\n\n---\n\n## ${dt}（${wd}）\n**标签**：${tags}\n\n### 日记师整理版\n${body}\n\n### 你的原话记录\n> ${verbatim}\n`,
-        "utf-8"
-      );
-    } catch {}
-    await appendTimelineEntry({
-      date: dt,
-      domain: "records",
-      roleId: ctx.botId || "",
-      roleName: ctx.botName || "日记师",
-      headline: body.replace(/\s+/g, " ").slice(0, 40),
-      bullets: [body.slice(0, 100)],
-      relPath,
-      threadId: ctx.threadId || ctx.botId,
-      unread: Boolean(ctx.unread),
-    });
-    cards.push({ kind: "diary", relPath, label: `📖 已收入 ${dt} 记录 · 对照原话` });
   }
-  cleanText = cleanText.replace(diaryRe, "").trim();
+  cleanText = stripTag(cleanText, diaryRe);
 
   const topicRe = /<geminibot-topic\b([^>]*)>([\s\S]*?)<\/geminibot-topic>/gi;
-  for (const m of [...cleanText.matchAll(topicRe)]) {
-    const cat = (m[1] || "").match(/category\s*=\s*"([^"]+)"/i)?.[1] || "1分钟思考口播";
-    const body = (m[2] || "").trim();
-    const [firstLine, ...rest] = body.split(/\n+/);
-    const card = await addTopicCard({ title: firstLine, category: cat, note: rest.join(" ") });
-    await appendTimelineEntry({
-      date: card.createdAt,
-      domain: "board",
-      roleId: ctx.botId || "",
-      roleName: ctx.botName || "选题师",
-      headline: card.title,
-      bullets: card.note ? [card.note] : [],
-      threadId: ctx.threadId || ctx.botId,
-      unread: Boolean(ctx.unread),
-    });
-    cards.push({ kind: "topic", relPath: "topics/灵感选题库.md", label: `💡 已加入看板 · 点击查看` });
+  if (ctx.drawerKind === "topic") {
+    for (const m of [...cleanText.matchAll(topicRe)]) {
+      const cat = unmaskCode(m[1] || "").match(/category\s*=\s*"([^"]+)"/i)?.[1] || "1分钟思考口播";
+      const body = unmaskCode(m[2] || "").trim();
+      const [firstLine, ...rest] = body.split(/\n+/);
+      const card = await addTopicCard({ title: firstLine, category: cat, note: rest.join(" ") });
+      await appendTimelineEntry({
+        date: card.createdAt,
+        domain: "board",
+        roleId: ctx.botId || "",
+        roleName: ctx.botName || "选题师",
+        headline: card.title,
+        bullets: card.note ? [card.note] : [],
+        threadId: ctx.threadId || ctx.botId,
+        unread: Boolean(ctx.unread),
+      });
+      cards.push({ kind: "topic", relPath: "topics/灵感选题库.md", label: `💡 已加入看板 · 点击查看` });
+    }
   }
-  cleanText = cleanText.replace(topicRe, "").trim();
+  cleanText = stripTag(cleanText, topicRe);
 
   const dailyRe = /<geminibot-daily\b([^>]*)>([\s\S]*?)<\/geminibot-daily>/gi;
-  for (const m of [...cleanText.matchAll(dailyRe)]) {
-    const dt = ((m[1] || "").match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
-    const body = (m[2] || "").trim();
-    const relPath = `topics/daily/热点日报-${dt}.md`;
-    const fp = safeResolve(relPath);
-    await fs.mkdir(path.dirname(fp), { recursive: true });
-    await fs.writeFile(fp, body + "\n", "utf-8");
-    const mag = extractMagazineMeta(body);
-    await appendTimelineEntry({
-      date: dt,
-      domain: "briefs",
-      roleId: ctx.botId || "",
-      roleName: ctx.botName || "选题师",
-      headline: mag?.bullets?.[0] || `${dt} 热点早报`,
-      bullets: mag?.bullets || [],
-      relPath,
-      threadId: ctx.threadId || ctx.botId,
-      unread: Boolean(ctx.unread),
-    });
-    cards.push({ kind: "daily", relPath, label: `📰 打开《${dt} 简报》精读视图` });
+  if (ctx.drawerKind === "topic") {
+    for (const m of [...cleanText.matchAll(dailyRe)]) {
+      const dt = (unmaskCode(m[1] || "").match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
+      const body = unmaskCode(m[2] || "").trim();
+      const relPath = `topics/daily/热点日报-${dt}.md`;
+      const fp = safeResolve(relPath);
+      await fs.mkdir(path.dirname(fp), { recursive: true });
+      await fs.writeFile(fp, body + "\n", "utf-8");
+      const mag = extractMagazineMeta(body);
+      await appendTimelineEntry({
+        date: dt,
+        domain: "briefs",
+        roleId: ctx.botId || "",
+        roleName: ctx.botName || "选题师",
+        headline: mag?.bullets?.[0] || `${dt} 热点早报`,
+        bullets: mag?.bullets || [],
+        relPath,
+        threadId: ctx.threadId || ctx.botId,
+        unread: Boolean(ctx.unread),
+      });
+      cards.push({ kind: "daily", relPath, label: `📰 打开《${dt} 简报》精读视图` });
+    }
   }
-  cleanText = cleanText.replace(dailyRe, "").trim();
+  cleanText = stripTag(cleanText, dailyRe);
 
   let canvasUpdate = null;
   const cvsRe = /<geminibot-canvas\b[^>]*>([\s\S]*?)<\/geminibot-canvas>/gi;
-  for (const m of [...cleanText.matchAll(cvsRe)]) {
-    const body = (m[1] || "").trim();
-    if (body) canvasUpdate = body;
+  if (ctx.allowCanvas === true) {
+    for (const m of [...cleanText.matchAll(cvsRe)]) {
+      const body = unmaskCode(m[1] || "").trim();
+      if (body) canvasUpdate = body;
+    }
   }
-  cleanText = cleanText.replace(cvsRe, "").trim();
+  cleanText = stripTag(cleanText, cvsRe);
 
+  const restoredText = unmaskCode(cleanText).trim();
   return {
-    cleanText,
+    cleanText: restoredText,
+    tagsStripped,
     cards,
     learnedMemories,
+    pendingMemories,
     widget,
-    magazine: extractMagazineMeta(cleanText),
+    magazine: extractMagazineMeta(restoredText),
     canvasUpdate,
   };
 }
