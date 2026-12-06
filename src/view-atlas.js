@@ -1,5 +1,7 @@
-import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { callTool } from "./ui/api.js";
+import { renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
+import { escapeHtml } from "./ui/markdown.js";
 
 const SECTION_META = [
   ["traits", "user", "性格与习惯", "日常沟通和面对压力时的常见习惯"],
@@ -56,37 +58,46 @@ function renderProposalItemCard(c) {
       }
     </div>
     <div style="display:flex;gap:5px;flex-shrink:0;">
-      <button class="gb-mini-btn" data-prop-acc="${escapeHtml(c.id)}" style="color:#10B981;">${icon("check", 12)}<span>${isUnverified ? "仍要采纳" : "采纳"}</span></button>
-      <button class="gb-mini-btn" data-prop-rej="${escapeHtml(c.id)}">${icon("x", 12)}<span>忽略</span></button>
+      <button type="button" class="gb-mini-btn" data-prop-acc="${escapeHtml(c.id)}" style="color:#10B981;">${icon("check", 12)}<span>${isUnverified ? "仍要采纳" : "采纳"}</span></button>
+      <button type="button" class="gb-mini-btn" data-prop-rej="${escapeHtml(c.id)}">${icon("x", 12)}<span>忽略</span></button>
     </div>
   </div>`;
 }
 
 export async function loadAtlasData({ app, state, renderMain }) {
-  try {
-    const res = await app.callServerTool({ name: "app_persona", arguments: { action: "get" } });
-    const sc = res.structuredContent || {};
-    state.atlas = sc.atlas || null;
-    state.atlasError = sc.ok === false ? sc.error || "加载画像失败" : "";
-  } catch (err) {
-    state.atlasError = err?.message || "加载画像失败";
+  const startView = state.view;
+  const seq = (state.atlasLoadSeq = (state.atlasLoadSeq || 0) + 1);
+  state.atlasLoading = true;
+  if (!state.atlas) {
+    state.atlasError = "";
   }
-  renderMain();
+  const res = await callTool(app, "app_persona", { action: "get" }, { silent: true });
+  if (seq !== state.atlasLoadSeq) return;
+  state.atlasLoading = false;
+  if (!res.ok) {
+    state.atlasError = res.error || "加载画像失败";
+    if (!res.data?.atlas) state.atlas = null;
+  } else {
+    state.atlas = res.data?.atlas || null;
+    state.atlasError = "";
+  }
+  if (state.view === startView) renderMain();
 }
 
 export function renderAtlasView(state) {
   const atlas = state.atlas;
   if (!atlas && !state.atlasError) {
-    return `<div class="gb-stage-inner" style="padding:40px;text-align:center;color:var(--fg-2);">正在加载我的画像…</div>`;
+    return `<div class="gb-stage-inner">${renderViewFeedback({
+      loading: true,
+      loadingText: "正在加载我的画像…",
+    })}</div>`;
   }
   if (!atlas && state.atlasError) {
-    return `<div class="gb-stage-inner" style="padding:40px;text-align:center;">
-      <div class="gb-card" style="max-width:460px;margin:0 auto;border-color:rgba(239,68,68,0.45);">
-        <div style="font-weight:700;color:#F87171;margin-bottom:6px;">加载画像失败</div>
-        <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:12px;">${escapeHtml(state.atlasError)}</div>
-        <button id="atlas-load-retry" class="gb-btn gb-btn-primary">重试</button>
-      </div>
-    </div>`;
+    return `<div class="gb-stage-inner">${renderViewFeedback({
+      error: state.atlasError,
+      errorTitle: "加载画像失败",
+      retryId: "atlas-load-retry",
+    })}</div>`;
   }
 
   const showPast = Boolean(state.atlasShowPast);
@@ -104,15 +115,18 @@ export function renderAtlasView(state) {
   return `
     <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:20px;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-        <div>
-          <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("user", 20)}<span>我的画像</span></h1>
-          <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">仅注入你已确认或校准的条目给 AI 伙伴；每条都附本地原文核验状态</div>
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <button type="button" id="btn-mobile-sb-open" class="gb-icon-btn gb-mobile-menu-btn" title="打开侧边栏" aria-label="打开侧边栏">${icon("panelOpen", 16)}</button>
+          <div style="min-width:0;">
+            <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("user", 20)}<span>我的画像</span></h1>
+            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">仅注入你已确认或校准的条目给 AI 伙伴；每条都附本地原文核验状态</div>
+          </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="atlas-tog-trash" class="gb-btn">${icon("clock", 14)}<span>${showTrash ? "收起回收站" : `回收站 (${deletedItems.length})`}</span></button>
-          <button id="atlas-tog-past" class="gb-btn">${icon(showPast ? "eyeOff" : "clock", 14)}<span>${showPast ? "隐藏以前的记录" : "查看以前"}</span></button>
-          <button id="atlas-add-open" class="gb-btn">${icon("plus", 14)}<span>手动添一条</span></button>
-          <button id="atlas-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>
+          <button type="button" id="atlas-tog-trash" class="gb-btn">${icon("clock", 14)}<span>${showTrash ? "收起回收站" : `回收站 (${deletedItems.length})`}</span></button>
+          <button type="button" id="atlas-tog-past" class="gb-btn">${icon(showPast ? "eyeOff" : "clock", 14)}<span>${showPast ? "隐藏以前的记录" : "查看以前"}</span></button>
+          <button type="button" id="atlas-add-open" class="gb-btn">${icon("plus", 14)}<span>手动添一条</span></button>
+          <button type="button" id="atlas-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>
             ${icon("refresh", 14)}<span>${state.atlasLoading ? "正在整理最近记录…" : "更新画像"}</span>
           </button>
         </div>
@@ -125,7 +139,7 @@ export function renderAtlasView(state) {
                 <div style="font-weight:700;font-size:13px;color:#F87171;">画像整理未能完成（未编造任何猜测条目）</div>
                 <div style="font-size:12px;color:var(--fg-2);margin-top:2px;">${escapeHtml(state.atlasError)}</div>
               </div>
-              <button id="atlas-propose-retry" class="gb-btn" style="border-color:rgba(239,68,68,0.5);color:#F87171;">${icon("refresh", 13)}<span>重试</span></button>
+              <button type="button" id="atlas-propose-retry" class="gb-btn" style="border-color:rgba(239,68,68,0.5);color:#F87171;">${icon("refresh", 13)}<span>重试</span></button>
             </div>`
           : ""
       }
@@ -136,8 +150,8 @@ export function renderAtlasView(state) {
               <div style="font-size:12px;font-weight:700;color:var(--accent);">尚未建立个人画像（真实空态 · 零预置模板）</div>
               <div style="font-size:13.5px;line-height:1.65;color:var(--fg-1);">为了确保认知真实性，系统不会预先编造任何性格标签或假引文。你可以先写几篇日记、和反思师聊几句后点击「更新画像」，或者直接手动添一条真实记录。</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button id="atlas-empty-add" class="gb-btn">${icon("plus", 14)}<span>手动添第一条</span></button>
-                <button id="atlas-empty-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>${icon("sparkles", 14)}<span>从近期记录整理</span></button>
+                <button type="button" id="atlas-empty-add" class="gb-btn">${icon("plus", 14)}<span>手动添第一条</span></button>
+                <button type="button" id="atlas-empty-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>${icon("sparkles", 14)}<span>从近期记录整理</span></button>
               </div>
             </div>`
           : `<div class="gb-card gb-privacy-blur" style="background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 40%,var(--bd));">
@@ -163,7 +177,7 @@ export function renderAtlasView(state) {
                             <div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${escapeHtml(d.detail || "")}</div>
                             <div style="font-size:11px;color:var(--fg-3);margin-top:2px;">删除于 ${escapeHtml(d.deletedAt || "")}</div>
                           </div>
-                          <button class="gb-mini-btn" data-at-restore="${escapeHtml(d.id)}" data-at-sec="${escapeHtml(d.section || "traits")}" style="color:var(--accent);flex-shrink:0;">${icon("refresh", 12)}<span>一键恢复</span></button>
+                          <button type="button" class="gb-mini-btn" data-at-restore="${escapeHtml(d.id)}" data-at-sec="${escapeHtml(d.section || "traits")}" style="color:var(--accent);flex-shrink:0;">${icon("refresh", 12)}<span>一键恢复</span></button>
                         </div>`
                       )
                       .join("")
@@ -177,8 +191,8 @@ export function renderAtlasView(state) {
         state.atlasAddMode
           ? `<div class="gb-card" style="display:flex;flex-direction:column;gap:9px;border-color:var(--accent);">
               <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("edit", 14)}<span>手动补充一条个人特点</span></div>
-              <div style="display:grid;grid-template-columns:160px 1fr;gap:8px;">
-                <select id="atlas-new-sec" class="gb-input">
+              <div class="gb-form-atlas-add">
+                <select id="atlas-new-sec" class="gb-input" aria-label="选择画像分类">
                   ${SECTION_META.map(([k, _ic, l]) => `<option value="${k}">${l}</option>`).join("")}
                 </select>
                 <input id="atlas-new-title" class="gb-input" placeholder="简短标题（如：做重要决定前习惯先放一晚）" />
@@ -187,8 +201,8 @@ export function renderAtlasView(state) {
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <label style="font-size:12px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="atlas-new-priv" /> ${icon("lock", 12)}<span>仅「日记师 / 反思师」可见</span></label>
                 <div style="display:flex;gap:6px;">
-                  <button id="atlas-new-cancel" class="gb-btn">取消</button>
-                  <button id="atlas-new-save" class="gb-btn gb-btn-primary">保存</button>
+                  <button type="button" id="atlas-new-cancel" class="gb-btn">取消</button>
+                  <button type="button" id="atlas-new-save" class="gb-btn gb-btn-primary">保存</button>
                 </div>
               </div>
             </div>`
@@ -203,7 +217,7 @@ export function renderAtlasView(state) {
                   <div class="gb-row-inline" style="font-weight:700;font-size:13px;color:var(--accent);">${icon("sparkles", 14)}<span>新整理的画像建议（待你确认 · ${escapeHtml(prop.generatedAt || "")}）</span></div>
                   <div style="font-size:12px;color:var(--fg-2);margin-top:2px;">${escapeHtml(prop.summary || "")}</div>
                 </div>
-                ${verifiedChanges.length ? `<button id="atlas-prop-all" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>全部采纳已核实 (${verifiedChanges.length})</span></button>` : ""}
+                ${verifiedChanges.length ? `<button type="button" id="atlas-prop-all" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>全部采纳已核实 (${verifiedChanges.length})</span></button>` : ""}
               </div>
               ${verifiedChanges.map((c) => renderProposalItemCard(c)).join("")}
               ${
@@ -211,7 +225,7 @@ export function renderAtlasView(state) {
                   ? `<div style="border-radius:10px;border:1px dashed rgba(245,158,11,0.55);background:rgba(245,158,11,0.06);padding:9px 12px;display:flex;flex-direction:column;gap:8px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                         <span style="font-size:12px;font-weight:700;color:#F59E0B;">⚠ ${unverifiedChanges.length} 条建议「证据未核实」（未在本地文件匹配到原文引文，已默认折叠）</span>
-                        <button id="atlas-tog-unverified" class="gb-mini-btn">${showUnverified ? "收起未核实建议" : "展开查看并人工复核"}</button>
+                        <button type="button" id="atlas-tog-unverified" class="gb-mini-btn">${showUnverified ? "收起未核实建议" : "展开查看并人工复核"}</button>
                       </div>
                       ${showUnverified ? unverifiedChanges.map((c) => renderProposalItemCard(c)).join("") : ""}
                     </div>`
@@ -255,7 +269,7 @@ export function renderAtlasView(state) {
                                   .map(
                                     (ev) => `<div style="font-size:11px;color:var(--fg-3);display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
                                       <span class="gb-row-inline" style="gap:5px;flex-wrap:wrap;">${icon("pin", 11)}<span>${escapeHtml(ev.date || "")} · ${escapeHtml(ev.source || "")}：「${escapeHtml(ev.quote || "")}」</span>${renderVerifyBadge(ev, false)}</span>
-                                      ${ev.relPath ? `<button class="gb-mini-btn" style="padding:0 5px;font-size:10px;height:22px;" data-ev-open="${escapeHtml(ev.relPath)}">查看原件</button>` : ""}
+                                      ${ev.relPath ? `<button type="button" class="gb-mini-btn" style="padding:0 5px;font-size:10px;height:22px;" data-ev-open="${escapeHtml(ev.relPath)}">查看原件</button>` : ""}
                                     </div>`
                                   )
                                   .join("")}
@@ -269,17 +283,17 @@ export function renderAtlasView(state) {
                                 <textarea id="atlas-ed-detail" class="gb-input" rows="2">${escapeHtml(it.detail)}</textarea>
                                 <input id="atlas-ed-note" class="gb-input" value="${escapeHtml(it.userNote || "")}" placeholder="附一句你的补充说明（比如：当时其实是因为…）" />
                                 <div style="display:flex;gap:6px;justify-content:flex-end;">
-                                  <button id="atlas-ed-cancel" class="gb-mini-btn">取消</button>
-                                  <button id="atlas-ed-save" data-sec="${secKey}" data-id="${escapeHtml(it.id)}" class="gb-mini-btn" style="color:var(--accent);font-weight:700;">保存</button>
+                                  <button type="button" id="atlas-ed-cancel" class="gb-mini-btn">取消</button>
+                                  <button type="button" id="atlas-ed-save" data-sec="${secKey}" data-id="${escapeHtml(it.id)}" class="gb-mini-btn" style="color:var(--accent);font-weight:700;">保存</button>
                                 </div>
                               </div>`
                             : `<div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:2px;">
-                                ${it.status !== "confirmed" ? `<button class="gb-mini-btn" data-at-act="confirm" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon("check", 12)}<span>没错</span></button>` : ""}
-                                <button class="gb-mini-btn" data-at-edit="${escapeHtml(it.id)}">${icon("edit", 12)}<span>修改</span></button>
-                                ${revs.length ? `<button class="gb-mini-btn" data-rev-tog="${escapeHtml(it.id)}">${icon("clock", 12)}<span>修订历史 (${revs.length})</span></button>` : ""}
-                                <button class="gb-mini-btn" data-at-act="${it.status === "archived_past" ? "restore_active" : "archive_past"}" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon(it.status === "archived_past" ? "refresh" : "clock", 12)}<span>${it.status === "archived_past" ? "恢复现在" : "归为以前"}</span></button>
-                                <button class="gb-mini-btn" data-at-act="toggle_private" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon(it.privateOnly ? "globe" : "lock", 12)}<span>${it.privateOnly ? "设为公开给伙伴" : "仅个人可见"}</span></button>
-                                <button class="gb-mini-btn" data-at-act="delete" data-sec="${secKey}" data-id="${escapeHtml(it.id)}" title="移入30天回收站">${icon("x", 12)}</button>
+                                ${it.status !== "confirmed" ? `<button type="button" class="gb-mini-btn" data-at-act="confirm" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon("check", 12)}<span>没错</span></button>` : ""}
+                                <button type="button" class="gb-mini-btn" data-at-edit="${escapeHtml(it.id)}">${icon("edit", 12)}<span>修改</span></button>
+                                ${revs.length ? `<button type="button" class="gb-mini-btn" data-rev-tog="${escapeHtml(it.id)}">${icon("clock", 12)}<span>修订历史 (${revs.length})</span></button>` : ""}
+                                <button type="button" class="gb-mini-btn" data-at-act="${it.status === "archived_past" ? "restore_active" : "archive_past"}" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon(it.status === "archived_past" ? "refresh" : "clock", 12)}<span>${it.status === "archived_past" ? "恢复现在" : "归为以前"}</span></button>
+                                <button type="button" class="gb-mini-btn" data-at-act="toggle_private" data-sec="${secKey}" data-id="${escapeHtml(it.id)}">${icon(it.privateOnly ? "globe" : "lock", 12)}<span>${it.privateOnly ? "设为公开给伙伴" : "仅个人可见"}</span></button>
+                                <button type="button" class="gb-mini-btn" data-at-act="delete" data-sec="${secKey}" data-id="${escapeHtml(it.id)}" title="移入30天回收站">${icon("x", 12)}</button>
                               </div>`
                         }
                         ${
@@ -311,27 +325,24 @@ export function renderAtlasView(state) {
   `;
 }
 
-export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast }) {
+export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast = defaultShowToast, renderSidebarDOM }) {
   const host = document.getElementById("gb-stage-scroll");
   if (!host) return;
 
+  host.querySelector("#btn-mobile-sb-open")?.addEventListener("click", () => {
+    state.mobileSidebarOpen = true;
+    renderSidebarDOM?.();
+  });
+
   const callAtlasAction = async (args, { onSuccess } = {}) => {
-    try {
-      const res = await app.callServerTool({ name: "app_persona", arguments: args });
-      const sc = res?.structuredContent || {};
-      if (res?.isError || sc.ok === false) {
-        showToast("⚠️ " + (sc.message || sc.error || "画像操作失败"));
-        return false;
-      }
-      if (sc.atlas) state.atlas = sc.atlas;
-      state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
-      if (onSuccess) onSuccess(sc);
-      renderMain();
-      return true;
-    } catch (err) {
-      showToast("⚠️ " + (err?.message || "画像操作异常"));
-      return false;
-    }
+    const res = await callTool(app, "app_persona", args, { actionLabel: "画像操作", showToast });
+    if (!res.ok) return false;
+    const sc = res.data || {};
+    if (sc.atlas) state.atlas = sc.atlas;
+    state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
+    if (onSuccess) onSuccess(sc);
+    renderMain();
+    return true;
   };
 
   const runPropose = async () => {
@@ -339,11 +350,11 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast
     state.atlasError = "";
     renderMain();
     try {
-      const res = await app.callServerTool({ name: "app_persona", arguments: { action: "propose" } });
-      const sc = res?.structuredContent || {};
+      const res = await callTool(app, "app_persona", { action: "propose" }, { silent: true });
+      const sc = res.data || {};
       if (sc.atlas) state.atlas = sc.atlas;
-      if (res?.isError || sc.ok === false || sc.degraded) {
-        state.atlasError = sc.message || sc.error || "画像整理失败，未生成猜测条目";
+      if (!res.ok || sc.degraded) {
+        state.atlasError = res.error || sc.message || sc.error || "画像整理失败，未生成猜测条目";
         showToast("⚠️ " + state.atlasError);
       } else if (sc.empty) {
         state.atlasError = "";
@@ -354,9 +365,6 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, showToast
         state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
         showToast("✨ 已整理最近变化，看看准不准");
       }
-    } catch (err) {
-      state.atlasError = err?.message || "画像整理请求异常";
-      showToast("⚠️ " + state.atlasError);
     } finally {
       state.atlasLoading = false;
       renderMain();
