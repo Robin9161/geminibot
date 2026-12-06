@@ -13,11 +13,10 @@ import {
 import {
   addArtifact,
   addTopicCard,
+  appendCraftMemory,
   appendTimelineEntry,
   deleteArtifact,
   fetchUrlSummary,
-  getBeijingDate,
-  getBeijingNow,
   getCalendarMonthData,
   getDrawerIndex,
   getWorkspaceDir,
@@ -93,7 +92,9 @@ import {
 import { getBridgeConfigPath, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { applyImportedPack, sanitizeMemories } from "./lib/pack-import.mjs";
+import { createRoutineScheduler } from "./lib/routine-scheduler.mjs";
 import { createStoreManager } from "./lib/store-manager.mjs";
+import { getLocalDate, getLocalDayOfWeek, getLocalNow, isValidTimezone, setConfiguredTimezone } from "./lib/time.mjs";
 import { validateToolArgs } from "./lib/tool-schema.mjs";
 import { APP_URI, TOOLS_MANIFEST } from "./lib/tools-manifest.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
@@ -134,6 +135,7 @@ function syncRefs() {
   store = storeMgr.getStore();
   threads = storeMgr.getThreads();
   secrets = storeMgr.getSecrets();
+  setConfiguredTimezone(store?.studio?.timezone);
 }
 
 async function buildHealthReport({ forceRefreshUsage = false } = {}) {
@@ -325,54 +327,19 @@ function serializeActiveJobs() {
   return out;
 }
 
-function getRoutinePrompt(bot) {
-  const r = bot.routine || {};
-  if (r.prompt) return r.prompt;
-  if (r.kind === "morning_brief") {
-    return "现在是早间例行推送时间。请联网检索过去 24-48 小时的一手 AI 工具大模型与数码硬件资讯，严格按用户偏好规则输出完整今日《热点日报》并附带归档标签。";
-  }
-  return "现在是晚间例行问候时间。请结合最近一次记录的上下文，用 1~2 句自然轻松的话主动问候今天过得怎么样，并附一个轻巧的 `<geminibot-widget>` 快捷回复卡片（如：今天挺顺，聊两句|今天有点累，简短记两笔|先歇着改天再记）。";
-}
-
-const routineRetryAfter = new Map();
-
-function triggerRoutine(bot, { auto = false } = {}) {
-  if (activeJobs.has(bot.id)) return;
-  void runBotDmTurn({
-    store,
-    threads,
-    persistStore,
-    persistThreadFn: persistThread,
-    activeJobs,
-    getViewingThreadId: () => viewingThreadId,
-    botId: bot.id,
-    userText: getRoutinePrompt(bot),
-    effort: bot.routine?.kind === "morning_brief" ? "medium" : "low",
-    isRoutine: true,
-    isAutoRoutine: auto,
-    onReplyComplete: async (replyMsg, speaker) => {
-      if (store.studio?.feishu?.autoPushBriefs && speaker.drawerKind === "topic") {
-        const pushRes = await pushToFeishu({
-          store,
-          appSecret: secrets.feishuAppSecret,
-          title: `${getBeijingDate()} 热点与灵感早报`,
-          markdown: replyMsg.text,
-          roleName: speaker.name,
-        });
-        if (pushRes?.ok === true && speaker.routine) {
-          speaker.routine.lastBriefPushedDate = getBeijingDate();
-          await persistStore().catch(() => {});
-        }
-      }
-    },
-  }).then((okRun) => {
-    if (auto && !okRun) {
-      routineRetryAfter.set(bot.id, Date.now() + 15 * 60_000);
-    } else {
-      routineRetryAfter.delete(bot.id);
-    }
-  });
-}
+const routineScheduler = createRoutineScheduler({
+  getStore: () => store,
+  getThreads: () => threads,
+  persistStore,
+  persistThread,
+  activeJobs,
+  getViewingThreadId: () => viewingThreadId,
+  runBotDmTurnFn: runBotDmTurn,
+  pushToFeishuFn: pushToFeishu,
+  getSecrets: () => secrets,
+  getWorkspaceDirFn: getWorkspaceDir,
+  isRecoveryModeFn: () => storeMgr.isRecoveryMode(),
+});
 
 async function persistBridgeAndStore() {
   await persistBridgeConfig();
@@ -427,17 +394,7 @@ async function handleFeishuBotMenu(payload) {
 }
 
 setInterval(() => {
-  if (storeMgr.isRecoveryMode()) return;
-  if (store.studio?.vacationMode) return;
-  const { date, hhmm } = getBeijingNow();
-  const nowMs = Date.now();
-  for (const bot of store.bots) {
-    if (bot.archived) continue;
-    const r = bot.routine;
-    if (!r?.enabled || !r.time || r.lastRunDate === date) continue;
-    if (nowMs < (routineRetryAfter.get(bot.id) || 0)) continue;
-    if (hhmm >= r.time) triggerRoutine(bot, { auto: true });
-  }
+  routineScheduler.tickAutoRoutines();
 }, 30_000).unref();
 
 // Weekly Sunday auto-reflection for Living Self-Atlas & Lightweight NAS mirror scheduler
@@ -445,9 +402,10 @@ let lastNasAutoCheckMs = 0;
 let lastSundayCheckDate = "";
 setInterval(async () => {
   if (storeMgr.isRecoveryMode()) return;
-  const { date, hhmm } = getBeijingNow();
-  const bjDay = new Date(Date.now() + 8 * 3600 * 1000).getUTCDay();
-  if (!store.studio?.vacationMode && bjDay === 0 && hhmm >= "20:00" && lastSundayCheckDate !== date) {
+  const checkNowMs = Date.now();
+  const { date, hhmm } = getLocalNow(checkNowMs);
+  const localDay = getLocalDayOfWeek(checkNowMs);
+  if (!store.studio?.vacationMode && localDay === 0 && hhmm >= "20:00" && lastSundayCheckDate !== date) {
     lastSundayCheckDate = date;
     try {
       const atlas = await loadPersonaAtlas(store);
@@ -656,8 +614,22 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     threads[threadId].push(userMsg);
 
     const existingJob = activeJobs.get(threadId);
-    if (existingJob) {
-      existingJob.followupQueue.push({ text: effText, modelId: modelOverride, refs, attachments, activeCanvas });
+    if (existingJob && !existingJob.cancelled) {
+      existingJob.followupQueue ||= [];
+      existingJob.followupQueue.push({
+        text: effText,
+        userMsgId: userMsg.id,
+        modelOverride: modelOverride ?? null,
+        effort,
+        refs,
+        attachments,
+        activeCanvas,
+        isRoutine: false,
+        isAutoRoutine: false,
+        isUntrustedInput: false,
+        untrustedSource: "feishu",
+        onReplyComplete: null,
+      });
       await appendThreadMessage(threadId, userMsg);
       await persistStore();
       return ok({ ok: true, queued: true, userMsg, activeJob: serializeJob(existingJob) });
@@ -674,7 +646,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (b) { b.updatedAt = userMsg.ts; b.lastPreview = effText.slice(0, 52); }
       await appendThreadMessage(threadId, userMsg);
       await persistStore();
-      void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: threadId, userText: effText, effort, modelOverride, refs, attachments, activeCanvas });
+      void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: threadId, userText: effText, userMsgId: userMsg.id, effort, modelOverride, refs, attachments, activeCanvas });
     }
     return ok({ ok: true, userMsg, activeJob: serializeJob(activeJobs.get(threadId)) });
   }
@@ -727,7 +699,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (targetIsGroup) {
         void runGroupChatTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, groupId: targetId, userText: uMsg.text });
       } else {
-        void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: targetId, userText: uMsg.text });
+        void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: targetId, userText: uMsg.text, userMsgId: uMsg.id });
       }
       return ok({ ok: true, targetId, targetIsGroup: Boolean(targetIsGroup) });
     }
@@ -751,7 +723,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       } else {
         const b = store.bots.find((x) => x.id === threadId);
         if (b) b.agySessionId = null;
-        void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: threadId, userText: lastUser.text });
+        void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: threadId, userText: lastUser.text, userMsgId: lastUser.id });
       }
       return ok({ ok: true, activeJob: serializeJob(activeJobs.get(threadId)) });
     }
@@ -780,10 +752,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const snippet = String(text || "").split(/\n+/).find(Boolean)?.replace(/^[#>*\s]+/, "").slice(0, 32) || "此类内容";
       const prefix = feedback === "negative" ? "避雷偏好（用户点踩跳过）" : "喜好偏好（用户点赞认可）";
       const entry = `${prefix}：${snippet}`;
-      b.memories ||= [];
-      const exists = b.memories.some((x) => (typeof x === "string" ? x : x?.text) === entry);
-      if (!exists) b.memories.unshift(entry);
-      if (b.memories.length > 24) b.memories = b.memories.slice(0, 24);
+      appendCraftMemory(b, entry, { source: "feedback", limit: 40 });
       const list = threads[threadId] || [];
       const msg = list.find((x) => x.id === msgId);
       if (msg) {
@@ -908,15 +877,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const [item] = bot.pendingMemories.splice(matchIdx, 1);
       const memText = typeof item === "object" && item ? String(item.text || "").trim() : String(item || "").trim();
       if (action === "approve_memory" && memText) {
-        const exists = bot.memories.some((x) => (typeof x === "string" ? x : x?.text) === memText);
-        if (!exists) bot.memories.unshift(memText);
-        if (bot.memories.length > 40) bot.memories = bot.memories.slice(0, 40);
+        appendCraftMemory(bot, memText, { source: "approved", limit: 40 });
       }
       await persistStore();
       return ok({ ok: true, bot, memories: bot.memories, pendingMemories: bot.pendingMemories });
     }
     if (action === "update_routine") { bot.routine = data.routine; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "run_routine_now") { triggerRoutine(bot, { auto: false }); return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) }); }
+    if (action === "run_routine_now") { void routineScheduler.triggerRoutine(bot, { auto: false }); return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) }); }
     if (action === "delete") {
       stopThreadJob(activeJobs, botId);
       store.bots.splice(idx, 1);
@@ -1095,12 +1062,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const topicBot = store.bots.find((b) => !b.archived && b.drawerKind === "topic");
         const reflectBot = store.bots.find((b) => !b.archived && b.drawerKind === "reflect");
         for (const tb of [topicBot, reflectBot].filter(Boolean)) {
-          tb.memories ||= [];
-          if (!tb.memories.includes(summary)) tb.memories.unshift(summary);
-          if (tb.memories.length > 24) tb.memories = tb.memories.slice(0, 24);
+          appendCraftMemory(tb, summary, { source: "topic_metrics", limit: 40 });
         }
         await appendTimelineEntry({
-          date: getBeijingDate(),
+          date: getLocalDate(),
           domain: "board",
           roleName: "发布复盘闭环",
           headline: summary.slice(0, 46),
@@ -1144,8 +1109,27 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action !== "export_pack" && action !== "get_usage") assertWritableMode();
     store.studio ||= {};
     if (action === "update_studio") {
+      // 先校验 timezone 合法性再写入任何字段，避免非法时区导致半修改内存状态
+      let nextTimezone;
+      if (data.timezone !== undefined) {
+        const tzRaw = data.timezone === null ? "" : String(data.timezone).trim();
+        if (tzRaw && !isValidTimezone(tzRaw)) {
+          return ok({ ok: false, error: "INVALID_TIMEZONE", message: `无效的 IANA 时区：${tzRaw}` });
+        }
+        nextTimezone = tzRaw;
+      }
+
       for (const k of ["theme", "accent", "industryPreset", "vacationMode", "defaultModel"]) {
         if (data[k] !== undefined) store.studio[k] = data[k];
+      }
+      if (nextTimezone !== undefined) {
+        if (!nextTimezone) {
+          delete store.studio.timezone;
+          setConfiguredTimezone("");
+        } else {
+          store.studio.timezone = nextTimezone;
+          setConfiguredTimezone(nextTimezone);
+        }
       }
       if (data.userProfile) store.studio.userProfile = { ...(store.studio.userProfile || {}), ...data.userProfile };
       if (data.modules) store.studio.modules = { ...(store.studio.modules || {}), ...data.modules };
@@ -1169,7 +1153,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const { feishu, nasBackup, ...safeStudio } = store.studio || {};
       const payload = {
         version: 5,
-        exportedAt: getBeijingNow().date,
+        exportedAt: getLocalDate(),
         studio: safeStudio,
         sections: store.sections,
         bots: cleanBots,
@@ -1183,7 +1167,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, studio: store.studio, bots: store.bots, groups: store.groups, sections: store.sections });
     }
     if (action === "get_usage") {
-      return ok(await fetchAgyUsage());
+      return ok(await fetchAgyUsage({ force: Boolean(args.force) }));
     }
   }
 
@@ -1225,7 +1209,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "run_now") {
       const b = store.bots.find((x) => x.id === botId);
       if (!b) throw new Error("Bot not found");
-      triggerRoutine(b, { auto: false });
+      void routineScheduler.triggerRoutine(b, { auto: false });
       return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) });
     }
   }
@@ -1323,11 +1307,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (args.action === "run_missed_routines") {
       assertWritableMode();
-      const { date, hhmm } = getBeijingNow();
+      const { date, hhmm } = getLocalNow();
       const started = [];
       for (const b of store.bots) {
         if (!b.archived && b.routine?.enabled && b.routine.time && b.routine.lastRunDate !== date && hhmm >= b.routine.time) {
-          triggerRoutine(b, { auto: false });
+          void routineScheduler.triggerRoutine(b, { auto: false });
           started.push(b.name);
         }
       }

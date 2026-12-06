@@ -3,10 +3,11 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { safeCanvasDocId } from "../../canvas-store.mjs";
-import { getBeijingNow, getWorkspaceDir } from "../../drawer-store.mjs";
+import { getWorkspaceDir } from "../../drawer-store.mjs";
 import { createLogger } from "../log.mjs";
 import { dehydrateMessage } from "../preview-store.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "../storage.mjs";
+import { getLocalNow } from "../time.mjs";
 
 const log = createLogger("migration-v5-to-v6");
 
@@ -34,9 +35,8 @@ export const V5_SEED_TEXTS = {
 };
 
 function formatBackupStamp(nowMs = Date.now()) {
-  const { date, hhmm } = getBeijingNow(nowMs);
-  const sec = String(new Date(nowMs + 8 * 3600 * 1000).getUTCSeconds()).padStart(2, "0");
-  return `${date.replace(/-/g, "")}-${hhmm.replace(":", "")}${sec}`;
+  const { date, hhmm, second } = getLocalNow(nowMs);
+  return `${date.replace(/-/g, "")}-${hhmm.replace(":", "")}${second}`;
 }
 
 function shouldExcludeFromBackup(name) {
@@ -157,7 +157,7 @@ async function migrateTimelineToMonthly(stateDir) {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const s = String(item.date || "").trim();
-    const ym = /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : getBeijingNow().yearMonth;
+    const ym = /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : getLocalNow().yearMonth;
     if (!byMonth.has(ym)) byMonth.set(ym, []);
     byMonth.get(ym).push(item);
   }

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getBeijingNow, getWorkspaceDir } from "./drawer-store.mjs";
+import { getLocalNow, getWorkspaceDir } from "./drawer-store.mjs";
 import { atomicWriteJson, readJsonStrict, withFileLock } from "./lib/storage.mjs";
 
 const MAX_VERSIONS = 25;
@@ -228,7 +228,7 @@ export async function openOrCreateCanvas({
   }
 
   const now = Date.now();
-  const { date, hhmm } = getBeijingNow(now);
+  const { date, hhmm } = getLocalNow(now);
   const autoTitle =
     String(title || "").trim() ||
     String(content || "")
@@ -283,7 +283,7 @@ export async function saveCanvasDoc({ docId, title, content, label = "手动保�
     const versions = await readVersionsUnlocked(docId, workspaceDir);
 
     const now = Date.now();
-    const { date, hhmm } = getBeijingNow(now);
+    const { date, hhmm } = getLocalNow(now);
     if (typeof title === "string" && title.trim()) doc.title = title.trim();
     const nextContent = String(content ?? doc.content ?? "");
     const latestVer = versions[0];
@@ -322,7 +322,7 @@ export async function restoreCanvasVersion({ docId, versionId }) {
     if (!ver) throw new Error("Version not found");
 
     const now = Date.now();
-    const { date, hhmm } = getBeijingNow(now);
+    const { date, hhmm } = getLocalNow(now);
     doc.content = ver.content;
     doc.updatedAt = `${date} ${hhmm}`;
     doc.ts = now;

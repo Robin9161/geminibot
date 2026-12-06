@@ -1,9 +1,19 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { getLocalNow, isValidTimezone } from "./lib/time.mjs";
 
-function fmtGreeting() {
-  const h = (new Date().getUTCHours() + 8) % 24;
+function getShortcutCmd() {
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  return isMac ? "⌘K" : "Ctrl+K";
+}
+
+function fmtGreeting(state) {
+  const tz = state?.studio?.timezone;
+  const resolvedTz = tz && isValidTimezone(tz) ? tz : undefined;
+  const h = Number(getLocalNow(Date.now(), resolvedTz).hour);
   return h < 11 ? "早上好" : h < 14 ? "中午好" : h < 18 ? "下午好" : "晚上好";
 }
 
@@ -32,11 +42,11 @@ export function renderTodayView(state) {
     <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:22px;">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;">
         <div>
-          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:4px;">${fmtGreeting()}，${escapeHtml(nick)}${studio.vacationMode ? " · 休假中（定时提醒已暂停）" : ""}</div>
+          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:4px;">${fmtGreeting(state)}，${escapeHtml(nick)}${studio.vacationMode ? " · 休假中（定时提醒已暂停）" : ""}</div>
           <h1 class="gb-row-inline" style="margin:0;font-size:22px;font-weight:700;letter-spacing:-0.01em;">${icon("sun", 22)}<span>今日</span></h1>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="today-open-cmd" class="gb-btn">${icon("search", 14)}<span>搜索</span><span class="gb-kbd">⌘K</span></button>
+          <button id="today-open-cmd" class="gb-btn">${icon("search", 14)}<span>搜索</span><span class="gb-kbd">${getShortcutCmd()}</span></button>
           <button id="today-go-cal" class="gb-btn gb-btn-primary">${icon("calendar", 14)}<span>阅历${unreadTl ? ` (${unreadTl}条新记录)` : ""}</span></button>
         </div>
       </div>
@@ -156,7 +166,7 @@ export function renderTodayView(state) {
                             : `<span class="gb-badge-sm">未自评</span>`
                           : ""
                       }
-                      <span class="gb-badge-sm">共 ${escapeHtml(String(state.counts.diaries || 0))} 篇</span>
+                      <span class="gb-badge-sm">共 ${escapeHtml(String(state.counts?.diaries || 0))} 篇</span>
                     </div>
                   </div>
                   <div style="font-size:13px;font-weight:600;margin-bottom:6px;">${escapeHtml(latestDiary?.title || "暂无近期日记")}</div>
@@ -192,7 +202,7 @@ export function renderTodayView(state) {
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
                     <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("kanban", 15)}<span>${escapeHtml(mods.board?.name || "选题看板")}</span></span>
-                    <span class="gb-badge-sm">${state.counts.topicsTodo || 0} 待推进</span>
+                    <span class="gb-badge-sm">${state.counts?.topicsTodo || 0} 待推进</span>
                   </div>
                   <div style="display:flex;flex-direction:column;gap:8px;">
                     ${

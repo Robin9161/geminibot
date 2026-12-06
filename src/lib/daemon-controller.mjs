@@ -1,7 +1,7 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getBeijingDate } from "../drawer-store.mjs";
+import { getLocalDate } from "./time.mjs";
 import { createLogger, getWorkspaceDir } from "./log.mjs";
 import { CorruptFileError, readJsonStrict } from "./storage.mjs";
 import {
@@ -297,7 +297,7 @@ export async function checkAndPushMorningBrief({
   persistStoreFn = null,
   state = { lastBriefDate: null },
   secrets = {},
-  nowDateFn = getBeijingDate,
+  nowDateFn = getLocalDate,
 }) {
   if (store?.studio?.vacationMode || !store?.studio?.feishu?.autoPushBriefs) {
     return { pushed: false, reason: "disabled" };

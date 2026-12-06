@@ -1060,7 +1060,13 @@ describe("Phase 1 · 安全加固", () => {
             memoryId: pmId,
           });
           assert.equal(appRes.result.structuredContent.ok, true);
-          assert.deepEqual(appRes.result.structuredContent.memories, ["疑似被注入记忆"]);
+          const approvedMems = appRes.result.structuredContent.memories;
+          assert.equal(approvedMems.length, 1);
+          assert.equal(typeof approvedMems[0], "object");
+          assert.equal(approvedMems[0].text, "疑似被注入记忆");
+          assert.equal(approvedMems[0].status, "active");
+          assert.equal(approvedMems[0].source, "approved");
+          assert.ok(approvedMems[0].id && approvedMems[0].createdAt);
           assert.deepEqual(appRes.result.structuredContent.pendingMemories, []);
 
           // 再校验参数 schema 对 approve_memory / reject_memory 与 generate_pair_code / unbind_owner 支持

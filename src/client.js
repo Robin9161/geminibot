@@ -9,7 +9,13 @@ import { bindCalendarView, loadCalendarData, renderCalendarView } from "./view-c
 import { bindCanvasPane, renderCanvasPane } from "./view-canvas.js";
 import { bindDiyView, renderDiyView } from "./view-diy.js";
 import { bindTodayView, renderTodayView } from "./view-today.js";
+import { getLocalNow, getLocalWeekday, getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+const SHORTCUT_CMD = IS_MAC ? "⌘K" : "Ctrl+K";
+const SHORTCUT_PRIVACY = IS_MAC ? "⌘⇧H" : "Ctrl+Shift+H";
+const SHORTCUT_PASTE = IS_MAC ? "⌘V" : "Ctrl+V";
 
 const app = new App({ name: "GeminiBot Studio", version: APP_VERSION }, {});
 const ACCENT_MAP = {
@@ -43,7 +49,7 @@ const state = {
   appliedCanvasMsgIds: new Set(),
   view: "today",
   sidebarCollapsed: false,
-  calMonth: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 7),
+  calMonth: getLocalNow().yearMonth,
   calFilter: "all",
   calSubView: "calendar",
   selectedCalDate: null,
@@ -133,16 +139,20 @@ function applyStudioTheme() {
   root.style.setProperty("--accent-glow", glow);
 }
 
+function getFrontendTz() {
+  const tz = state.studio?.timezone;
+  return tz && isValidTimezone(tz) ? tz : getSystemTimezone();
+}
+
 function fmtDateKey(ts) {
   if (!ts) return "";
-  const d = new Date(ts + 8 * 3600 * 1000);
-  return `${d.toISOString().slice(0, 10)} 周${["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()]}`;
+  const { date } = getLocalNow(ts, getFrontendTz());
+  return `${date} ${getLocalWeekday(date)}`;
 }
 
 function fmtHM(ts) {
   if (!ts) return "";
-  const d = new Date(ts + 8 * 3600 * 1000);
-  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+  return getLocalNow(ts, getFrontendTz()).hhmm;
 }
 
 function isNearBottom() {
@@ -399,13 +409,13 @@ function renderSidebarDOM() {
                <div class="gb-brand">${brandMark(30)}<div style="min-width:0;"><div class="gb-brand-name">GeminiBot</div><div class="gb-brand-sub">${escapeHtml(pack.name || "内容创作")}</div></div></div>
                <div class="gb-sb-icon-row">
                  <button id="btn-health" class="gb-icon-btn" title="运行状态与检查"><span class="gb-health-dot ${healthOverall}"></span></button>
-                 <button id="btn-privacy" class="gb-icon-btn" title="隐私遮罩 (⌘⇧H)">${icon(state.privacyMode ? "eyeOff" : "eye", 15)}</button>
+                 <button id="btn-privacy" class="gb-icon-btn" title="隐私遮罩 (${SHORTCUT_PRIVACY})">${icon(state.privacyMode ? "eyeOff" : "eye", 15)}</button>
                  <button id="btn-sb-col" class="gb-icon-btn" title="收起侧栏">${icon("panelClose", 15)}</button>
                </div>
              </div>
-             <button id="btn-sb-cmd" class="gb-sb-search" title="搜索与指令 (⌘K)">
+             <button id="btn-sb-cmd" class="gb-sb-search" title="搜索与指令 (${SHORTCUT_CMD})">
                <span class="gb-sb-search-l">${icon("search", 14)}<span>搜索伙伴、内容或页面…</span></span>
-               <span class="gb-kbd">⌘K</span>
+               <span class="gb-kbd">${SHORTCUT_CMD}</span>
              </button>`
       }
     </div>
@@ -495,7 +505,7 @@ function renderSidebarDOM() {
     state.privacyMode = !state.privacyMode;
     applyStudioTheme();
     renderAll();
-    showToast(state.privacyMode ? "🔒 已开启防偷窥隐私遮罩 (⌘⇧H 恢复)" : "👁️ 已关闭隐私遮罩");
+    showToast(state.privacyMode ? `🔒 已开启防偷窥隐私遮罩 (${SHORTCUT_PRIVACY} 恢复)` : "👁️ 已关闭隐私遮罩");
   });
   host.querySelector("#btn-sb-cmd")?.addEventListener("click", () => { state.modal = { kind: "cmd", query: "" }; renderModalHost(); });
   host.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => setView(b.dataset.nav)));
@@ -1167,7 +1177,7 @@ function renderInputDOM() {
         ${state.activeCanvasDoc ? `<div style="display:flex;justify-content:space-between;align-items:center;"><span class="gb-badge-sm" style="color:var(--accent);">${icon("fileText", 12)}<span>已联动右侧画布《${escapeHtml(state.activeCanvasDoc.title)}》· 直接聊天即可改稿推右侧 Diff</span></span></div>` : ""}
         <div id="gb-ref-chips" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
         <div id="gb-att-chips" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
-        <textarea id="gb-chat-input" class="gb-textarea" rows="1" placeholder="给 ${escapeHtml(ent.name)} 发消息（支持 ⌘V 粘贴截图 / 拖入文件、@ 召唤伙伴、# 引用资料）…">${escapeHtml(state.drafts[state.activeThreadId] || "")}</textarea>
+        <textarea id="gb-chat-input" class="gb-textarea" rows="1" placeholder="给 ${escapeHtml(ent.name)} 发消息（支持 ${SHORTCUT_PASTE} 粘贴截图 / 拖入文件、@ 召唤伙伴、# 引用资料）…">${escapeHtml(state.drafts[state.activeThreadId] || "")}</textarea>
         <div class="gb-input-foot">
           <div class="gb-composer-tools">
             <button id="btn-ins-at" class="gb-tool-ghost" title="召唤其他伙伴 (@)">${icon("atSign", 13)}<span>伙伴</span></button>
@@ -1344,6 +1354,7 @@ function renderAll() {
 async function boot(initialThreadId) {
   mountShell();
   await refreshBootstrap();
+  state.calMonth = getLocalNow(Date.now(), getFrontendTz()).yearMonth;
   state.drawerIndex = (await app.callServerTool({ name: "app_drawer", arguments: { action: "index" } })).structuredContent;
   if (initialThreadId) {
     await selectThread(initialThreadId, state.groups.some((g) => g.id === initialThreadId), true);

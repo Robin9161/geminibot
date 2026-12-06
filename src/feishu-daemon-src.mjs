@@ -3,7 +3,8 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
-import { getBeijingDate, getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
+import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
+import { setConfiguredTimezone } from "./lib/time.mjs";
 import {
   DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
@@ -56,6 +57,7 @@ function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
 }
 
 function recordSyncedBaseline() {
+  setConfiguredTimezone(store.studio?.timezone);
   lastSyncedFeishu = structuredClone(store.studio?.feishu || { ...DEFAULT_FEISHU_CONFIG });
   lastSyncedNas = structuredClone(store.studio?.nasBackup || { ...DEFAULT_NAS_CONFIG });
 }

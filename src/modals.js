@@ -275,7 +275,7 @@ export function renderModal(state) {
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;">
                 <input type="checkbox" id="m-rt-on" ${d.routineEnabled ? "checked" : ""} />
-                ⏰ 启用每日自动例行任务（北京时间）
+                ⏰ 启用每日自动例行任务（按工作室配置时区）
               </label>
               <div style="display:flex;gap:6px;align-items:center;">
                 <input type="time" id="m-rt-time" class="gb-input" style="width:105px;padding:3px 7px;" value="${escapeHtml(d.routineTime)}" />
@@ -467,7 +467,7 @@ export function renderModal(state) {
               : ""
           }
           <div style="font-size:11.5px;color:var(--fg-3);line-height:1.6;">
-            💡 如果遇到登录失效或钥匙串锁定：请保持 Mac 解锁状态，或在终端运行 <code>agy usage</code> 查看；如果 Gemini 额度紧张，可在「DIY → 模型设置」开启自动切到 Claude。
+            💡 如果遇到登录失效：请在终端运行一次 <code>agy</code> 或 <code>agy usage</code> 检查并恢复登录状态；如果 Gemini 额度紧张，可在「DIY → 模型设置」开启自动切到 Claude。
           </div>
         </div>
         <div class="gb-modal-foot">

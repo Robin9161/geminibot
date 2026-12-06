@@ -1,5 +1,7 @@
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 const DATE_ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SAFE_SHORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
+const VALID_MEMORY_STATUS = new Set(["active", "inactive", "archived"]);
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_THEMES = new Set(["graphite", "paper"]);
 const VALID_DRAWER_KINDS = new Set(["none", "diary", "topic", "reflect"]);
@@ -37,7 +39,7 @@ function sanitizeStrArray(arr, limit = 32) {
 }
 
 /**
- * 清洗职能记忆列表：仅保留非空文本或白名单字段 { id, text, createdAt, expiresAt, kind }，防止原型污染与存储型 XSS。
+ * 清洗职能记忆列表：仅保留非空文本或白名单字段 { id, text, createdAt, expiresAt, kind, source, status }，防止原型污染与存储型 XSS。
  */
 export function sanitizeMemories(list, limit = 40) {
   if (!Array.isArray(list)) return [];
@@ -56,10 +58,14 @@ export function sanitizeMemories(list, limit = 40) {
     const clean = { text };
     if (Object.hasOwn(item, "id")) {
       const safeMemId = sanitizeSafeId(item.id);
-      if (safeMemId) clean.id = safeMemId.slice(0, 80);
+      if (safeMemId && SAFE_SHORT_TOKEN_RE.test(safeMemId.slice(0, 32))) {
+        clean.id = safeMemId.slice(0, 80);
+      } else if (safeMemId && !/[<>"'`]/.test(safeMemId)) {
+        clean.id = safeMemId.slice(0, 80);
+      }
     }
     if (Object.hasOwn(item, "createdAt")) {
-      if (typeof item.createdAt === "string" && item.createdAt.trim()) {
+      if (typeof item.createdAt === "string" && item.createdAt.trim() && !/[<>"'`]/.test(item.createdAt)) {
         clean.createdAt = item.createdAt.trim().slice(0, 40);
       } else if (typeof item.createdAt === "number" && Number.isFinite(item.createdAt)) {
         clean.createdAt = item.createdAt;
@@ -70,7 +76,16 @@ export function sanitizeMemories(list, limit = 40) {
       clean.expiresAt = expRaw && DATE_ISO_RE.test(expRaw) ? expRaw : null;
     }
     if (Object.hasOwn(item, "kind") && typeof item.kind === "string" && item.kind.trim()) {
-      clean.kind = item.kind.trim().slice(0, 40);
+      const kindClean = item.kind.trim().slice(0, 40);
+      if (!/[<>"'`]/.test(kindClean)) clean.kind = kindClean;
+    }
+    if (Object.hasOwn(item, "source") && typeof item.source === "string" && item.source.trim()) {
+      const srcClean = item.source.trim().slice(0, 40);
+      if (!/[<>"'`]/.test(srcClean)) clean.source = srcClean;
+    }
+    if (Object.hasOwn(item, "status") && typeof item.status === "string" && item.status.trim()) {
+      const stClean = item.status.trim().toLowerCase();
+      if (VALID_MEMORY_STATUS.has(stClean)) clean.status = stClean;
     }
     out.push(clean);
   }
