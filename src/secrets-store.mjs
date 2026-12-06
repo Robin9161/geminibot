@@ -148,3 +148,140 @@ export function saveSecrets(patch = {}, opts = {}) {
     return next;
   });
 }
+
+export const PAIRING_BUNDLE_PREFIX = "GBPAIR1.";
+export const PAIRING_BUNDLE_TTL_MS = 15 * 60_000;
+const PAIRING_SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+
+/**
+ * 使用临时口令与 AES-256-GCM 生成一次性加密配对迁移包（绝不将明文密钥写入 NAS）。
+ */
+export async function exportEncryptedPairingBundle({
+  passphrase,
+  secrets = null,
+  nasTransportHint = {},
+  feishuAppId = "",
+  clusterId = "",
+  ttlMs = PAIRING_BUNDLE_TTL_MS,
+  nowFn = Date.now,
+  secretsPath = null,
+} = {}) {
+  const pass = String(passphrase || "");
+  if (pass.length < 6) {
+    const err = new Error("配对加密口令长度不能少于 6 位");
+    err.code = "WEAK_PASSPHRASE";
+    throw err;
+  }
+  const loaded = secrets
+    ? normalizeSecrets(secrets)
+    : await loadSecrets(secretsPath ? { secretsPath } : {});
+
+  const now = nowFn();
+  const safeTtl = Math.max(60_000, Math.min(24 * 3600_000, Number(ttlMs || PAIRING_BUNDLE_TTL_MS)));
+  const expiresAt = now + safeTtl;
+  const payload = {
+    v: 1,
+    iat: now,
+    exp: expiresAt,
+    clusterId: String(clusterId || ""),
+    feishuAppId: String(feishuAppId || ""),
+    nasTransportHint: {
+      mode: nasTransportHint?.mode || "webdav",
+      webdavUrl: String(nasTransportHint?.webdavUrl || ""),
+      webdavUser: String(nasTransportHint?.webdavUser || ""),
+      webdavRemoteDir: String(nasTransportHint?.webdavRemoteDir || "/GeminiBot"),
+      allowSelfSigned: Boolean(nasTransportHint?.allowSelfSigned),
+      tlsCertFingerprint: String(nasTransportHint?.tlsCertFingerprint || ""),
+    },
+    secrets: loaded,
+  };
+
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(pass, salt, 32, PAIRING_SCRYPT_OPTS);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const plainBuf = Buffer.from(JSON.stringify(payload), "utf-8");
+  const encrypted = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const envelope = Buffer.concat([Buffer.from([1]), salt, iv, tag, encrypted]);
+
+  return {
+    ok: true,
+    bundle: `${PAIRING_BUNDLE_PREFIX}${envelope.toString("base64url")}`,
+    expiresAt,
+    expiresInSeconds: Math.max(1, Math.round(safeTtl / 1000)),
+  };
+}
+
+/**
+ * 使用临时口令解开加密配对迁移包，并将密钥安全写入本机 secrets.json。
+ */
+export async function importEncryptedPairingBundle({
+  bundle,
+  passphrase,
+  secretsPath = null,
+  execFileSyncFn = execFileSync,
+  nowFn = Date.now,
+} = {}) {
+  const rawBundle = String(bundle || "").trim();
+  const pass = String(passphrase || "");
+  if (!rawBundle.startsWith(PAIRING_BUNDLE_PREFIX)) {
+    return { ok: false, error: "INVALID_BUNDLE", message: "配对码格式无效，需以 GBPAIR1. 开头" };
+  }
+  if (!pass) {
+    return { ok: false, error: "EMPTY_PASSPHRASE", message: "请输入生成配对码时设置的口令" };
+  }
+
+  let envelope;
+  try {
+    envelope = Buffer.from(rawBundle.slice(PAIRING_BUNDLE_PREFIX.length), "base64url");
+  } catch {
+    return { ok: false, error: "INVALID_BUNDLE", message: "配对码编码损坏，请重新复制" };
+  }
+  if (envelope.length < 1 + 16 + 12 + 16 + 2 || envelope[0] !== 1) {
+    return { ok: false, error: "INVALID_BUNDLE", message: "配对码结构或版本不受支持" };
+  }
+
+  const salt = envelope.subarray(1, 17);
+  const iv = envelope.subarray(17, 29);
+  const tag = envelope.subarray(29, 45);
+  const ciphertext = envelope.subarray(45);
+
+  let payload;
+  try {
+    const key = crypto.scryptSync(pass, salt, 32, PAIRING_SCRYPT_OPTS);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf-8");
+    payload = JSON.parse(plain);
+  } catch {
+    return { ok: false, error: "DECRYPT_FAILED", message: "口令错误或配对码已被篡改，无法解密" };
+  }
+
+  if (!payload || typeof payload !== "object" || Number(payload.exp || 0) <= 0) {
+    return { ok: false, error: "INVALID_BUNDLE", message: "配对包内部载荷格式异常" };
+  }
+  if (nowFn() > Number(payload.exp)) {
+    return { ok: false, error: "BUNDLE_EXPIRED", message: "加密配对包已过期，请在旧设备上重新生成" };
+  }
+
+  const sec = normalizeSecrets(payload.secrets || {});
+  const patch = {};
+  if (sec.feishuAppSecret) patch.feishuAppSecret = sec.feishuAppSecret;
+  if (sec.nasWebdavPass) patch.nasWebdavPass = sec.nasWebdavPass;
+  if (Object.keys(patch).length > 0) {
+    await saveSecrets(patch, {
+      ...(secretsPath ? { secretsPath } : {}),
+      execFileSyncFn,
+    });
+  }
+
+  return {
+    ok: true,
+    clusterId: String(payload.clusterId || ""),
+    feishuAppId: String(payload.feishuAppId || ""),
+    nasTransportHint: payload.nasTransportHint && typeof payload.nasTransportHint === "object" ? payload.nasTransportHint : {},
+    hasFeishuSecret: Boolean(sec.feishuAppSecret),
+    hasNasPass: Boolean(sec.nasWebdavPass),
+  };
+}

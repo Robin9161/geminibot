@@ -2,12 +2,33 @@ import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getDeviceIdentityPath } from "./lib/device-identity.mjs";
 import { createLogger, getWorkspaceDir } from "./lib/log.mjs";
 import { dehydrateMessage, hydrateMessage } from "./lib/preview-store.mjs";
 import { atomicWriteText, CorruptFileError, readJsonStrict, withFileLock } from "./lib/storage.mjs";
 
 const log = createLogger("thread-store");
 const COMPACT_LINE_THRESHOLD = 500;
+const THREAD_TOMBSTONE_RETENTION_MS = 30 * 86_400_000;
+
+let cachedDevIdPath = "";
+let cachedDevIdVal = "";
+
+function resolveFastDeviceId() {
+  try {
+    const devPath = getDeviceIdentityPath();
+    if (devPath === cachedDevIdPath && cachedDevIdVal) return cachedDevIdVal;
+    if (fsSync.existsSync(devPath)) {
+      const parsed = JSON.parse(fsSync.readFileSync(devPath, "utf-8"));
+      if (parsed?.deviceId) {
+        cachedDevIdPath = devPath;
+        cachedDevIdVal = String(parsed.deviceId);
+        return cachedDevIdVal;
+      }
+    }
+  } catch {}
+  return "";
+}
 
 export function getThreadsDir(workspaceDir = getWorkspaceDir()) {
   return path.join(workspaceDir, "state", "threads");
@@ -29,8 +50,9 @@ export function safeThreadLegacyFile(threadId, workspaceDir = getWorkspaceDir())
   return path.join(getThreadsDir(workspaceDir), `${safeThreadId(threadId)}.json`);
 }
 
-function foldJsonlText(rawText, filePath) {
+export function foldJsonlText(rawText, filePath = "thread.jsonl", { nowMs = Date.now() } = {}) {
   const byId = new Map();
+  const tombstones = new Map();
   const lines = String(rawText || "").split(/\r?\n/);
   let lineCount = 0;
   let badLines = 0;
@@ -52,15 +74,37 @@ function foldJsonlText(rawText, filePath) {
     if (rec?.op === "msg" && rec.msg && typeof rec.msg === "object") {
       const m = rec.msg;
       const mid = String(m.id || "");
-      if (mid) byId.set(mid, m);
+      if (!mid) continue;
+      const tomb = tombstones.get(mid);
+      const msgUpdated = Number(m.updatedAt || m.ts || 0);
+      if (tomb && tomb.deletedAt > msgUpdated && msgUpdated > 0) {
+        continue;
+      }
+      if (tomb) tombstones.delete(mid);
+      byId.set(mid, m);
     } else if (rec?.op === "patch" && rec.id && rec.patch && typeof rec.patch === "object") {
       const mid = String(rec.id);
       const cur = byId.get(mid);
       if (cur) {
-        byId.set(mid, { ...cur, ...rec.patch });
+        const patchUpdated = Number(rec.updatedAt || rec.patch.updatedAt || 0);
+        byId.set(mid, {
+          ...cur,
+          ...rec.patch,
+          ...(patchUpdated ? { updatedAt: Math.max(Number(cur.updatedAt || 0), patchUpdated) } : {}),
+        });
       }
     } else if (rec?.op === "delete" && rec.id) {
-      byId.delete(String(rec.id));
+      const mid = String(rec.id);
+      const deletedAt = Number(rec.deletedAt || 0) || nowMs;
+      byId.delete(mid);
+      const prevTomb = tombstones.get(mid);
+      if (!prevTomb || deletedAt >= prevTomb.deletedAt) {
+        tombstones.set(mid, {
+          id: mid,
+          deletedAt,
+          ...(rec.deviceId ? { deviceId: String(rec.deviceId) } : {}),
+        });
+      }
     } else if (rec && !rec.op && rec.id) {
       byId.set(String(rec.id), rec);
     }
@@ -79,11 +123,36 @@ function foldJsonlText(rawText, filePath) {
     }
   }
 
+  const activeTombstones = [...tombstones.values()].filter(
+    (t) => nowMs - Number(t.deletedAt || 0) <= THREAD_TOMBSTONE_RETENTION_MS
+  );
+
   return {
     messages: [...byId.values()],
+    tombstones: activeTombstones,
     lineCount,
     hadBadLines: badLines > 0,
   };
+}
+
+function buildCompactJsonlLines(messages = [], tombstones = [], { nowMs = Date.now() } = {}) {
+  const lines = [];
+  for (const m of messages) {
+    lines.push(JSON.stringify({ op: "msg", msg: m }));
+  }
+  for (const t of tombstones) {
+    if (!t?.id) continue;
+    if (nowMs - Number(t.deletedAt || 0) > THREAD_TOMBSTONE_RETENTION_MS) continue;
+    lines.push(
+      JSON.stringify({
+        op: "delete",
+        id: String(t.id),
+        deletedAt: Number(t.deletedAt || nowMs),
+        ...(t.deviceId ? { deviceId: String(t.deviceId) } : {}),
+      })
+    );
+  }
+  return lines;
 }
 
 async function readFoldedThreadUnlocked(threadId, workspaceDir = getWorkspaceDir()) {
@@ -94,11 +163,11 @@ async function readFoldedThreadUnlocked(threadId, workspaceDir = getWorkspaceDir
     const raw = await fs.readFile(jsonlPath, "utf-8");
     const folded = foldJsonlText(raw, jsonlPath);
     if (folded.hadBadLines) {
-      const repairedLines = [];
+      const dehydratedMsgs = [];
       for (const m of folded.messages) {
-        const dehydrated = await dehydrateMessage(m, workspaceDir);
-        repairedLines.push(JSON.stringify({ op: "msg", msg: dehydrated }));
+        dehydratedMsgs.push(await dehydrateMessage(m, workspaceDir));
       }
+      const repairedLines = buildCompactJsonlLines(dehydratedMsgs, folded.tombstones);
       await atomicWriteText(jsonlPath, repairedLines.length ? `${repairedLines.join("\n")}\n` : "");
       log.warn("检测到对话 JSONL 部分截断坏行，已隔离原副本并原子修复重整", {
         threadId,
@@ -119,10 +188,10 @@ async function readFoldedThreadUnlocked(threadId, workspaceDir = getWorkspaceDir
       const mid = m.id ? String(m.id) : `legacy-${idx}`;
       byId.set(mid, m.id ? m : { ...m, id: mid });
     }
-    return { messages: [...byId.values()], lineCount: byId.size, hadBadLines: false };
+    return { messages: [...byId.values()], tombstones: [], lineCount: byId.size, hadBadLines: false };
   }
 
-  return { messages: [], lineCount: 0, hadBadLines: false };
+  return { messages: [], tombstones: [], lineCount: 0, hadBadLines: false };
 }
 
 async function ensureJsonlInitializedFromLegacyUnlocked(threadId, workspaceDir) {
@@ -154,26 +223,37 @@ async function maybeCompactJsonlUnlocked(jsonlPath, workspaceDir) {
   }
   if (newlineCount <= COMPACT_LINE_THRESHOLD) return false;
 
-  const { messages, lineCount, hadBadLines } = foldJsonlText(raw, jsonlPath);
+  const { messages, tombstones, lineCount, hadBadLines } = foldJsonlText(raw, jsonlPath);
   if (lineCount <= COMPACT_LINE_THRESHOLD) return false;
-  if (lineCount === messages.length && !hadBadLines) return false;
+  if (lineCount === messages.length + tombstones.length && !hadBadLines) return false;
 
-  const lines = [];
+  const dehydratedMsgs = [];
   for (const m of messages) {
-    const dehydrated = await dehydrateMessage(m, workspaceDir);
-    lines.push(JSON.stringify({ op: "msg", msg: dehydrated }));
+    dehydratedMsgs.push(await dehydrateMessage(m, workspaceDir));
   }
+  const lines = buildCompactJsonlLines(dehydratedMsgs, tombstones);
   await atomicWriteText(jsonlPath, lines.length ? lines.join("\n") + "\n" : "");
   return true;
 }
 
 /**
- * 向指定对话 JSONL 追加一条消息（带跨进程锁、base64 预览剥离与 >500 行原子压缩）。
+ * 向指定对话 JSONL 追加一条消息（带跨进程锁、设备来源元信息、base64 预览剥离与 >500 行原子压缩）。
  */
-export async function appendThreadMessage(threadId, msg, { workspaceDir = getWorkspaceDir() } = {}) {
+export async function appendThreadMessage(
+  threadId,
+  msg,
+  { workspaceDir = getWorkspaceDir(), deviceId = null, updatedAt = null } = {}
+) {
   const jsonlPath = safeThreadFile(threadId, workspaceDir);
   if (!msg || typeof msg !== "object") throw new Error("Invalid message object");
-  const normalized = msg.id ? { ...msg } : { ...msg, id: `msg-${Date.now()}-${crypto.randomUUID().slice(0, 5)}` };
+  const now = Date.now();
+  const effDev = deviceId || msg.deviceId || resolveFastDeviceId();
+  const normalized = {
+    ...msg,
+    id: msg.id || `msg-${now}-${crypto.randomUUID().slice(0, 5)}`,
+    updatedAt: Number(updatedAt ?? msg.updatedAt ?? msg.ts ?? now),
+    ...(effDev ? { deviceId: String(effDev) } : {}),
+  };
 
   return withFileLock(jsonlPath, async () => {
     await ensureJsonlInitializedFromLegacyUnlocked(threadId, workspaceDir);
@@ -188,17 +268,30 @@ export async function appendThreadMessage(threadId, msg, { workspaceDir = getWor
 /**
  * 对指定消息追加 patch 增量记录。
  */
-export async function patchThreadMessage(threadId, msgId, patch = {}, { workspaceDir = getWorkspaceDir() } = {}) {
+export async function patchThreadMessage(
+  threadId,
+  msgId,
+  patch = {},
+  { workspaceDir = getWorkspaceDir(), deviceId = null, updatedAt = null } = {}
+) {
   const jsonlPath = safeThreadFile(threadId, workspaceDir);
   if (!msgId) throw new Error("Invalid msgId");
+  const tsNow = Number(updatedAt ?? patch?.updatedAt ?? Date.now());
+  const effDev = deviceId || resolveFastDeviceId();
 
   return withFileLock(jsonlPath, async () => {
     await ensureJsonlInitializedFromLegacyUnlocked(threadId, workspaceDir);
-    const dehydratedPatch = await dehydrateMessage(patch, workspaceDir);
+    const dehydratedPatch = await dehydrateMessage({ ...patch, updatedAt: tsNow }, workspaceDir);
     await fs.mkdir(path.dirname(jsonlPath), { recursive: true });
     await fs.appendFile(
       jsonlPath,
-      `${JSON.stringify({ op: "patch", id: String(msgId), patch: dehydratedPatch })}\n`,
+      `${JSON.stringify({
+        op: "patch",
+        id: String(msgId),
+        updatedAt: tsNow,
+        ...(effDev ? { deviceId: String(effDev) } : {}),
+        patch: dehydratedPatch,
+      })}\n`,
       "utf-8"
     );
     await maybeCompactJsonlUnlocked(jsonlPath, workspaceDir);
@@ -206,16 +299,31 @@ export async function patchThreadMessage(threadId, msgId, patch = {}, { workspac
 }
 
 /**
- * 对指定消息追加 delete 删除记录。
+ * 对指定消息追加 delete 删除墓碑记录（30 天内参与多设备同步合并）。
  */
-export async function deleteThreadMessage(threadId, msgId, { workspaceDir = getWorkspaceDir() } = {}) {
+export async function deleteThreadMessage(
+  threadId,
+  msgId,
+  { workspaceDir = getWorkspaceDir(), deviceId = null, deletedAt = null } = {}
+) {
   const jsonlPath = safeThreadFile(threadId, workspaceDir);
   if (!msgId) return;
+  const tsDel = Number(deletedAt ?? Date.now());
+  const effDev = deviceId || resolveFastDeviceId();
 
   return withFileLock(jsonlPath, async () => {
     await ensureJsonlInitializedFromLegacyUnlocked(threadId, workspaceDir);
     if (!fsSync.existsSync(jsonlPath)) return;
-    await fs.appendFile(jsonlPath, `${JSON.stringify({ op: "delete", id: String(msgId) })}\n`, "utf-8");
+    await fs.appendFile(
+      jsonlPath,
+      `${JSON.stringify({
+        op: "delete",
+        id: String(msgId),
+        deletedAt: tsDel,
+        ...(effDev ? { deviceId: String(effDev) } : {}),
+      })}\n`,
+      "utf-8"
+    );
     await maybeCompactJsonlUnlocked(jsonlPath, workspaceDir);
   });
 }
@@ -223,9 +331,10 @@ export async function deleteThreadMessage(threadId, msgId, { workspaceDir = getW
 /**
  * 按 id 归并保存消息列表（合并/追加而非盲目覆盖其他进程并发新增的消息）。
  */
-export async function saveThread(threadId, messages = [], { workspaceDir = getWorkspaceDir() } = {}) {
+export async function saveThread(threadId, messages = [], { workspaceDir = getWorkspaceDir(), deviceId = null } = {}) {
   const jsonlPath = safeThreadFile(threadId, workspaceDir);
   const incoming = Array.isArray(messages) ? messages : [];
+  const effDev = deviceId || resolveFastDeviceId();
 
   return withFileLock(jsonlPath, async () => {
     await ensureJsonlInitializedFromLegacyUnlocked(threadId, workspaceDir);
@@ -235,11 +344,23 @@ export async function saveThread(threadId, messages = [], { workspaceDir = getWo
     const toAppend = [];
     for (const rawMsg of incoming) {
       if (!rawMsg || typeof rawMsg !== "object") continue;
-      const withId = rawMsg.id ? rawMsg : { ...rawMsg, id: `msg-${Date.now()}-${crypto.randomUUID().slice(0, 5)}` };
+      const now = Date.now();
+      const withId = {
+        ...rawMsg,
+        id: rawMsg.id || `msg-${now}-${crypto.randomUUID().slice(0, 5)}`,
+        updatedAt: Number(rawMsg.updatedAt ?? rawMsg.ts ?? now),
+        ...(rawMsg.deviceId || effDev ? { deviceId: String(rawMsg.deviceId || effDev) } : {}),
+      };
       const dehydrated = await dehydrateMessage(withId, workspaceDir);
       const mid = String(dehydrated.id);
       const existing = diskById.get(mid);
-      if (!existing || JSON.stringify(existing) !== JSON.stringify(dehydrated)) {
+      const eqWithoutUpdated = (a, b) => {
+        if (!a || !b) return false;
+        const { updatedAt: _ua, ...ra } = a;
+        const { updatedAt: _ub, ...rb } = b;
+        return JSON.stringify(ra) === JSON.stringify(rb);
+      };
+      if (!existing || !eqWithoutUpdated(existing, dehydrated)) {
         toAppend.push(JSON.stringify({ op: "msg", msg: dehydrated }));
         diskById.set(mid, dehydrated);
       }

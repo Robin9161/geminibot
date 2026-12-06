@@ -1,0 +1,464 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fsSync from "node:fs";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { searchWorkspaceDocs } from "../src/drawer-store.mjs";
+import { loadOrCreateDeviceIdentity } from "../src/lib/device-identity.mjs";
+import { closeIndexDb } from "../src/lib/index-db.mjs";
+import { createStoreManager } from "../src/lib/store-manager.mjs";
+import {
+  ensureAttachmentMaterialized,
+  listConflictFiles,
+  pushDirtyFiles,
+  recordSoftDelete,
+  resolveConflictFile,
+  runBidirectionalSync,
+} from "../src/lib/sync-engine.mjs";
+import {
+  computeNormalizedSha1,
+  isWindowsUnsafeOrNoisePath,
+  mergeThreadJsonl,
+  normalizeSyncRelPath,
+} from "../src/lib/sync-merge.mjs";
+import { createMountDirBackend, createWebDavBackend } from "../src/lib/webdav-client.mjs";
+import { collectSyncFiles } from "../src/nas-sync.mjs";
+import { appendThreadMessage, deleteThreadMessage, readThread } from "../src/thread-store.mjs";
+import { createTmpWorkspace } from "./helpers/tmp-workspace.mjs";
+
+function xmlEscape(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/**
+ * 基于真实目录的内置 Mock WebDAV HTTP 服务器，支持 PROPFIND(infinity & 1)/MKCOL/GET/HEAD/PUT(If-Match/If-None-Match)/DELETE。
+ */
+async function startFsWebdavServer(rootDir, { rejectConditionalWith501 = false, disableInfinity = false } = {}) {
+  await fs.mkdir(rootDir, { recursive: true });
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const rawPath = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+      const relClean = rawPath.replace(/\/+$/, "");
+      const targetAbs = path.resolve(rootDir, ...relClean.split("/").filter(Boolean));
+      const rootAbs = path.resolve(rootDir);
+      if (targetAbs !== rootAbs && !targetAbs.startsWith(rootAbs + path.sep)) {
+        res.statusCode = 403;
+        res.end("Forbidden");
+        return;
+      }
+
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const reqBuf = Buffer.concat(chunks);
+
+      const computeEtag = async (fp, st) => {
+        if (!st || !st.isFile()) return "";
+        const buf = await fs.readFile(fp);
+        return `"${crypto.createHash("sha1").update(buf).digest("hex")}"`;
+      };
+
+      if (req.method === "MKCOL") {
+        await fs.mkdir(targetAbs, { recursive: true });
+        res.statusCode = 201;
+        res.end();
+        return;
+      }
+
+      if (req.method === "HEAD") {
+        const st = await fs.stat(targetAbs).catch(() => null);
+        if (!st || !st.isFile()) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Length", String(st.size));
+        res.setHeader("ETag", await computeEtag(targetAbs, st));
+        res.setHeader("Last-Modified", st.mtime.toUTCString());
+        res.end();
+        return;
+      }
+
+      if (req.method === "GET") {
+        const st = await fs.stat(targetAbs).catch(() => null);
+        if (!st || !st.isFile()) {
+          res.statusCode = 404;
+          res.end("Not Found");
+          return;
+        }
+        const buf = await fs.readFile(targetAbs);
+        res.statusCode = 200;
+        res.setHeader("ETag", `"${crypto.createHash("sha1").update(buf).digest("hex")}"`);
+        res.setHeader("Last-Modified", st.mtime.toUTCString());
+        res.end(buf);
+        return;
+      }
+
+      if (req.method === "PUT") {
+        const ifMatch = req.headers["if-match"];
+        const ifNoneMatch = req.headers["if-none-match"];
+        if (rejectConditionalWith501 && (ifMatch || ifNoneMatch)) {
+          res.statusCode = 501;
+          res.end("Not Implemented");
+          return;
+        }
+        const st = await fs.stat(targetAbs).catch(() => null);
+        if (ifNoneMatch === "*" && st && st.isFile()) {
+          res.statusCode = 412;
+          res.end("Precondition Failed");
+          return;
+        }
+        if (ifMatch) {
+          if (!st || !st.isFile()) {
+            res.statusCode = 412;
+            res.end("Precondition Failed");
+            return;
+          }
+          const curEtag = await computeEtag(targetAbs, st);
+          if (curEtag !== String(ifMatch).trim()) {
+            res.statusCode = 412;
+            res.end("Precondition Failed");
+            return;
+          }
+        }
+        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+        await fs.writeFile(targetAbs, reqBuf);
+        const newEtag = `"${crypto.createHash("sha1").update(reqBuf).digest("hex")}"`;
+        res.statusCode = st ? 204 : 201;
+        res.setHeader("ETag", newEtag);
+        res.end();
+        return;
+      }
+
+      if (req.method === "DELETE") {
+        await fs.rm(targetAbs, { recursive: true, force: true });
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+
+      if (req.method === "PROPFIND") {
+        const depth = String(req.headers.depth || "infinity").toLowerCase();
+        if (disableInfinity && depth === "infinity") {
+          res.statusCode = 403;
+          res.end("Depth infinity disabled");
+          return;
+        }
+        const st = await fs.stat(targetAbs).catch(() => null);
+        if (!st) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+
+        const collected = [];
+        const addEntry = async (absP, urlP, statObj) => {
+          const isDir = statObj.isDirectory();
+          const href = "/" + urlP.split("/").filter(Boolean).map(encodeURIComponent).join("/") + (isDir ? "/" : "");
+          const etag = isDir ? "" : await computeEtag(absP, statObj);
+          collected.push({ href, isDir, size: isDir ? 0 : statObj.size, etag, mtime: statObj.mtime.toUTCString() });
+        };
+
+        await addEntry(targetAbs, relClean, st);
+        if (st.isDirectory() && depth !== "0") {
+          const walk = async (curAbs, curUrlRel, curDepth) => {
+            const ents = await fs.readdir(curAbs, { withFileTypes: true }).catch(() => []);
+            for (const e of ents) {
+              const childAbs = path.join(curAbs, e.name);
+              const childRel = curUrlRel ? `${curUrlRel}/${e.name}` : e.name;
+              const childSt = await fs.stat(childAbs).catch(() => null);
+              if (!childSt) continue;
+              await addEntry(childAbs, childRel, childSt);
+              if (childSt.isDirectory() && depth === "infinity" && curDepth < 12) {
+                await walk(childAbs, childRel, curDepth + 1);
+              }
+            }
+          };
+          await walk(targetAbs, relClean, 1);
+        }
+
+        const xml = `<?xml version="1.0" encoding="utf-8"?>\n<d:multistatus xmlns:d="DAV:">\n${collected
+          .map(
+            (c) => `<d:response>
+  <d:href>${xmlEscape(c.href)}</d:href>
+  <d:propstat><d:prop>
+    ${c.isDir ? "<d:resourcetype><d:collection/></d:resourcetype>" : `<d:resourcetype/><d:getcontentlength>${c.size}</d:getcontentlength><d:getetag>${xmlEscape(c.etag)}</d:getetag>`}
+    <d:getlastmodified>${xmlEscape(c.mtime)}</d:getlastmodified>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+</d:response>`
+          )
+          .join("\n")}\n</d:multistatus>`;
+        res.statusCode = 207;
+        res.setHeader("Content-Type", "application/xml; charset=utf-8");
+        res.end(xml);
+        return;
+      }
+
+      res.statusCode = 405;
+      res.end();
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err?.message || err));
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+describe("Phase 10B · 绿联 NAS 异构双向无损同步（MountDir ↔ WebDAV）", () => {
+  it("1. collectSyncFiles 与 bidirectional sync 完整覆盖 digests/ 与 reviews/decisions/", async () => {
+    const ws = await createTmpWorkspace();
+    const nasRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gb-nas-dir-"));
+    try {
+      await fs.mkdir(path.join(ws.dir, "digests", "weekly"), { recursive: true });
+      await fs.mkdir(path.join(ws.dir, "reviews", "decisions"), { recursive: true });
+      await fs.writeFile(path.join(ws.dir, "digests", "weekly", "2026-W49.md"), "# 周报\n重点复盘\n", "utf-8");
+      await fs.writeFile(
+        path.join(ws.dir, "reviews", "decisions", "dec-1.md"),
+        "---\nid: dec-1\ntitle: 测试决策\nstatus: open\n---\n内容\n",
+        "utf-8"
+      );
+
+      const collected = await collectSyncFiles({ workspaceDir: ws.dir });
+      assert.ok(collected.some((f) => f.relPath === "digests/weekly/2026-W49.md"));
+      assert.ok(collected.some((f) => f.relPath === "reviews/decisions/dec-1.md"));
+
+      const mgr = createStoreManager();
+      await mgr.loadStore();
+      const dev = await loadOrCreateDeviceIdentity();
+      const backend = createMountDirBackend(nasRoot);
+      const res = await runBidirectionalSync({ workspaceDir: ws.dir, backend, deviceIdentity: dev, storeMgr: mgr });
+      assert.equal(res.ok, true);
+      assert.equal(fsSync.existsSync(path.join(nasRoot, "digests", "weekly", "2026-W49.md")), true);
+      assert.equal(fsSync.existsSync(path.join(nasRoot, "reviews", "decisions", "dec-1.md")), true);
+    } finally {
+      await fs.rm(nasRoot, { recursive: true, force: true });
+      await ws.cleanup();
+    }
+  });
+
+  it("2. 真实异构互通：Win(MountDirBackend Z:\\GeminiBot) ↔ 共享 NAS ↔ Mac(WebDavBackend)，JSONL 并发无损合并与删除墓碑", async () => {
+    const nasSharedDir = await fs.mkdtemp(path.join(os.tmpdir(), "gb-shared-nas-"));
+    const srv = await startFsWebdavServer(nasSharedDir, { disableInfinity: true });
+
+    const wsWin = await createTmpWorkspace();
+    const wsMacDir = await fs.mkdtemp(path.join(os.tmpdir(), "gb-mac-ws-"));
+    const devMacFile = path.join(wsMacDir, ".dev-mac.json");
+    try {
+      // Win 初始化集群与首轮同步
+      const mgrWin = createStoreManager();
+      await mgrWin.loadStore();
+      const winDev = await loadOrCreateDeviceIdentity();
+      const winBackend = createMountDirBackend(path.join(nasSharedDir, "GeminiBot"));
+      const t0 = Date.now() - 10_000;
+
+      await appendThreadMessage(
+        "bot-diary",
+        { id: "m-base", sender: "user", text: "共同起点消息", ts: t0 },
+        { workspaceDir: wsWin.dir, deviceId: winDev.deviceId, updatedAt: t0 }
+      );
+      await appendThreadMessage(
+        "bot-diary",
+        { id: "m-del", sender: "user", text: "待删旧消息", ts: t0 + 100 },
+        { workspaceDir: wsWin.dir, deviceId: winDev.deviceId, updatedAt: t0 + 100 }
+      );
+
+      const s1 = await runBidirectionalSync({ workspaceDir: wsWin.dir, backend: winBackend, deviceIdentity: winDev, storeMgr: mgrWin });
+      assert.equal(s1.ok, true);
+
+      // Mac 通过 WebDAV 外网接入同一共享 NAS
+      const macBackend = createWebDavBackend({
+        webdavUrl: srv.baseUrl,
+        webdavRemoteDir: "/GeminiBot",
+      });
+      const macDev = await loadOrCreateDeviceIdentity({ filePath: devMacFile });
+      const s2 = await runBidirectionalSync({ workspaceDir: wsMacDir, backend: macBackend, deviceIdentity: macDev });
+      assert.equal(s2.ok, true);
+
+      const macInitMsgs = await readThread("bot-diary", { workspaceDir: wsMacDir, limit: 0 });
+      assert.ok(macInitMsgs.messages.some((m) => m.id === "m-base"));
+
+      // 断网离线并发写入：Win 写 m-win-1 且删除 m-del；Mac 写 m-mac-1 且新增一篇日记
+      await appendThreadMessage(
+        "bot-diary",
+        { id: "m-win-1", sender: "user", text: "家里Win离线新增消息", ts: t0 + 1000 },
+        { workspaceDir: wsWin.dir, deviceId: winDev.deviceId, updatedAt: t0 + 1000 }
+      );
+      await deleteThreadMessage("bot-diary", "m-del", {
+        workspaceDir: wsWin.dir,
+        deviceId: winDev.deviceId,
+        deletedAt: t0 + 1500,
+      });
+
+      await appendThreadMessage(
+        "bot-diary",
+        { id: "m-mac-1", sender: "bot", text: "外网Mac离线新增回复", ts: t0 + 1100 },
+        { workspaceDir: wsMacDir, deviceId: macDev.deviceId, updatedAt: t0 + 1100 }
+      );
+      await fs.mkdir(path.join(wsMacDir, "diaries", "entries"), { recursive: true });
+      await fs.writeFile(
+        path.join(wsMacDir, "diaries", "entries", "2026-12-06.md"),
+        "---\ndate: 2026-12-06\ntags: [同步验证]\nmood: 5\nprivate: false\n---\n\n# 异构同步记录\n\n外网 Mac 写下的独家内容_MAC_SYNC_KEYWORD。\n",
+        "utf-8"
+      );
+
+      // Mac 先同步推送 -> Win 同步合并 -> Mac 再拉回最终一致
+      const s3 = await runBidirectionalSync({ workspaceDir: wsMacDir, backend: macBackend, deviceIdentity: macDev });
+      assert.equal(s3.ok, true);
+      const s4 = await runBidirectionalSync({ workspaceDir: wsWin.dir, backend: winBackend, deviceIdentity: winDev, storeMgr: mgrWin });
+      assert.equal(s4.ok, true);
+      assert.ok(s4.merged >= 1);
+      const s5 = await runBidirectionalSync({ workspaceDir: wsMacDir, backend: macBackend, deviceIdentity: macDev });
+      assert.equal(s5.ok, true);
+
+      const finalWinMsgs = (await readThread("bot-diary", { workspaceDir: wsWin.dir, limit: 0 })).messages.map((m) => m.id);
+      const finalMacMsgs = (await readThread("bot-diary", { workspaceDir: wsMacDir, limit: 0 })).messages.map((m) => m.id);
+      assert.deepEqual(finalWinMsgs, finalMacMsgs);
+      assert.ok(finalWinMsgs.includes("m-base"));
+      assert.ok(finalWinMsgs.includes("m-win-1"));
+      assert.ok(finalWinMsgs.includes("m-mac-1"));
+      assert.equal(finalWinMsgs.includes("m-del"), false, "删除墓碑必须阻止已删消息复活");
+
+      // Win 的 SQLite FTS5 在同步拉取后立即能搜到 Mac 新建的日记
+      const hits = await searchWorkspaceDocs("MAC_SYNC_KEYWORD", { workspaceDir: wsWin.dir });
+      assert.ok(hits.some((h) => h.relPath === "diaries/entries/2026-12-06.md"));
+
+      // 验证 JSONL 合并纯函数顺序确定性 + 超过 30 天陈旧墓碑自动裁剪
+      const t1 = `${JSON.stringify({ op: "msg", msg: { id: "a", ts: 10, deviceId: "d1", text: "1" } })}\n`;
+      const t2 = `${JSON.stringify({ op: "msg", msg: { id: "b", ts: 10, deviceId: "d2", text: "2" } })}\n`;
+      assert.equal(mergeThreadJsonl(t1, t2), mergeThreadJsonl(t2, t1));
+
+      const staleNow = 1_800_000_000_000;
+      const staleTomb = `${JSON.stringify({ op: "delete", id: "old-msg", deletedAt: staleNow - 31 * 86_400_000 })}\n`;
+      const freshTomb = `${JSON.stringify({ op: "delete", id: "fresh-msg", deletedAt: staleNow - 2 * 86_400_000 })}\n`;
+      const mergedPruned = mergeThreadJsonl(staleTomb, freshTomb, { nowMs: staleNow });
+      assert.equal(mergedPruned.includes("old-msg"), false);
+      assert.equal(mergedPruned.includes("fresh-msg"), true);
+    } finally {
+      closeIndexDb(wsMacDir);
+      await srv.close();
+      await fs.rm(nasSharedDir, { recursive: true, force: true });
+      await fs.rm(wsMacDir, { recursive: true, force: true });
+      await wsWin.cleanup();
+    }
+  });
+
+  it("3. MD 同篇并发编辑保留 .conflict-* 副本零丢字、无 If-Match 501 降级预检、大附件懒加载与 NFD/NFC 归一化", async () => {
+    const nasDir = await fs.mkdtemp(path.join(os.tmpdir(), "gb-nas-conf-"));
+    // 专门打开 rejectConditionalWith501 验证不支持 If-Match 的服务器降级逻辑！
+    const srv = await startFsWebdavServer(nasDir, { rejectConditionalWith501: true });
+    const wsA = await createTmpWorkspace();
+    const wsB = await fs.mkdtemp(path.join(os.tmpdir(), "gb-ws-b-"));
+    try {
+      const beA = createWebDavBackend({ webdavUrl: srv.baseUrl, webdavRemoteDir: "/GeminiBot" });
+      const beB = createWebDavBackend({ webdavUrl: srv.baseUrl, webdavRemoteDir: "/GeminiBot" });
+      const devA = await loadOrCreateDeviceIdentity();
+      const devB = { deviceId: "dev-mac-b", name: "外出Mac" };
+
+      await fs.mkdir(path.join(wsA.dir, "diaries", "entries"), { recursive: true });
+      await fs.writeFile(path.join(wsA.dir, "diaries", "entries", "note.md"), "# 初始标题\n第一版\n", "utf-8");
+
+      // 大附件（超过阈值 2048 B）
+      await fs.mkdir(path.join(wsA.dir, "attachments", "2026-12"), { recursive: true });
+      const bigBuf = Buffer.alloc(4096, 0x42);
+      await fs.writeFile(path.join(wsA.dir, "attachments", "2026-12", "big-photo.png"), bigBuf);
+
+      const mgrA = createStoreManager();
+      await mgrA.loadStore();
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA });
+
+      // B 仅按阈值 2048 同步：大附件应走懒加载而非立即落盘
+      const resBInit = await runBidirectionalSync({
+        workspaceDir: wsB,
+        backend: beB,
+        deviceIdentity: devB,
+        localDeviceState: { syncState: { lazyAttachmentThresholdBytes: 2048 } },
+      });
+      assert.equal(resBInit.lazyAttachmentsCount, 1);
+      assert.equal(fsSync.existsSync(path.join(wsB, "attachments", "2026-12", "big-photo.png")), false);
+
+      // 按需点开下载大附件
+      const mat = await ensureAttachmentMaterialized({
+        workspaceDir: wsB,
+        backend: beB,
+        relPath: "attachments/2026-12/big-photo.png",
+      });
+      assert.equal(mat.ok, true);
+      assert.equal(mat.downloaded, true);
+      assert.equal(fsSync.readFileSync(path.join(wsB, "attachments", "2026-12", "big-photo.png")).length, 4096);
+
+      // A 与 B 同时改同一篇 MD
+      await fs.writeFile(path.join(wsA.dir, "diaries", "entries", "note.md"), "# 标题\nA 的修改版本\n", "utf-8");
+      await fs.writeFile(path.join(wsB, "diaries", "entries", "note.md"), "# 标题\nB 的修改版本\n", "utf-8");
+
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA });
+      const resBConf = await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB });
+      assert.equal(resBConf.conflicts.length, 1);
+
+      const foundConflicts = await listConflictFiles(wsB);
+      assert.equal(foundConflicts.length, 1);
+      assert.ok(foundConflicts[0].conflictRelPath.includes(".conflict-外出Mac-"));
+      assert.equal(
+        await fs.readFile(path.join(wsB, "diaries", "entries", "note.md"), "utf-8"),
+        "# 标题\nA 的修改版本\n"
+      );
+
+      // keep_both 将冲突稿保存为独立归档且清掉 .conflict-*
+      const resolved = await resolveConflictFile({
+        workspaceDir: wsB,
+        conflictRelPath: foundConflicts[0].conflictRelPath,
+        resolution: "keep_both",
+      });
+      assert.equal(resolved.ok, true);
+      assert.equal((await listConflictFiles(wsB)).length, 0);
+      assert.equal(
+        await fs.readFile(path.join(wsB, ...resolved.resolvedRelPath.split("/")), "utf-8"),
+        "# 标题\nB 的修改版本\n"
+      );
+
+      // 集群 ID 不匹配防串库校验
+      const alienBackend = createMountDirBackend(path.join(nasDir, "AlienCluster"));
+      await alienBackend.putBuffer("sync/cluster.json", Buffer.from(JSON.stringify({ clusterId: "other-cluster-999" })));
+      const mismatch = await runBidirectionalSync({ workspaceDir: wsA.dir, backend: alienBackend, deviceIdentity: devA, storeMgr: mgrA });
+      assert.equal(mismatch.ok, false);
+      assert.equal(mismatch.error, "CLUSTER_MISMATCH");
+
+      // Win/Mac 路径 NFC 与 CRLF/LF 归一化及脏推送
+      const nfd = "diaries/entries/Cafe\u0301.md";
+      assert.equal(normalizeSyncRelPath(nfd), "diaries/entries/Caf\u00e9.md");
+      assert.equal(isWindowsUnsafeOrNoisePath("diaries/bad:file?.md"), true);
+      assert.equal(isWindowsUnsafeOrNoisePath("diaries/.DS_Store"), true);
+      assert.equal(
+        computeNormalizedSha1(Buffer.from("a\r\nb\r\n"), "x.md"),
+        computeNormalizedSha1(Buffer.from("a\nb\n"), "x.md")
+      );
+
+      // 显式软删除传播
+      await fs.writeFile(path.join(wsA.dir, "diaries", "entries", "to-delete.md"), "temp\n", "utf-8");
+      await pushDirtyFiles({ workspaceDir: wsA.dir, backend: beA, relPaths: ["diaries/entries/to-delete.md"], deviceIdentity: devA });
+      await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB });
+      assert.equal(fsSync.existsSync(path.join(wsB, "diaries", "entries", "to-delete.md")), true);
+
+      await recordSoftDelete({ workspaceDir: wsA.dir, relPath: "diaries/entries/to-delete.md", deviceId: devA.deviceId });
+      await fs.unlink(path.join(wsA.dir, "diaries", "entries", "to-delete.md"));
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA });
+      await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB });
+      assert.equal(fsSync.existsSync(path.join(wsB, "diaries", "entries", "to-delete.md")), false);
+    } finally {
+      closeIndexDb(wsB);
+      await srv.close();
+      await fs.rm(nasDir, { recursive: true, force: true });
+      await fs.rm(wsB, { recursive: true, force: true });
+      await wsA.cleanup();
+    }
+  });
+});
