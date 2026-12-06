@@ -4,6 +4,29 @@
 
 ---
 
+## [6.1.0] - 2026-12-06
+
+### 多设备异构 NAS 双向无损同步（Multi-Device Sync & Cluster）
+- **异构接入无损互通（`src/lib/webdav-client.mjs` & `src/lib/local-device-store.mjs`）**：同一集群支持室内 Windows 挂载盘（`MountDirBackend`，如 `Z:\GeminiBot`）与外出 Mac WebDAV（`WebDavBackend`）访问同一绿联 NAS 根目录；每台设备的连接地址、账号、挂载路径与飞书角色仅存于本机 `local-device.json` 与设备 `device.json`，双向同步自动剥离并严禁覆盖其它机器配置。
+- **结构化合并与防冲突机制（`src/lib/sync-merge.mjs` & `src/lib/sync-engine.mjs`）**：
+  - `store.json` 支持字段级三方合并（`bots`/`groups`/`sections` + 软删除墓碑）；`threads/*.jsonl` 按消息 `id` 并集时间归并并增量截断同步。
+  - 双侧同时修改的 Markdown 与 Canvas 文本自动保留 `.conflict-<设备>-<时间戳>` 副本并弹出三按钮冲突处理（保留远端主本 / 用本地覆盖 / 两者保留归档）。
+  - 新增 `cluster.json` 集群防串库拦截（支持用户确认 `force_join_cluster`）、大附件内容寻址去重（`sync/blobs/`）与按阈值惰性按需拉取（`materialize_attachment`）。
+- **AES-256-GCM 加密配对迁移包（`src/secrets-store.mjs`）**：通过 `export_pairing_bundle` / `import_pairing_bundle` 生成 15 分钟有效 `GBPAIR1.` 一次性密文迁移包，新设备粘贴即可同步 NAS/飞书凭据与集群连接参数，明文密码永不落盘 NAS。
+
+### 单飞书机器人 `@设备` 派单与主控无缝容灾（Single-Bot Feishu Dispatch）
+- **90 秒唯一飞书主控租约与故障转移（`src/lib/cluster-lease.mjs` & `src/lib/cluster-runtime.mjs`）**：全集群维护 `25s` 设备心跳与 `90s` 唯一飞书 WebSocket 主控租约；主控离线超时 > 90s 时由有飞书密钥的备援/首选设备自动接管并推送主控切换通知（无密钥节点自动收敛为 `worker` 禁止夺权）；同机 `server` 与 `feishu-daemon` 通过 `canRunClusterTasksFn` 互斥并在失租时主动停桥。
+- **`@设备名 任务` 定向派单与离线双按钮卡片（`src/lib/device-dispatch.mjs` & `src/feishu-bridge.mjs`）**：
+  - 支持 `@device`、`@alias`（大小写不敏感）、`@device @bot` 与 `@bot @device` 组合及 `/设备` 面板指令。
+  - 在线目标设备通过共享 NAS `sync/dispatch/inbox/` 认领执行，支持直发 REST（含 `uuid` 幂等去重）或无凭据节点写 `outbox/` 由主控代发，回复底栏统一标注 `📍 设备名 · 模型`；设备上下文同步注入 `runner.mjs` Prompt 与消息元数据（`deviceId`/`deviceName`）。
+  - 目标设备离线时立即回复 **「📥 入队等上线执行 / ⚡ 改由当前主控代办」** 卡片，支持 `CAS` 防双击并在上线后自动升格执单或立即由在线主控以 `📍 主控（代办 设备名）` 落款代办。
+
+### MCP 工具、并发锁、额度分桶与桌面 UI（Tools & UI）
+- **新增第 24 个 MCP 工具 `app_devices`**（`list` / `rename` / `set_feishu_role` / `takeover_feishu_host` / `revoke` / `export_pairing_bundle` / `import_pairing_bundle`），同步扩展 `app_nas_backup`（`syncMode` / `list_conflicts` / `resolve_conflict` / `materialize_attachment` / `force_join_cluster`）与 `app_chat_send`（跨设备运行锁 `REMOTE_DEVICE_BUSY` 及 `forceOverride` 强行接管）。
+- **额度按设备分桶与工作台界面升级**：`src/lib/quota-core.mjs` 新增 `dailyDeviceUsage` / `byDevice`；侧边栏新增集群在线/主控/冲突状态药丸按钮，DIY →「NAS 与多设备」支持双向配置、冲突解决、设备角色/吊销与配对包导入导出；新增 `test/phase10-*.test.mjs` 完整自动化测试套件。
+
+---
+
 ## [6.0.0] - 2026-12-06
 
 ### 安全与隐私边界（Security & Privacy）

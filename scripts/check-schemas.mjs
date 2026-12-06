@@ -7,7 +7,7 @@ import { TOOLS_MANIFEST } from "../src/lib/tools-manifest.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 
-const EXPECTED_TOOL_COUNT = 23;
+const EXPECTED_TOOL_COUNT = 24;
 const errors = [];
 
 const manifestNames = TOOLS_MANIFEST.map((t) => t.name);

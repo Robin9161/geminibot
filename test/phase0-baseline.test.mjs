@@ -41,7 +41,7 @@ describe("Phase 0 · 工程基线", () => {
   it("版本号在 package.json、plugin.json 与 src/lib/version.mjs 保持完全一致", async () => {
     const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "package.json"), "utf-8"));
     const plugin = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf-8"));
-    assert.equal(APP_VERSION, "6.0.0");
+    assert.equal(APP_VERSION, "6.1.0");
     assert.equal(pkg.version, APP_VERSION);
     assert.equal(plugin.version, APP_VERSION);
     assert.equal(pkg.engines?.node, ">=22.5.0");
@@ -171,9 +171,9 @@ describe("Phase 0 · 工程基线", () => {
     }
   });
 
-  it("tool-schema.mjs 覆盖全部 23 个工具的合法入参与非法/缺参反例", () => {
-    assert.equal(TOOLS_MANIFEST.length, 23);
-    assert.equal(Object.keys(TOOL_SCHEMAS).length, 23);
+  it("tool-schema.mjs 覆盖全部 24 个工具的合法入参与非法/缺参反例", () => {
+    assert.equal(TOOLS_MANIFEST.length, 24);
+    assert.equal(Object.keys(TOOL_SCHEMAS).length, 24);
 
     const unknownRes = validateToolArgs("non_existent_tool", {});
     assert.equal(unknownRes.ok, false);
@@ -343,12 +343,34 @@ describe("Phase 0 · 工程基线", () => {
       },
       {
         name: "app_nas_backup",
-        valid: [{ action: "sync_now" }, { action: "save", data: { enabled: false } }],
-        invalid: [{ action: "delete_all" }],
+        valid: [
+          { action: "sync_now" },
+          { action: "save", data: { enabled: false } },
+          { action: "list_conflicts" },
+          { action: "resolve_conflict", conflictRelPath: "threads/t1.json", resolution: "keep_remote" },
+          { action: "materialize_attachment", relPath: "sync/blobs/abc.bin" },
+          { action: "force_join_cluster" },
+        ],
+        invalid: [{ action: "delete_all" }, { action: "resolve_conflict" }, { action: "materialize_attachment" }],
+      },
+      {
+        name: "app_devices",
+        valid: [
+          { action: "list" },
+          { action: "rename", name: "台式机-Win", aliases: ["Win", "台式机"] },
+          { action: "set_feishu_role", feishuRole: "primary" },
+          { action: "export_pairing_bundle", passphrase: "secret123" },
+        ],
+        invalid: [
+          { action: "rename" },
+          { action: "set_feishu_role" },
+          { action: "export_pairing_bundle", passphrase: "123" },
+          { action: "unknown_op" },
+        ],
       },
     ];
 
-    // 确认测试用例精确覆盖了全部 23 个工具
+    // 确认测试用例精确覆盖了全部 24 个工具
     assert.deepEqual(
       cases.map((c) => c.name).sort(),
       TOOLS_MANIFEST.map((t) => t.name).sort()
@@ -532,7 +554,7 @@ describe("Phase 0 · 工程基线", () => {
       await exitPromise;
 
       assert.equal(responses.get(1).result.serverInfo.version, APP_VERSION);
-      assert.equal(responses.get(2).result.tools.length, 23);
+      assert.equal(responses.get(2).result.tools.length, 24);
       assert.equal(responses.get(3).result.content[0].text, `已打开 GeminiBot v${APP_VERSION}`);
       assert.equal(responses.get(4).result.structuredContent.ok, false);
       assert.equal(responses.get(4).result.structuredContent.error, "INVALID_PARAMS");

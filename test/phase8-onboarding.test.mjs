@@ -1106,10 +1106,10 @@ describe("Phase 8 · 额度透明、首次引导、角色包与隐私排除改�
     }
   });
 
-  it("6. 23 工具 Schema 一致性与全量端到端 MCP stdio 闭环验证", async () => {
-    // 6a. 23 工具总数与新动作正反例校验
-    assert.equal(TOOLS_MANIFEST.length, 23);
-    assert.equal(Object.keys(TOOL_SCHEMAS).length, 23);
+  it("6. 24 工具 Schema 一致性与全量端到端 MCP stdio 闭环验证", async () => {
+    // 6a. 24 工具总数与新动作正反例校验
+    assert.equal(TOOLS_MANIFEST.length, 24);
+    assert.equal(Object.keys(TOOL_SCHEMAS).length, 24);
     assert.equal(validateToolArgs("app_drawer", { action: "set_diary_private", date: "2026-12-05", private: true }).ok, true);
     assert.equal(validateToolArgs("app_drawer", { action: "set_diary_private", date: "2026-12-05" }).ok, false);
     assert.equal(validateToolArgs("app_studio_config", { action: "install_role_pack", packId: "creator" }).ok, true);

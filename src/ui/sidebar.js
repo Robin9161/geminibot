@@ -119,6 +119,21 @@ export function renderSidebarHtml(state) {
     </div>
     <div class="gb-sb-foot">
       ${
+        (() => {
+          const cs = state.clusterSummary;
+          if (!cs?.bidirectionalActive) return "";
+          const onCnt = cs.onlineDevices || 1;
+          const confCnt = cs.conflictsCount || 0;
+          const isWarn = Boolean(cs.clusterMismatch || cs.lastError || confCnt > 0);
+          return col
+            ? `<button type="button" id="btn-sb-cluster" class="gb-icon-btn" style="margin-bottom:6px;${isWarn ? "color:#F59E0B;" : ""}" title="多设备双向同步（${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}）" aria-label="多设备同步状态">${icon("hardDrive", 15)}</button>`
+            : `<button type="button" id="btn-sb-cluster" class="gb-mini-btn" style="width:100%;justify-content:space-between;margin-bottom:6px;padding:0 9px;${isWarn ? "border-color:rgba(245,158,11,0.55);color:#F59E0B;" : ""}" title="点击管理绿联 NAS 同步与多设备状态">
+                <span>${isWarn ? "⚠️" : "☁️"} ${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}</span>
+                <span style="font-size:10.5px;opacity:0.85;">${cs.holdingFeishuHost ? "👑 主控" : "工作机"}</span>
+              </button>`;
+        })()
+      }
+      ${
         col
           ? `<button type="button" id="btn-new-bot" class="gb-icon-btn" title="新建伙伴" aria-label="新建伙伴">${icon("plus", 16)}</button>`
           : `<div style="display:flex;align-items:center;gap:6px;">
@@ -160,6 +175,11 @@ export function renderSidebarDOM(ctx) {
     if (state.mobileSidebarOpen) state.mobileSidebarOpen = false;
   };
 
+  host.querySelector("#btn-sb-cluster")?.addEventListener("click", () => {
+    closeMobileIfOpen();
+    state.diyTab = "nas";
+    setView("diy");
+  });
   host.querySelector("#btn-sb-col")?.addEventListener("click", () => {
     state.sidebarCollapsed = !state.sidebarCollapsed;
     renderSidebarDOM(ctx);

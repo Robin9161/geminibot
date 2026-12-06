@@ -2,13 +2,13 @@
 
 <img src="./assets/logo.svg" width="84" height="84" alt="GeminiBot Logo" />
 
-# GeminiBot v6.0.0
+# GeminiBot v6.1.0
 
-**装进 Antigravity 侧边栏的本地「Grok Bot」型多角色协作与长期自我认知工作台**
+**装进 Antigravity 侧边栏的本地「Grok Bot」型多角色协作、长期自我认知与多设备协同工作台**
 
-复用软件内置模型额度（免额外订阅费用） · 本地 Markdown 优先 · 跨记录自我剖析 · 决策预测与 Brier 校准 · 飞书安全遥控 · NAS 零删除备份
+复用软件内置模型额度（免额外订阅费用） · 本地 Markdown 优先 · 跨记录自我剖析 · 决策预测与 Brier 校准 · NAS 异构双向同步 · 单飞书机器人 `@设备` 派单
 
-[![Version](https://img.shields.io/badge/version-6.0.0-E87D3E.svg)](#)
+[![Version](https://img.shields.io/badge/version-6.1.0-E87D3E.svg)](#)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.5.0-10B981.svg)](#)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6366F1.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-64748B.svg)](#)
@@ -25,7 +25,9 @@
 1. **像 Grok Bot 一样随时可用的侧边栏多模型伙伴**：直接在 Antigravity 插件侧栏中发起深度对话、切换 Gemini / Claude / GPT 等模型池或双模型平行对比，直接消费宿主已登录的内置额度，不需要额外购买另一套独立 Bot 订阅；
 2. **一个真正长期了解自己、帮你复盘纠错的工作台**：聊天记录和随手记不只是过眼云烟。GeminiBot 把每一次对话、双栏日记、预测与承诺、每月行为卡点都沉淀在本机 Markdown 目录，并通过证据验真与量化校准（Brier Score）帮你看清「自己以为的自己」和「真实记录里的自己」之间的差距。
 
-### v6.0.0 核心特性一览
+### v6.1.0 核心特性一览
+
+- **绿联 NAS 异构双向无损同步与多设备飞书派单（NEW）**：同一集群支持 Windows 本地挂载盘（`Z:\GeminiBot`）与外出 macOS WebDAV 无损双向同步（`store.json` 三方合并、`threads/*.jsonl` 按消息 ID 并集归并、双侧编辑保留 `.conflict-*` 副本、大附件按需惰性拉取、防串库 `cluster.json` 与 `AES-256-GCM` 15 分钟加密配对包 `GBPAIR1.`）；全集群采用 90s 唯一飞书长连接主控租约与离线自动接管，支持在单一飞书机器人内直接 `@设备名 任务` / `@设备 @角色` 定向派单，目标设备离线时自动弹出「入队等上线执行 / 立即改由主控代办」二选一确认卡，并在模型额度页展示按设备分桶调用明细。
 
 - **极简起步 + 按需扩展角色包**：新安装默认只开启「**日记师**」与「**反思师**」两位核心伙伴（降低初始心智负担；从 v5 升级的老用户会完整保留原有角色与设定）。在 DIY 中可按需一键幂等安装 5 套场景扩展包：内容创作者（`creator`）、学习与研究（`student`）、求职面试（`job_seeker`）、独立开发 / 创业（`founder`）、身心与习惯（`health`）。
 - **4 步可跳过新手引导 & Obsidian 只读导入**：支持填写自定称呼与思考原则、一键导入本地 Obsidian / Markdown 文件夹（仅只读构建外部知识库索引，严格校验拒绝软链接、Windows Junction 及系统敏感根目录）。
@@ -94,10 +96,10 @@ macOS / Linux 也可以直接运行安装脚本：
 仓库完整运行在独立沙盒与离线伪装 CLI（`test/helpers/fake-agy.mjs`）上，开发与 CI 过程**不消耗真实模型额度**：
 
 ```bash
-# 代码语法检查 + 自定义 Lint + MCP 工具 Schema 契约校验（23 个工具）
+# 代码语法检查 + 自定义 Lint + MCP 工具 Schema 契约校验（24 个工具）
 npm run check
 
-# 运行完整自动化测试套件（Phase 0 - Phase 8 全量单元测试、集成测试与 FTS5 压测）
+# 运行完整自动化测试套件（Phase 0 - Phase 10 全量单元测试、集成测试与 FTS5 压测）
 npm test
 
 # 构建单文件 MCP App 前端产物（bin/app.html）及后端/飞书守护进程入口
@@ -113,7 +115,7 @@ GitHub Actions 工作流（[`.github/workflows/ci.yml`](./.github/workflows/ci.y
 - [系统架构说明 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)：MCP App 协议架构、单写者租约、JSONL 事件化存储、FTS5 检索架构与防注入边界。
 - [隐私与安全白皮书 (`docs/PRIVACY.md`)](./docs/PRIVACY.md)：密钥隔离存储权限模型、模型上下文边界、`private: true` 排除保证、飞书配对与 NAS TLS 指纹锁定。
 - [v5 → v6 升级与回退指南 (`docs/UPGRADE-v6.md`)](./docs/UPGRADE-v6.md)：自动备份策略、无损数据迁移清单、Node 版本要求与只读恢复模式。
-- [更新日志 (`CHANGELOG.md`)](./CHANGELOG.md)：v6.0.0 全十阶段迭代完整变更记录。
+- [更新日志 (`CHANGELOG.md`)](./CHANGELOG.md)：v6.1.0 多设备协同迭代与全阶段完整变更记录。
 
 ---
 
@@ -142,20 +144,27 @@ geminibot/
 │   ├── lib/
 │   │   ├── migrations/              # v5 -> v6 自动备份与幂等迁移引擎
 │   │   ├── agy.mjs                  # Antigravity CLI 探测与跨平台执行器
+│   │   ├── cluster-lease.mjs        # 25s 设备心跳、90s 飞书主控租约、并发锁与日运行锁
+│   │   ├── cluster-runtime.mjs      # server / daemon 共用集群协调与派单生命周期控制器
 │   │   ├── daemon-controller.mjs    # 守护进程状态恢复、inbox/租约事件路由与早报推进
+│   │   ├── device-dispatch.mjs      # 跨设备 @派单 inbox/pending-offline/running/outbox 状态机
+│   │   ├── device-identity.mjs      # 设备 ID、昵称/别名与大小写无关匹配规格
 │   │   ├── index-db.mjs             # SQLite FTS5 trigram 索引与外部知识库索引
 │   │   ├── kb-security.mjs          # 知识库路径校验（防软链/Junction/系统根目录）
+│   │   ├── local-device-store.mjs   # 本机专属 NAS 传输与飞书主控角色状态（local-device.json）
 │   │   ├── log.mjs                  # 结构化日志与自动轮转
 │   │   ├── markdown-import.mjs      # Obsidian / Markdown 只读批导入与前置元数据解析
 │   │   ├── preview-store.mjs        # 聊天大附件 Base64 剥离存储 (attachments/previews/)
-│   │   ├── quota-core.mjs / quota.mjs # 用量矩阵统计、低档约束与预算熔断
+│   │   ├── quota-core.mjs / quota.mjs # 用量矩阵与按设备分桶统计、低档约束与预算熔断
 │   │   ├── role-packs.mjs           # 5 套可选场景扩展包与幂等安装
 │   │   ├── routine-scheduler.mjs    # 本地时区定时任务与离线补跑引擎
 │   │   ├── storage.mjs              # 原子写、跨平台文件锁与严格 JSON 解析
+│   │   ├── sync-engine.mjs / sync-merge.mjs # NAS 双向同步引擎、结构化合并与冲突/惰性附件处理
 │   │   ├── time.mjs                 # 工作室时区与安全日期工具
-│   │   ├── tool-schema.mjs          # 23 个 MCP 工具 Zod 校验契约
+│   │   ├── tool-schema.mjs          # 24 个 MCP 工具 Zod 校验契约
 │   │   ├── tools-manifest.mjs       # MCP 工具清单定义
-│   │   ├── version.mjs              # 全局版本号单一数据源 (6.0.0)
+│   │   ├── version.mjs              # 全局版本号单一数据源 (6.1.0)
+│   │   ├── webdav-client.mjs        # WebDAV & 挂载盘统一抽象后端（含 ETag/If-Match CAS）
 │   │   └── writer-lease.mjs         # .writer.lock 单写者租约与 inbox 收敛
 │   ├── ui/                          # 前端模块化视图与状态层
 │   │   ├── api.js / common.js / composer.js / chat.js
@@ -163,15 +172,15 @@ geminibot/
 │   ├── decision-store.mjs           # 决策/预测/承诺 Markdown 账本、Brier 校准与言行对照
 │   ├── digest-store.mjs             # 周报/月报按需增量摘要生成
 │   ├── drawer-store.mjs             # Markdown 文件系统、双栏日记与结构化标签处理
-│   ├── feishu-bridge.mjs / feishu-daemon-src.mjs # 飞书长连接、6位配对、事件推送与 schtasks/LaunchAgent 托管
-│   ├── nas-sync.mjs                 # WebDAV / 挂载盘 / SSH 零删除备份引擎
+│   ├── feishu-bridge.mjs / feishu-daemon-src.mjs # 飞书长连接、6位配对、@设备 派单与系统后台托管
+│   ├── nas-sync.mjs                 # WebDAV / 挂载盘 / SSH 零删除备份与共享同步辅助
 │   ├── persona-store.mjs            # 反幻觉自我画像、原文验真、重复卡点与月度快照
-│   ├── runner.mjs                   # 伙伴对话调度、Prompt 组装与隐私过滤
-│   ├── secrets-store.mjs            # 系统安全目录隔离密钥管理
+│   ├── runner.mjs                   # 伙伴对话调度、多设备上下文标注与隐私过滤
+│   ├── secrets-store.mjs            # 系统安全目录隔离密钥与 AES-256-GCM 加密配对迁移包
 │   ├── server-src.mjs               # MCP 服务端路由主控
 │   ├── thread-store.mjs             # JSONL 增量线程读写与坏行隔离
 │   └── view-*.js / drawer.js / modals.js / presets.mjs / styles.css
-├── test/                            # Phase 0 - Phase 8 完整集成测试与压测辅助
+├── test/                            # Phase 0 - Phase 10 完整集成测试与压测辅助
 ├── CHANGELOG.md
 ├── install.sh
 ├── mcp_config.json

@@ -171,6 +171,7 @@ export async function sendText(ctx, overrideText, opts = {}) {
         refs,
         attachments,
         activeCanvas,
+        ...(opts.forceOverride ? { forceOverride: true } : {}),
       },
       {
         actionLabel: "发送消息",
@@ -194,6 +195,21 @@ export async function sendText(ctx, overrideText, opts = {}) {
 
   // 发送失败时严格保留原会话 tid 的全部草稿、引用与附件，仅当仍停留在该会话时回写 DOM
   if (!res.ok) {
+    if (res.data?.error === "REMOTE_DEVICE_BUSY") {
+      showToast(res.error || "该会话正在其他设备运行中", {
+        actionLabel: "强制接管",
+        onAction: () =>
+          void sendText(ctx, isDirectOverride ? overrideText : undefined, {
+            threadId: tid,
+            isGroup,
+            rawText: rawInputValue,
+            attachments,
+            refs,
+            modelOverride,
+            forceOverride: true,
+          }),
+      });
+    }
     if (!isDirectOverride) {
       setThreadDraft(state, tid, rawInputValue);
       state.pendingAttachments ||= {};
