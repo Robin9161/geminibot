@@ -1,6 +1,7 @@
 import { icon } from "../icons.js";
 import { getLocalNow, getLocalWeekday, getSystemTimezone, isValidTimezone } from "../lib/time.mjs";
 import { escapeHtml, sanitizeHexColor, sanitizeImageSrc } from "./markdown.js";
+import { saveThreadDraft } from "./state.js";
 
 export const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -151,6 +152,57 @@ export function findBotByRole(bots = [], role = "topic", { fallbackFirst = false
   const matched = fn ? pool.find(fn) : null;
   if (matched) return matched;
   return fallbackFirst ? pool[0] : null;
+}
+
+/**
+ * 一键跳转反思师进行基于客观事实的决策/承诺偏差复盘（预填草稿并附带原文件引用）。
+ */
+export async function startReflectReviewForDecision({ state, selectThread, showToast: notify = showToast }, rec) {
+  if (!state || !rec) return false;
+  const reflectBot = findBotByRole(state.bots, "reflect", { fallbackFirst: false });
+  if (!reflectBot) {
+    notify?.("⚠️ 当前没有可用的反思师角色，请先新建或从归档区恢复「反思师」后再发起偏差复盘");
+    return false;
+  }
+  const kindLabels = { decision: "重要决策", prediction: "概率预测", commitment: "个人承诺" };
+  const statusLabels = { open: "待复盘", reviewed: "已复盘", fulfilled: "已兑现", missed: "未兑现", cancelled: "已取消" };
+  const kLbl = kindLabels[rec.kind] || rec.kind || "决策";
+  const sLbl = statusLabels[rec.status] || rec.status || "待复盘";
+  const draftLines = [
+    `请帮我基于以下客观事实，复盘预期前提与实际结果的偏差来源（如信息盲区、乐观偏误、精力约束等）：`,
+    `- 条目：${rec.title}（${kLbl}｜预设置信度 ${rec.confidencePct ?? 70}%｜计划复盘日 ${rec.reviewAt || ""}）`,
+    `- 当前状态：${sLbl}${rec.outcome === true ? "（已命中/已兑现）" : rec.outcome === false ? "（未命中/未兑现）" : ""}`,
+  ];
+  if (rec.outcomeNote) draftLines.push(`- 实际结果：${rec.outcomeNote}`);
+  if (rec.deviationNote) draftLines.push(`- 偏差线索：${rec.deviationNote}`);
+  if (rec.body) draftLines.push(`- 当初依据：${String(rec.body).slice(0, 300)}`);
+  const draftText = draftLines.join("\n");
+
+  state.drafts ||= {};
+  state.drafts[reflectBot.id] = draftText;
+  saveThreadDraft(reflectBot.id, draftText);
+
+  state.pendingRefs ||= {};
+  const existingRefs = Array.isArray(state.pendingRefs[reflectBot.id]) ? state.pendingRefs[reflectBot.id] : [];
+  // 切换复盘对象时先清除先前挂载的“决策”引用，避免前一条目的文档被带入新会话
+  state.pendingRefs[reflectBot.id] = existingRefs.filter((x) => x && x.kind !== "决策");
+  if (rec.relPath) {
+    state.pendingRefs[reflectBot.id].push({
+      id: rec.relPath,
+      kind: "决策",
+      label: rec.title || rec.relPath,
+      date: rec.createdAt || "",
+      relPath: rec.relPath,
+      snippet: rec.outcomeNote || rec.deviationNote || rec.body || rec.title,
+      fullText: draftText,
+    });
+  }
+
+  if (typeof selectThread === "function") {
+    await selectThread(reflectBot.id, false, true);
+  }
+  notify?.(`🪞 已将「${rec.title}」的事实上下文带入反思师草稿`);
+  return true;
 }
 
 /**

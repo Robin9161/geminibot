@@ -272,7 +272,7 @@ export function renderMainView(ctx) {
     });
   } else if (state.view === "atlas") {
     sc.innerHTML = renderAtlasView(state);
-    bindAtlasView({ app, state, renderMain, renderSidebarDOM, showToast, openDrawerFor });
+    bindAtlasView({ app, state, renderMain, renderSidebarDOM, showToast, openDrawerFor, selectThread, refreshBootstrap });
   } else if (state.view === "calendar") {
     sc.innerHTML = renderCalendarView(state);
     bindCalendarView({ app, state, renderMain, renderSidebarDOM, selectThread, showToast, refreshBootstrap, openDrawerFor });

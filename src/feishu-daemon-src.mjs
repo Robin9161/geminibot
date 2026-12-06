@@ -3,6 +3,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
+import { checkAndPushDecisionReminders } from "./decision-store.mjs";
 import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { setConfiguredTimezone } from "./lib/time.mjs";
@@ -461,6 +462,13 @@ setInterval(async () => {
       state: briefState,
       secrets,
     });
+    if (store.studio?.feishu?.enabled && !store.studio?.vacationMode && (await ensureLeaseBeforeLocalWrite())) {
+      await checkAndPushDecisionReminders({
+        store,
+        secrets,
+        pushToFeishuFn: pushToFeishu,
+      });
+    }
   } catch (err) {
     log.warn("Daemon 早报检查推送异常", { error: err });
   }

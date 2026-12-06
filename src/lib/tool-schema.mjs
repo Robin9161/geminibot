@@ -50,6 +50,8 @@ export const TOOL_SCHEMAS = {
         "alt_compare",
         "adopt_alt",
         "craft_feedback",
+        "confirm_decision",
+        "dismiss_decision",
       ]),
       threadId: z.string().nullish(),
       isGroup: z.boolean().nullish(),
@@ -63,11 +65,24 @@ export const TOOL_SCHEMAS = {
       category: z.string().nullish(),
       sourceRoleId: z.string().nullish(),
       sourceRoleName: z.string().nullish(),
+      decisionId: z.string().nullish(),
+      kind: z.enum(["decision", "prediction", "commitment"]).nullish(),
+      confidencePct: z.number().min(0).max(100).nullish(),
+      reviewAt: z.string().nullish(),
+      rationale: z.string().nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
       if (
-        ["insert_divider", "regenerate", "alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) &&
+        [
+          "insert_divider",
+          "regenerate",
+          "alt_compare",
+          "adopt_alt",
+          "craft_feedback",
+          "confirm_decision",
+          "dismiss_decision",
+        ].includes(val.action) &&
         !String(val.threadId || "").trim()
       ) {
         ctx.addIssue({
@@ -76,11 +91,21 @@ export const TOOL_SCHEMAS = {
           message: `action=${val.action} 需要 threadId`,
         });
       }
-      if (["alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) && !String(val.msgId || "").trim()) {
+      if (
+        ["alt_compare", "adopt_alt", "craft_feedback", "confirm_decision", "dismiss_decision"].includes(val.action) &&
+        !String(val.msgId || "").trim()
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["msgId"],
           message: `action=${val.action} 需要 msgId`,
+        });
+      }
+      if (["confirm_decision", "dismiss_decision"].includes(val.action) && !String(val.decisionId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["decisionId"],
+          message: `action=${val.action} 需要 decisionId`,
         });
       }
       if (val.action === "forward" && !String(val.targetId || "").trim()) {
@@ -356,6 +381,7 @@ export const TOOL_SCHEMAS = {
         "restore_deleted",
         "snapshot",
         "snapshots",
+        "detect_patterns",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -366,6 +392,7 @@ export const TOOL_SCHEMAS = {
       acceptIds: z.array(z.string()).nullish(),
       rejectIds: z.array(z.string()).nullish(),
       yearMonth: z.string().nullish(),
+      minCount: z.number().int().min(2).max(20).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -434,6 +461,10 @@ export const TOOL_SCHEMAS = {
         "digest_list",
         "digest_read",
         "digest_generate",
+        "decisions_overview",
+        "decision_create",
+        "decision_review",
+        "words_vs_actions",
       ]),
       yearMonth: z.string().nullish(),
       year: z.string().nullish(),
@@ -444,6 +475,20 @@ export const TOOL_SCHEMAS = {
       level: z.enum(["daily", "weekly", "monthly", "yearly"]).nullish(),
       period: z.string().nullish(),
       relPath: z.string().nullish(),
+      decisionId: z.string().nullish(),
+      kind: z.enum(["decision", "prediction", "commitment"]).nullish(),
+      title: z.string().nullish(),
+      confidencePct: z.number().min(0).max(100).nullish(),
+      reviewAt: z.string().nullish(),
+      body: z.string().nullish(),
+      rationale: z.string().nullish(),
+      status: z.enum(["open", "reviewed", "fulfilled", "missed", "cancelled"]).nullish(),
+      outcome: z.boolean().nullish(),
+      outcomeNote: z.string().nullish(),
+      deviationNote: z.string().nullish(),
+      reviewedAt: z.string().nullish(),
+      tags: z.array(z.string()).nullish(),
+      months: z.number().int().min(1).max(12).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -459,6 +504,20 @@ export const TOOL_SCHEMAS = {
           code: "custom",
           path: ["level"],
           message: "digest_generate 需要指定 level (daily/weekly/monthly/yearly)",
+        });
+      }
+      if (val.action === "decision_create" && !String(val.title || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["title"],
+          message: "decision_create 需要非空 title",
+        });
+      }
+      if (val.action === "decision_review" && !String(val.decisionId || "").trim() && !String(val.relPath || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["decisionId"],
+          message: "decision_review 需要 decisionId 或 relPath",
         });
       }
     }),

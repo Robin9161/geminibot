@@ -3,10 +3,12 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { listDecisionRecords } from "./decision-store.mjs";
 import { parseDigestFrontmatter } from "./digest-store.mjs";
 import { listAuthorizedKbDocs, searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, readJsonStrict, withFileLock } from "./lib/storage.mjs";
+import { readThread } from "./thread-store.mjs";
 import {
   ensureSystemWorkDir,
   getLocalDate,
@@ -24,7 +26,7 @@ import {
 
 const log = createLogger("persona-store");
 const DELETED_RETENTION_MS = 30 * 86_400_000;
-const VALID_SECTIONS = ["traits", "values", "taste", "evolution"];
+export const VALID_SECTIONS = ["traits", "values", "taste", "evolution", "patterns"];
 
 function getPersonaAtlasPath(workspaceDir = getWorkspaceDir()) {
   return path.join(workspaceDir, "state/persona-atlas.json");
@@ -54,6 +56,7 @@ function createInitialAtlas(_store) {
       values: [],
       taste: [],
       evolution: [],
+      patterns: [],
     },
     deletedItems: [],
     pendingProposal: null,
@@ -98,6 +101,10 @@ async function loadPersonaAtlasUnlocked(atlasPath, store, { nowMs = Date.now() }
     },
   });
   if (!missing) {
+    parsed.sections ||= {};
+    for (const sec of VALID_SECTIONS) {
+      if (!Array.isArray(parsed.sections[sec])) parsed.sections[sec] = [];
+    }
     const pruned = pruneExpiredDeletedItems(parsed, nowMs);
     if (pruned) {
       await atomicWriteJson(atlasPath, parsed);
@@ -134,6 +141,9 @@ function buildAtlasSnapshotObject(atlas, yearMonth) {
         userNote: String(it.userNote || ""),
         privateOnly: Boolean(it.privateOnly),
         updatedAt: it.updatedAt || "",
+        ...(Number.isFinite(Number(it.count)) ? { count: Number(it.count) } : {}),
+        ...(it.blockerKey ? { blockerKey: String(it.blockerKey) } : {}),
+        ...(it.yearMonth ? { yearMonth: String(it.yearMonth) } : {}),
         evidence: Array.isArray(it.evidence) ? it.evidence.map((ev) => ({ ...ev })) : [],
       }));
   }
@@ -170,6 +180,9 @@ export async function listAtlasSnapshots({ workspaceDir = getWorkspaceDir() } = 
       const snap = await readJsonStrict(fp, {
         validate: (v) => Boolean(v && typeof v === "object" && v.yearMonth && v.items && typeof v.items === "object"),
       });
+      for (const sec of VALID_SECTIONS) {
+        if (!Array.isArray(snap.items[sec])) snap.items[sec] = [];
+      }
       snapshots.push(snap);
     } catch (err) {
       log.warn("读取月度画像快照跳过异常文件", { filePath: fp, error: err?.message });
@@ -377,7 +390,7 @@ function normalizeEvidenceText(str) {
     .replace(/[\s\u3000`*_>#|~\-–—·•「」『』《》〈〉【】\[\]()（）{}""''“”‘’.,!?;:：；，。！？、…\/\\]+/g, "");
 }
 
-export async function verifyEvidence(ev) {
+export async function verifyEvidence(ev, { workspaceDir = getWorkspaceDir() } = {}) {
   if (!ev || typeof ev !== "object") {
     return { quote: "", verified: false, verifyReason: "证据格式无效" };
   }
@@ -390,7 +403,7 @@ export async function verifyEvidence(ev) {
   let absPath;
   try {
     normRel = validateDrawerRelPath(relPathRaw, { forSave: false });
-    absPath = await safeResolveReal(normRel);
+    absPath = await safeResolveReal(normRel, workspaceDir);
   } catch (err) {
     return {
       ...ev,
@@ -581,16 +594,34 @@ export async function applyAtlasProposal(store, { acceptIds = [], rejectIds = []
       if (acceptIds.includes(ch.id)) {
         const sec = VALID_SECTIONS.includes(ch.section) ? ch.section : "traits";
         atlas.sections[sec] ||= [];
-        atlas.sections[sec].unshift({
-          id: `pa-${Date.now()}-${crypto.randomUUID().slice(0, 4)}`,
-          title: ch.title,
-          detail: ch.detail,
-          evidence: Array.isArray(ch.evidence) ? ch.evidence : [],
-          status: "confirmed",
-          userNote: "",
-          privateOnly: false,
-          updatedAt: today,
-        });
+        const existingIdx =
+          sec === "patterns" && ch.blockerKey
+            ? atlas.sections[sec].findIndex((it) => it && !it.deletedAt && it.blockerKey === ch.blockerKey)
+            : -1;
+        if (existingIdx !== -1) {
+          const cur = atlas.sections[sec][existingIdx];
+          cur.title = ch.title || cur.title;
+          cur.detail = ch.detail || cur.detail;
+          cur.evidence = Array.isArray(ch.evidence) ? ch.evidence : cur.evidence;
+          if (Number.isFinite(Number(ch.count))) cur.count = Number(ch.count);
+          if (ch.yearMonth) cur.yearMonth = ch.yearMonth;
+          cur.status = "confirmed";
+          cur.updatedAt = today;
+        } else {
+          atlas.sections[sec].unshift({
+            id: `pa-${Date.now()}-${crypto.randomUUID().slice(0, 4)}`,
+            title: ch.title,
+            detail: ch.detail,
+            evidence: Array.isArray(ch.evidence) ? ch.evidence : [],
+            status: "confirmed",
+            userNote: "",
+            privateOnly: false,
+            updatedAt: today,
+            ...(Number.isFinite(Number(ch.count)) ? { count: Number(ch.count) } : {}),
+            ...(ch.blockerKey ? { blockerKey: String(ch.blockerKey) } : {}),
+            ...(ch.yearMonth ? { yearMonth: String(ch.yearMonth) } : {}),
+          });
+        }
         atlas.onboardingPending = false;
       } else if (!rejectIds.includes(ch.id)) {
         remaining.push(ch);
@@ -617,7 +648,13 @@ export function formatAtlasForPrompt(atlas, bot) {
   if (!atlas?.sections) return "";
   const isPersonalRole = bot?.drawerKind === "diary" || bot?.drawerKind === "reflect";
   const sectionLines = [];
-  const secLabels = { traits: "性格底色", values: "决策原则", taste: "审美偏好", evolution: "当前阶段" };
+  const secLabels = {
+    traits: "性格底色",
+    values: "决策原则",
+    taste: "审美偏好",
+    evolution: "当前阶段",
+    patterns: "重复卡点模式",
+  };
   for (const [k, lbl] of Object.entries(secLabels)) {
     const items = (atlas.sections[k] || []).filter(
       (x) =>
@@ -1249,5 +1286,363 @@ export async function compareMonthsInsights({ monthA, monthB, store, workspaceDi
       monthA: insA.funnel,
       monthB: insB.funnel,
     },
+  };
+}
+
+/* ---------- Phase 7 · Monthly Recurring Blockers (Patterns) Detection ---------- */
+const BLOCKER_CLUE_RE =
+  /(拖延|卡住|卡点|纠结|分心|内耗|完美主义|熬夜|晚睡|失眠|焦虑|疲惫|精力|低效|推迟|爽约|没做到|未完成|没完成|打断|中断|刷手机|逃避|乐观偏误|过度乐观|低估|高估|范围蔓延|半途而废|犹豫|怕出错|阻碍|阻力|瓶颈|失控|超支|返工|死磕|推翻|拖垮|拖到|延期|走神)/;
+
+const CANONICAL_BLOCKER_RULES = [
+  { key: "完美主义", re: /完美主义/ },
+  { key: "拖延", re: /拖延|推迟|拖到/ },
+  { key: "熬夜晚睡", re: /熬夜|晚睡/ },
+  { key: "失眠", re: /失眠|睡不好/ },
+  { key: "刷手机分心", re: /刷手机|看手机/ },
+  { key: "低估耗时与乐观偏误", re: /低估耗时|低估工作量|低估时间|高估效率|过度乐观|乐观偏误/ },
+  { key: "精神内耗", re: /精神内耗|情绪内耗|内耗/ },
+  { key: "精力透支", re: /精力透支|精力不足|疲惫/ },
+  { key: "分心被打断", re: /被打断|频繁打断|打断|分心|走神/ },
+  { key: "范围蔓延", re: /范围蔓延|临时加需求|贪多/ },
+  { key: "纠结细节", re: /纠结细节|过度纠结|犹豫不决/ },
+  { key: "返工重来", re: /返工|推翻重来/ },
+  { key: "承诺未兑现", re: /爽约|未兑现|没做到/ },
+];
+
+const BLOCKER_STOP_WORDS = new Set([
+  ...STOP_WORDS,
+  "昨天", "明天", "本月", "本周", "每天", "天天", "每次", "总是", "老是", "一直", "反复", "再次", "依然", "仍然",
+  "导致", "造成", "产生", "出现", "遇到", "面对", "处理", "解决", "影响", "结果", "原因", "发现", "感觉", "觉得",
+  "有点", "有些", "比较", "非常", "特别", "真的", "其实", "本来", "可能", "大概", "虽然", "不过", "而且", "并且",
+  "甚至", "居然", "竟然", "需要", "应该", "希望", "想要", "试图", "尝试", "继续", "完成", "时间", "工作", "生活",
+  "状态", "你们", "他们", "这样", "那样", "一次", "很多", "太多", "太少", "过多", "不能", "无法", "不想", "没法",
+  "时候", "事情", "问题", "方面", "东西", "地方", "小时", "分钟", "卡住", "卡点", "阻碍", "阻力", "瓶颈",
+  "复盘", "偏差", "分析", "记录", "日记", "整理", "原话", "补充", "阶段", "目前", "现在", "之后", "之前", "以后",
+  "以前", "通常", "往往", "基本", "完全", "彻底", "严重", "轻微", "明显", "不好", "不行", "不对", "不够", "不是",
+  "不会", "没能", "未能", "还没", "未果", "频繁", "容易", "过度", "完美", "主义", "低估", "高估", "精力", "手机",
+  "细节", "习惯", "项目", "任务", "计划", "目标", "推进", "执行", "今天", "日记师", "反思", "反思师",
+  "日常记录", "状态记录", "随手记", "日常", "工作", "学习", "每日复盘", "想法", "感悟", "情绪记录", "碎碎念",
+]);
+
+const BIGRAM_BAN_EDGE_WORDS = new Set([
+  ...STOP_WORDS,
+  "今天", "昨天", "明天", "自己", "我们", "你们", "他们", "因为", "所以", "但是", "虽然", "不过", "导致",
+  "造成", "结果", "原因", "感觉", "觉得", "有点", "有些", "还是", "或者", "没有", "不能", "无法", "不想",
+  "没法", "一直", "总是", "老是", "反复", "再次", "卡住", "卡点", "一个", "这样", "那样", "问题", "事情",
+  "时候", "复盘", "偏差", "记录", "补充", "已经", "如果", "而且", "并且", "甚至", "其实", "本来",
+]);
+
+function cleanClauseForQuote(rawClause) {
+  return String(rawClause || "")
+    .replace(/^[#>*\-\d.\s]+/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 96);
+}
+
+function splitCleanClauses(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .split(/[\n。！？；;]+/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      if (/^#{1,4}\s*(?:日记师整理版|你的原话记录|补充记录|复盘结论|\d{4}-\d{2}-\d{2})/.test(line)) return false;
+      if (/^>\s*类型：/.test(line)) return false;
+      return cleanClauseForQuote(line).length >= 4;
+    });
+}
+
+function extractClauseBlockerKeys(clause, { forceInclude = false } = {}) {
+  const clean = cleanClauseForQuote(clause);
+  if (clean.length < 4) return [];
+  const hasClue = forceInclude || BLOCKER_CLUE_RE.test(clean);
+  if (!hasClue) return [];
+
+  const keys = new Set();
+  const canonicalMatchedTokens = new Set();
+  for (const rule of CANONICAL_BLOCKER_RULES) {
+    if (rule.re.test(clean)) {
+      keys.add(rule.key);
+      for (const seg of zhWordSegmenter.segment(rule.key)) {
+        if (seg.isWordLike) canonicalMatchedTokens.add(seg.segment.trim());
+      }
+      const m = clean.match(rule.re);
+      if (m?.[0]) {
+        for (const seg of zhWordSegmenter.segment(m[0])) {
+          if (seg.isWordLike) canonicalMatchedTokens.add(seg.segment.trim());
+        }
+      }
+    }
+  }
+
+  const segWords = [];
+  for (const seg of zhWordSegmenter.segment(clean)) {
+    if (!seg.isWordLike) continue;
+    const w = seg.segment.trim();
+    if (!w || /^\d+$/.test(w)) continue;
+    segWords.push(w);
+  }
+
+  for (let i = 0; i < segWords.length; i++) {
+    const w = segWords[i];
+    const isAscii = /^[a-zA-Z][a-zA-Z0-9_-]{2,}$/.test(w);
+    const cpLen = [...w].length;
+    if ((isAscii || cpLen >= 2) && !BLOCKER_STOP_WORDS.has(w) && !canonicalMatchedTokens.has(w)) {
+      keys.add(w);
+    }
+    if (i + 1 < segWords.length) {
+      const next = segWords[i + 1];
+      if (
+        /^[\u4e00-\u9fa5]{2,}$/.test(w) &&
+        /^[\u4e00-\u9fa5]{2,}$/.test(next) &&
+        !BIGRAM_BAN_EDGE_WORDS.has(w) &&
+        !BIGRAM_BAN_EDGE_WORDS.has(next) &&
+        (!BLOCKER_STOP_WORDS.has(w) || !BLOCKER_STOP_WORDS.has(next))
+      ) {
+        const bg = `${w}${next}`;
+        if (!canonicalMatchedTokens.has(w) && !canonicalMatchedTokens.has(next)) {
+          keys.add(bg);
+        }
+      }
+    }
+  }
+
+  return [...keys];
+}
+
+export async function detectMonthlyRecurringBlockers({
+  store,
+  threads = {},
+  yearMonth = getLocalNow().yearMonth,
+  minCount = 3,
+  workspaceDir = getWorkspaceDir(),
+  proposeToAtlas = true,
+} = {}) {
+  const ym = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(yearMonth || "").trim())
+    ? String(yearMonth).trim()
+    : getLocalNow().yearMonth;
+  const threshold = Math.max(2, Math.min(20, Number(minCount || 3)));
+
+  const sources = [];
+
+  // 1) 当月真实日记（正文与标签）
+  const diaries = await listMdFiles("diaries/entries", true, { workspaceDir });
+  for (const d of diaries) {
+    if (!String(d.date || "").startsWith(ym)) continue;
+    const raw = await fs.readFile(d.absPath, "utf-8").catch(() => "");
+    if (!raw.trim()) continue;
+    const { frontmatter, body } = parseDiaryFrontmatter(raw);
+    const diaryTags = [...new Set([...(d.tags || []), ...(frontmatter.tags || [])])];
+    sources.push({
+      kind: "diary",
+      recordKey: `diary:${d.relPath}`,
+      date: d.date || frontmatter.date || `${ym}-01`,
+      relPath: d.relPath,
+      source: "个人日记",
+      text: body,
+      tags: diaryTags,
+      forceInclude: false,
+    });
+  }
+
+  // 2) 当月反思对话中用户真实发言（严格限定 sender === "user"）
+  const reflectBots = (store?.bots || []).filter(
+    (b) => b && !b.archived && (b.drawerKind === "reflect" || b.id === "bot-reflect" || /反思/.test(b.name || ""))
+  );
+  for (const bot of reflectBots) {
+    let msgs = Array.isArray(threads?.[bot.id]) ? threads[bot.id] : null;
+    if (!msgs) {
+      const loaded = await readThread(bot.id, { workspaceDir, limit: 300 }).catch(() => ({ messages: [] }));
+      msgs = loaded.messages || [];
+    }
+    for (const m of msgs) {
+      if (!m || m.sender !== "user") continue;
+      const text = String(m.text || "").trim();
+      if (!text) continue;
+      const msgDate = Number.isFinite(Number(m.ts)) ? getLocalDate(Number(m.ts)) : "";
+      if (!msgDate || !msgDate.startsWith(ym)) continue;
+      sources.push({
+        kind: "reflect_msg",
+        recordKey: `thread:${bot.id}:${m.id || msgDate}`,
+        date: msgDate,
+        threadId: bot.id,
+        msgId: String(m.id || ""),
+        source: `反思对话 (${bot.name})`,
+        text,
+        tags: [],
+        forceInclude: false,
+      });
+    }
+  }
+
+  // 3) 当月失误 / 出现偏差 / 未兑现的决策与承诺记录
+  const decisions = await listDecisionRecords({ workspaceDir });
+  for (const r of decisions) {
+    const recDate = r.reviewedAt || r.createdAt || "";
+    if (!recDate.startsWith(ym)) continue;
+    const isBlockerDecision =
+      r.status === "missed" || r.outcome === false || Boolean(String(r.deviationNote || "").trim());
+    if (!isBlockerDecision) continue;
+    const combinedText = [r.title, r.deviationNote, r.outcomeNote, r.body].filter(Boolean).join("\n");
+    sources.push({
+      kind: "decision",
+      recordKey: `decision:${r.relPath}`,
+      date: recDate,
+      relPath: r.relPath,
+      source: "复盘偏差记录",
+      text: combinedText,
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      forceInclude: true,
+    });
+  }
+
+  // 聚合跨不同记录的高频卡点线索
+  const keyHitsMap = new Map(); // key -> Map<recordKey, { src, quote }>
+  const addHit = (key, src, quote) => {
+    const cleanKey = String(key || "").trim();
+    if (!cleanKey || BLOCKER_STOP_WORDS.has(cleanKey)) return;
+    if ([...cleanKey].length < 2) return;
+    const cleanQuote = cleanClauseForQuote(quote);
+    if (cleanQuote.length < 4) return;
+    if (!keyHitsMap.has(cleanKey)) keyHitsMap.set(cleanKey, new Map());
+    const recMap = keyHitsMap.get(cleanKey);
+    if (!recMap.has(src.recordKey)) {
+      recMap.set(src.recordKey, { src, quote: cleanQuote });
+    }
+  };
+
+  for (const src of sources) {
+    const clauses = splitCleanClauses(src.text);
+    for (const clause of clauses) {
+      const keys = extractClauseBlockerKeys(clause, { forceInclude: src.forceInclude });
+      for (const k of keys) {
+        addHit(k, src, clause);
+      }
+    }
+    if (src.tags.length) {
+      const fallbackClause = clauses.find((c) => BLOCKER_CLUE_RE.test(c)) || clauses[0] || src.text.slice(0, 80);
+      for (const tg of src.tags) {
+        const cleanTag = String(tg || "").trim();
+        if (cleanTag && !BLOCKER_STOP_WORDS.has(cleanTag) && BLOCKER_CLUE_RE.test(cleanTag)) {
+          addHit(cleanTag, src, fallbackClause);
+        }
+      }
+    }
+  }
+
+  // 过滤出达到 >= minCount 的候选，并去除被更完整短语完全覆盖的冗余子词
+  const qualified = [...keyHitsMap.entries()]
+    .filter(([, recMap]) => recMap.size >= threshold)
+    .map(([key, recMap]) => ({
+      key,
+      recMap,
+      count: recMap.size,
+      distinctDates: new Set([...recMap.values()].map((h) => h.src.date).filter(Boolean)).size,
+    }))
+    .filter((entry) => entry.distinctDates >= 2 || entry.count >= threshold);
+
+  const deduped = qualified.filter((cand) => {
+    const hasSupersedingPhrase = qualified.some((other) => {
+      if (other.key === cand.key) return false;
+      if (other.key.length <= cand.key.length || !other.key.includes(cand.key)) return false;
+      let shared = 0;
+      for (const rk of cand.recMap.keys()) {
+        if (other.recMap.has(rk)) shared += 1;
+      }
+      return shared >= Math.ceil(cand.count * 0.8);
+    });
+    return !hasSupersedingPhrase;
+  });
+
+  deduped.sort((a, b) => b.count - a.count || b.distinctDates - a.distinctDates || a.key.localeCompare(b.key, "zh-CN"));
+
+  const patterns = [];
+  for (const item of deduped.slice(0, 8)) {
+    const rawHits = [...item.recMap.values()];
+    const evidence = [];
+    for (const hit of rawHits) {
+      if (hit.src.relPath) {
+        const checked = await verifyEvidence(
+          {
+            date: hit.src.date,
+            source: hit.src.source,
+            relPath: hit.src.relPath,
+            quote: hit.quote,
+          },
+          { workspaceDir }
+        );
+        evidence.push(checked);
+      } else {
+        const q = String(hit.quote || "").trim();
+        evidence.push({
+          date: hit.src.date,
+          source: hit.src.source,
+          ...(hit.src.threadId ? { threadId: hit.src.threadId } : {}),
+          ...(hit.src.msgId ? { msgId: hit.src.msgId } : {}),
+          quote: q,
+          verified: q.length >= 4,
+        });
+      }
+    }
+    const verifiedEvidence = evidence.filter((e) => e.verified === true);
+    if (verifiedEvidence.length < threshold) continue;
+
+    const hash = crypto.createHash("sha256").update(`${ym}:${item.key}`).digest("hex").slice(0, 6);
+    patterns.push({
+      id: `pat-${ym}-${hash}`,
+      blockerKey: item.key,
+      section: "patterns",
+      op: "add",
+      title: `高频卡点：${item.key}（${ym} 出现 ${item.count} 次）`,
+      detail: `在 ${ym} 的 ${item.count} 条记录（跨 ${item.distinctDates} 天）中重复出现「${item.key}」相关卡点，建议通过反思师拆解触发情境并设定纠偏动作。`,
+      count: item.count,
+      distinctDays: item.distinctDates,
+      yearMonth: ym,
+      evidence,
+      unverified: false,
+    });
+  }
+
+  let atlas = await loadPersonaAtlas(store, { workspaceDir });
+  let proposalChanges = [];
+
+  if (proposeToAtlas && patterns.length > 0) {
+    const atlasPath = getPersonaAtlasPath(workspaceDir);
+    atlas = await withFileLock(atlasPath, async () => {
+      const latest = await loadPersonaAtlasUnlocked(atlasPath, store);
+      latest.sections.patterns ||= [];
+      const activeKeys = new Set(
+        latest.sections.patterns
+          .filter((x) => x && !x.deletedAt && (x.status === "confirmed" || x.status === "corrected"))
+          .map((x) => x.blockerKey || x.title)
+      );
+      proposalChanges = patterns.filter((p) => !activeKeys.has(p.blockerKey) && !activeKeys.has(p.title));
+      if (proposalChanges.length > 0) {
+        const prevProp = latest.pendingProposal || {};
+        const prevNonPat = (Array.isArray(prevProp.changes) ? prevProp.changes : []).filter(
+          (c) => c && !(c.section === "patterns" && String(c.id || "").startsWith(`pat-${ym}-`))
+        );
+        latest.pendingProposal = {
+          generatedAt: getLocalDate(),
+          headline: prevProp.headline || latest.headline,
+          summary: prevProp.summary || `${ym} 检测到 ${proposalChanges.length} 项跨记录重复卡点模式，待确认收录。`,
+          changes: [...proposalChanges, ...prevNonPat],
+        };
+        await atomicWriteJson(atlasPath, latest);
+      }
+      return latest;
+    });
+  } else {
+    proposalChanges = patterns;
+  }
+
+  return {
+    ok: true,
+    empty: patterns.length === 0,
+    yearMonth: ym,
+    patterns,
+    proposalChanges,
+    atlas,
   };
 }

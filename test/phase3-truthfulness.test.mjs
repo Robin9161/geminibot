@@ -163,7 +163,7 @@ describe("Phase 3 · 自我认知内容真实性", () => {
       const atlas = await loadPersonaAtlas(store);
       assert.equal(atlas.headline, "");
       assert.equal(atlas.onboardingPending, true);
-      assert.deepEqual(atlas.sections, { traits: [], values: [], taste: [], evolution: [] });
+      assert.deepEqual(atlas.sections, { traits: [], values: [], taste: [], evolution: [], patterns: [] });
       assert.deepEqual(atlas.deletedItems, []);
       assert.equal(atlas.pendingProposal, null);
 

@@ -30,7 +30,7 @@ import {
   recordModelUsage,
   resolveEffectiveModel,
 } from "./lib/quota.mjs";
-import { getConfiguredTimezone, getLocalDate, getLocalNow } from "./lib/time.mjs";
+import { addCalendarDays, getConfiguredTimezone, getLocalDate, getLocalNow } from "./lib/time.mjs";
 import { formatAtlasForPrompt, loadPersonaAtlas, retrieveBotStyleAndKb } from "./persona-store.mjs";
 
 export { ensureSystemWorkDir, fetchAgyUsage, runAgyStream };
@@ -123,14 +123,28 @@ export function buildBotSystemContext(bot, studio, { atlas = null, styleKbBlock 
   if (mems.length) {
     parts.push(`【本角色职能专属记忆（仅记录你在自己专业职责范围内的用户偏好与默契，严禁越界）】\n${mems.map((m) => `- ${m}`).join("\n")}`);
   }
+  if (bot?.drawerKind === "reflect" || bot?.id === "bot-reflect") {
+    parts.push(
+      [
+        "【反思师不可关闭系统安全与复盘护栏】",
+        "1. 事实偏差复盘准则：分析用户的决策、预测、承诺或重复卡点时，必须基于用户提供的客观事实、预期前提与实际结果对比拆解偏差来源（如信息盲区、乐观偏误、精力与时间约束等），严禁空洞鸡汤、羞辱指责或编造未经核实的证据。",
+        "2. 心理危机安全边界：若用户在对话中流露自伤、自杀、轻生念头或严重急性心理危机信号，必须立即暂停常规理性追问与反思剖析，优先给予温暖稳定的回应，明确建议立刻联系身边信任的亲友或拨打专业心理危机干预热线（如全国心理援助热线 400-161-9995 / 紧急急救 120 / 当地危机干预中心）并寻求专业医疗帮助。",
+        "3. 严禁心理诊断标签：绝对禁止对用户贴任何医学或精神疾病诊断标签（例如抑郁症、焦虑症、双相情感障碍、ADHD、强迫症、人格障碍等临床诊断结论），仅允许中性描述具体行为模式、触发情境与感受。",
+      ].join("\n")
+    );
+  }
   if (styleKbBlock) parts.push(styleKbBlock);
   return parts.filter(Boolean).join("\n\n");
 }
 
 function buildTagReminder(bot) {
   const today = getLocalDate();
+  const nextWeek = addCalendarDays(today, 7);
   const tzLabel = getConfiguredTimezone();
   let extra = `\n[富交互与职能记忆标签]：需要给用户 2~4 个快捷按钮选择时，末尾附 \`<geminibot-widget prompt="简短问题" options="选项A|选项B|选项C" />\`；仅当用户表达一条**严格属于你当前职责范围（${bot.name}）**的长期创作/合作偏好时，才可附 \`<geminibot-memory>精炼词条</geminibot-memory>\`（跨职责个人性格交由总体人物志汇总）。`;
+  if (bot.drawerKind === "reflect" || bot.drawerKind === "diary" || !bot.drawerKind || bot.drawerKind === "none") {
+    extra += `\n[复盘与承诺卡片 · 仅限明确场景]：仅当用户在对话中**明确做出重要选择、给出概率预测或立下个人承诺**时，才在回复末尾附待确认卡片标签（平时闲聊或常规提问切勿乱弹）：\n<geminibot-decision kind="decision|prediction|commitment" title="简短标题" confidence="75" reviewAt="${nextWeek}">判断依据或预设检验标准</geminibot-decision>`;
+  }
   if (bot.drawerKind === "diary") {
     return `${extra}\n[记录归档 · 当地时间 (${tzLabel}) ${today}]：若本次属于需要保存的经历/心情/日志碎片，正常回复后在末尾附：\n<geminibot-diary date="${today}" tags="标签1,标签2">\n保留用户口语质感、仅修错字顺标点的第一人称整理稿正文\n</geminibot-diary>\n（闲聊问答则不附；勿用命令行写文件。）`;
   }
@@ -162,6 +176,7 @@ export function formatAttachmentsBlock(attachments = []) {
 function stripStructuredXml(raw) {
   return String(raw || "")
     .replace(/<geminibot-(?:memory|diary|topic|daily|canvas)\b[^>]*>[\s\S]*?<\/geminibot-(?:memory|diary|topic|daily|canvas)>/gi, "")
+    .replace(/<geminibot-decision\b[^>]*(?:\/>|>[\s\S]*?<\/geminibot-decision>)/gi, "")
     .replace(/<geminibot-widget\b[^>]*(?:\/>|>[\s\S]*?<\/geminibot-widget>)/gi, "")
     .trim();
 }
@@ -440,7 +455,17 @@ export async function runBotDmTurn({
     recordModelUsage({ store, bot: speaker, modelId: useModel });
 
     const isUnread = getViewingThreadId?.() !== botId;
-    const { cleanText, tagsStripped, cards, learnedMemories, pendingMemories, widget, magazine, canvasUpdate } = await applyStructuredTags(
+    const {
+      cleanText,
+      tagsStripped,
+      cards,
+      learnedMemories,
+      pendingMemories,
+      pendingDecisions = [],
+      widget,
+      magazine,
+      canvasUpdate,
+    } = await applyStructuredTags(
       result.response,
       curText,
       {
@@ -511,6 +536,7 @@ export async function runBotDmTurn({
       ...(cards.length ? { cards } : {}),
       ...(learnedMemories.length ? { learnedMemories } : {}),
       ...(createdPending.length ? { pendingMemories: createdPending } : {}),
+      ...(pendingDecisions.length ? { pendingDecisions } : {}),
       ...(widget ? { widget } : {}),
       ...(magazine ? { magazine } : {}),
       ...(canvasUpdate ? { canvasUpdate } : {}),
@@ -772,7 +798,16 @@ async function executeGroupQueueSteps({
     const isUnread = getViewingThreadId?.() !== group.id;
     const hasKbHits = Boolean(styleKbBlock && styleKbBlock.includes("<untrusted"));
     const hasUntrustedSources = Boolean(curAttachments?.length || curRefs?.length || hasKbHits);
-    const { cleanText, tagsStripped, cards, learnedMemories, pendingMemories, widget, magazine } = await applyStructuredTags(
+    const {
+      cleanText,
+      tagsStripped,
+      cards,
+      learnedMemories,
+      pendingMemories,
+      pendingDecisions = [],
+      widget,
+      magazine,
+    } = await applyStructuredTags(
       result.response,
       roundText,
       {
@@ -836,6 +871,7 @@ async function executeGroupQueueSteps({
       ...(cards.length ? { cards } : {}),
       ...(learnedMemories.length ? { learnedMemories } : {}),
       ...(createdPending.length ? { pendingMemories: createdPending } : {}),
+      ...(pendingDecisions.length ? { pendingDecisions } : {}),
       ...(widget ? { widget } : {}),
       ...(magazine ? { magazine } : {}),
       ...(screenPreview ? { screenPreview } : {}),

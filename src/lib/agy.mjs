@@ -806,8 +806,8 @@ const STEP_LABELS = {
   agent_response: "✍️ 正在输入…",
 };
 
-function stripPartialXml(s) {
-  return String(s || "").replace(/<geminibot-(?:diary|topic|daily|widget|memory|canvas)[\s\S]*$/i, "").trim();
+export function stripPartialXml(s) {
+  return String(s || "").replace(/<geminibot-(?:diary|topic|daily|widget|memory|canvas|decision)[\s\S]*$/i, "").trim();
 }
 
 async function ensureDefaultSystemCwd() {

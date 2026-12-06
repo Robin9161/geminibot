@@ -10,7 +10,7 @@ import path from "node:path";
 import { searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
-import { getLocalDate, getLocalDayOfWeek, getLocalNow, getLocalWeekday } from "./lib/time.mjs";
+import { addCalendarDays, getLocalDate, getLocalDayOfWeek, getLocalNow, getLocalWeekday } from "./lib/time.mjs";
 
 export { getLocalNow, getLocalDate, getLocalWeekday, getLocalDayOfWeek };
 
@@ -141,7 +141,7 @@ export async function readDrawerDoc(relPath) {
   const fp = await safeResolveReal(normRel);
   const text = await fs.readFile(fp, "utf-8");
   const lowerRel = normRel.toLowerCase();
-  if (lowerRel.startsWith("digests/")) {
+  if (lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/")) {
     const { hasFrontmatter, body } = parseDiaryFrontmatter(text);
     const cleanBody = hasFrontmatter ? body.trimStart() : text;
     return { relPath: normRel, absPath: fp, text: cleanBody, parsedDiary: null, readOnly: true };
@@ -152,10 +152,13 @@ export async function readDrawerDoc(relPath) {
 
 export async function saveDrawerDoc(relPath, content) {
   const normRel = validateDrawerRelPath(relPath, { forSave: true });
-  if (normRel === DIARY_COMPILATION_REL || normRel.toLowerCase().startsWith("digests/")) {
+  const lowerRel = normRel.toLowerCase();
+  if (normRel === DIARY_COMPILATION_REL || lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/")) {
     const err = new Error(
       normRel === DIARY_COMPILATION_REL
         ? "日记总汇编为自动汇总的只读视图，禁止直接覆盖保存"
+        : lowerRel.startsWith("reviews/decisions/")
+        ? "复盘账本原件由决策复盘台账维护，禁止直接覆盖保存，请通过复盘台账更新状态"
         : "系统生成的周期摘要为只读文件，禁止直接覆盖保存"
     );
     err.code = "READ_ONLY";
@@ -1971,6 +1974,54 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
   }
   cleanText = stripTag(cleanText, cvsRe);
 
+  const pendingDecisions = [];
+  const decRe = /<geminibot-decision\b([^>]*)(?:\/>|>([\s\S]*?)<\/geminibot-decision>)/gi;
+  const validDecKinds = new Set(["decision", "prediction", "commitment"]);
+  const defaultReviewAt = addCalendarDays(getLocalDate(), 7);
+  for (const m of [...cleanText.matchAll(decRe)]) {
+    const attrs = unmaskCode(m[1] || "");
+    const rationale = unmaskCode(m[2] || "").trim();
+    const rawKind = (
+      attrs.match(/\bkind\s*=\s*"([^"]*)"/i)?.[1] ||
+      attrs.match(/\bkind\s*=\s*'([^']*)'/i)?.[1] ||
+      "decision"
+    )
+      .trim()
+      .toLowerCase();
+    const kind = validDecKinds.has(rawKind) ? rawKind : "decision";
+    const rawTitle = (
+      attrs.match(/\btitle\s*=\s*"([^"]*)"/i)?.[1] ||
+      attrs.match(/\btitle\s*=\s*'([^']*)'/i)?.[1] ||
+      ""
+    ).trim();
+    const title = rawTitle || rationale.split(/\n+/)[0]?.slice(0, 60).trim() || "";
+    if (!title) continue;
+    const rawConf =
+      attrs.match(/\bconfidence(?:Pct)?\s*=\s*"([^"]*)"/i)?.[1] ??
+      attrs.match(/\bconfidence(?:Pct)?\s*=\s*'([^']*)'/i)?.[1] ??
+      attrs.match(/\bconfidence(?:Pct)?\s*=\s*(-?\d+(?:\.\d+)?)/i)?.[1];
+    const parsedConf = rawConf !== undefined && String(rawConf).trim() !== "" ? Number(rawConf) : 70;
+    const confidencePct = Number.isFinite(parsedConf)
+      ? Math.max(0, Math.min(100, Math.round(parsedConf)))
+      : 70;
+    const rawReviewAt = (
+      attrs.match(/\breviewAt\s*=\s*"([^"]*)"/i)?.[1] ||
+      attrs.match(/\breviewAt\s*=\s*'([^']*)'/i)?.[1] ||
+      ""
+    ).trim();
+    const reviewAt = normalizeValidDateStr(rawReviewAt, defaultReviewAt);
+    pendingDecisions.push({
+      id: `pd-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+      kind,
+      title: title.slice(0, 120),
+      confidencePct,
+      reviewAt,
+      rationale: rationale.slice(0, 800),
+      status: "pending",
+    });
+  }
+  cleanText = stripTag(cleanText, decRe);
+
   const restoredText = unmaskCode(cleanText).trim();
   return {
     cleanText: restoredText,
@@ -1978,6 +2029,7 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
     cards,
     learnedMemories,
     pendingMemories,
+    pendingDecisions,
     widget,
     magazine: extractMagazineMeta(restoredText),
     canvasUpdate,

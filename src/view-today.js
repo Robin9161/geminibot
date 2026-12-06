@@ -1,15 +1,181 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
+import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
 import {
   findBotByRole,
   fmtGreeting,
+  getFrontendTz,
   getShortcutCmd,
   pickWorkflowGroup,
   renderViewFeedback,
   showToast as defaultShowToast,
+  startReflectReviewForDecision,
 } from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
+
+const DEC_KIND_LABELS = { decision: "重要决策", prediction: "概率预测", commitment: "个人承诺" };
+
+function renderTodayDecisionTracker(state) {
+  const summary = state.decisionsOverview?.decisionSummary || state.decisionSummary || null;
+  const dueItems = Array.isArray(summary?.dueItems) ? summary.dueItems : [];
+  const eveItems = Array.isArray(summary?.commitmentEveItems) ? summary.commitmentEveItems : [];
+  const upcomingItems = Array.isArray(summary?.upcomingItems) ? summary.upcomingItems : [];
+  const cal = summary?.calibration || null;
+  const cStats = summary?.commitmentStats || null;
+  const today = getLocalNow(Date.now(), getFrontendTz(state)).date;
+  const defaultReviewAt = addCalendarDays(today, 7);
+  const draft = state.todayDecisionDraft || {
+    kind: "decision",
+    title: "",
+    confidencePct: "75",
+    reviewAt: defaultReviewAt,
+    rationale: "",
+    error: "",
+  };
+  const formOpen = Boolean(state.todayDecisionFormOpen);
+
+  const accText =
+    cal && cal.totalCount > 0 && cal.actualHitPct !== null
+      ? `命中率 ${cal.actualHitPct}% · Brier ${Number(cal.brierScore ?? 0).toFixed(3)}`
+      : "暂无已复盘预测";
+  const compText =
+    cStats && cStats.completionRatePct !== null
+      ? `承诺兑现 ${cStats.completionRatePct}% (${cStats.fulfilledCount}/${cStats.fulfilledCount + cStats.missedCount})`
+      : "暂无完结承诺";
+
+  return `
+    <div id="today-decision-tracker" class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("compass", 15)}<span>复盘与承诺追踪</span></span>
+          <span class="gb-badge-sm" style="color:var(--accent);">${escapeHtml(accText)}</span>
+          <span class="gb-badge-sm" style="color:#10B981;">${escapeHtml(compText)}</span>
+        </div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          <button type="button" id="today-dec-toggle-form" class="gb-btn ${formOpen ? "active" : ""}">
+            ${icon("plus", 13)}<span>${formOpen ? "收起表单" : "记一条决策 / 预测 / 承诺"}</span>
+          </button>
+          <button type="button" id="today-go-calibration" class="gb-btn">
+            ${icon("barChart", 13)}<span>校准与言行对照</span>${icon("arrowRight", 13)}
+          </button>
+        </div>
+      </div>
+
+      ${
+        formOpen
+          ? `<div id="today-dec-form" class="gb-decision-form" style="padding:12px;border-radius:12px;background:var(--bg-1);border:1px solid var(--accent);display:flex;flex-direction:column;gap:9px;">
+              <div style="font-weight:700;font-size:12.5px;">记一条重要决策 / 概率预测 / 个人承诺</div>
+              ${
+                draft.error
+                  ? `<div role="alert" style="font-size:12px;color:#FCA5A5;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.4);padding:7px 10px;border-radius:8px;">⚠️ ${escapeHtml(draft.error)}</div>`
+                  : ""
+              }
+              <div class="gb-form-3col">
+                <div>
+                  <label class="gb-field-label" for="today-dec-kind">类型</label>
+                  <select id="today-dec-kind" class="gb-input" style="padding:7px 10px;">
+                    <option value="decision" ${draft.kind === "decision" ? "selected" : ""}>重要决策</option>
+                    <option value="prediction" ${draft.kind === "prediction" ? "selected" : ""}>概率预测</option>
+                    <option value="commitment" ${draft.kind === "commitment" ? "selected" : ""}>个人承诺</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="gb-field-label" for="today-dec-conf">置信度 (0–100%)</label>
+                  <input id="today-dec-conf" type="number" min="0" max="100" class="gb-input" style="padding:7px 10px;" value="${escapeHtml(String(draft.confidencePct ?? "75"))}" />
+                </div>
+                <div>
+                  <label class="gb-field-label" for="today-dec-date">计划复盘日</label>
+                  <input id="today-dec-date" type="date" class="gb-input" style="padding:7px 10px;" value="${escapeHtml(draft.reviewAt || defaultReviewAt)}" />
+                </div>
+              </div>
+              <div>
+                <label class="gb-field-label" for="today-dec-title">标题 / 预测内容 / 承诺事项</label>
+                <input id="today-dec-title" class="gb-input" value="${escapeHtml(draft.title || "")}" placeholder="例如：本月底前完成桌面端全量自动化测试上线" />
+              </div>
+              <div>
+                <label class="gb-field-label" for="today-dec-rationale">判断依据或检验标准（可选）</label>
+                <textarea id="today-dec-rationale" class="gb-input" rows="2" placeholder="写下关键前提假设、风险点或到期验收标准…">${escapeHtml(draft.rationale || "")}</textarea>
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+                <button type="button" id="today-dec-cancel" class="gb-btn">取消</button>
+                <button type="button" id="today-dec-submit" class="gb-btn gb-btn-primary">${icon("check", 13)}<span>记入复盘账本</span></button>
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        eveItems.length
+          ? `<div style="padding:10px 12px;border-radius:11px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.45);display:flex;flex-direction:column;gap:5px;">
+              <div style="font-weight:700;font-size:12.5px;color:#FBBF24;">⏰ 明日即将到期的个人承诺 (${eveItems.length})</div>
+              ${eveItems
+                .map(
+                  (c) => `<div style="font-size:12px;color:var(--fg-1);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <span>• ${escapeHtml(c.title)}</span>
+                    <span style="color:var(--fg-3);">到期 ${escapeHtml(c.reviewAt)} · 置信 ${escapeHtml(String(c.confidencePct))}%</span>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        dueItems.length
+          ? `<div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:700;color:var(--fg-1);">🪞 到期待复盘条目 (${dueItems.length})</div>
+              ${dueItems
+                .map((d) => {
+                  const isOverdue = d.reviewAt && d.reviewAt < today;
+                  const isRevOpen = state.todayReviewOpenId === d.id;
+                  return `<div data-today-due-card="${escapeHtml(d.id)}" style="padding:11px 12px;border-radius:11px;background:var(--bg-1);border:1px solid ${isOverdue ? "rgba(239,68,68,0.4)" : "var(--bd)"};display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                          <span class="gb-badge-sm">${escapeHtml(DEC_KIND_LABELS[d.kind] || d.kind)}</span>
+                          <span style="font-weight:700;font-size:13px;">${escapeHtml(d.title)}</span>
+                        </div>
+                        <div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;">
+                          预设置信度 ${escapeHtml(String(d.confidencePct))}% · 计划复盘 ${escapeHtml(d.reviewAt)}
+                          ${isOverdue ? `<span style="color:#F87171;font-weight:600;"> · 已逾期</span>` : ""}
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        <button type="button" class="gb-mini-btn" data-today-rev-open="${escapeHtml(d.id)}" style="color:var(--accent);">${icon("check", 12)}<span>就地复盘</span></button>
+                        <button type="button" class="gb-mini-btn" data-today-reflect="${escapeHtml(d.id)}">${icon("message", 12)}<span>请反思师复盘偏差</span></button>
+                      </div>
+                    </div>
+                    ${
+                      isRevOpen
+                        ? `<div style="padding:9px 10px;border-radius:9px;background:var(--bg-2);border:1px solid var(--accent);display:flex;flex-direction:column;gap:7px;">
+                            <div class="gb-form-2col">
+                              <select data-rev-res="1" class="gb-input" style="padding:5px 8px;font-size:12px;" aria-label="选择复盘结果">
+                                <option value="true">${d.kind === "commitment" ? "✅ 已兑现" : "✅ 命中 / 符合预期"}</option>
+                                <option value="false">${d.kind === "commitment" ? "❌ 未兑现" : "❌ 未命中 / 出现偏差"}</option>
+                                <option value="cancelled">🚫 已取消</option>
+                              </select>
+                              <input data-rev-note="1" class="gb-input" style="padding:5px 8px;font-size:12px;" placeholder="实际结果简述（可选）" />
+                            </div>
+                            <input data-rev-dev="1" class="gb-input" style="padding:5px 8px;font-size:12px;" placeholder="偏差归因（如：低估耗时 / 精力约束 / 信息盲区，可选）" />
+                            <div style="display:flex;justify-content:flex-end;gap:6px;">
+                              <button type="button" class="gb-mini-btn" data-today-rev-cancel="${escapeHtml(d.id)}">取消</button>
+                              <button type="button" class="gb-mini-btn" data-today-rev-save="${escapeHtml(d.id)}" style="color:var(--accent);font-weight:700;">保存复盘</button>
+                            </div>
+                          </div>`
+                        : ""
+                    }
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : `<div style="padding:11px 13px;border-radius:10px;background:var(--bg-1);border:1px dashed var(--bd);font-size:12px;color:var(--fg-3);">
+              今日暂无到期待复盘条目${upcomingItems.length ? `（未来 7 天还有 ${upcomingItems.length} 条待复盘）` : " · 点击上方「记一条」可手动添加决策、预测或承诺"}
+            </div>`
+      }
+    </div>
+  `;
+}
 
 export function renderTodayView(state) {
   if (state?.bootLoading && !(state.bots || []).length) {
@@ -258,6 +424,8 @@ export function renderTodayView(state) {
         }
       </div>
 
+      ${renderTodayDecisionTracker(state)}
+
       <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("clock", 15)}<span>记忆回响 · 历史上的今天 / N 个月前</span></span>
@@ -478,4 +646,162 @@ export function bindTodayView(ctx) {
     if (grp) selectThread(grp.id, true, true);
     else showToast("⚠️ 暂无可用群聊，请先在侧栏新建群聊");
   });
+
+  // 复盘与承诺追踪卡片交互
+  const ensureTodayDraft = () => {
+    const today = getLocalNow(Date.now(), getFrontendTz(state)).date;
+    state.todayDecisionDraft ||= {
+      kind: "decision",
+      title: "",
+      confidencePct: "75",
+      reviewAt: addCalendarDays(today, 7),
+      rationale: "",
+      error: "",
+    };
+    return state.todayDecisionDraft;
+  };
+  const syncDecisionDraftFromDom = () => {
+    const d = ensureTodayDraft();
+    const kEl = host.querySelector("#today-dec-kind");
+    const tEl = host.querySelector("#today-dec-title");
+    const cEl = host.querySelector("#today-dec-conf");
+    const dEl = host.querySelector("#today-dec-date");
+    const rEl = host.querySelector("#today-dec-rationale");
+    if (kEl) d.kind = kEl.value;
+    if (tEl) d.title = tEl.value;
+    if (cEl) d.confidencePct = cEl.value;
+    if (dEl) d.reviewAt = dEl.value;
+    if (rEl) d.rationale = rEl.value;
+    return d;
+  };
+
+  host.querySelector("#today-dec-toggle-form")?.addEventListener("click", () => {
+    state.todayDecisionFormOpen = !Boolean(state.todayDecisionFormOpen);
+    if (state.todayDecisionFormOpen) ensureTodayDraft();
+    else if (state.todayDecisionDraft) state.todayDecisionDraft.error = "";
+    renderMain?.();
+  });
+  host.querySelector("#today-dec-cancel")?.addEventListener("click", () => {
+    state.todayDecisionFormOpen = false;
+    state.todayDecisionDraft = null;
+    renderMain?.();
+  });
+  host.querySelector("#today-go-calibration")?.addEventListener("click", () => {
+    state.atlasScrollToCalibration = true;
+    setView("atlas");
+  });
+  for (const sel of ["#today-dec-kind", "#today-dec-title", "#today-dec-conf", "#today-dec-date", "#today-dec-rationale"]) {
+    host.querySelector(sel)?.addEventListener("input", syncDecisionDraftFromDom);
+    host.querySelector(sel)?.addEventListener("change", syncDecisionDraftFromDom);
+  }
+  host.querySelector("#today-dec-submit")?.addEventListener("click", async () => {
+    const draft = syncDecisionDraftFromDom();
+    const title = String(draft.title || "").trim();
+    const rawConf = String(draft.confidencePct ?? "").trim();
+    const reviewAt = String(draft.reviewAt || "").trim();
+    if (!title) {
+      draft.error = "请填写决策、预测或承诺标题";
+      state.todayDecisionFormOpen = true;
+      renderMain?.();
+      return showToast("⚠️ " + draft.error);
+    }
+    if (rawConf === "") {
+      draft.error = "请输入 0–100 的置信度（%）";
+      state.todayDecisionFormOpen = true;
+      renderMain?.();
+      return showToast("⚠️ " + draft.error);
+    }
+    const confNum = Number(rawConf);
+    if (!Number.isFinite(confNum) || confNum < 0 || confNum > 100) {
+      draft.error = "置信度需为 0 到 100 之间的数字";
+      state.todayDecisionFormOpen = true;
+      renderMain?.();
+      return showToast("⚠️ " + draft.error);
+    }
+    if (reviewAt && !/^\d{4}-\d{2}-\d{2}$/.test(reviewAt)) {
+      draft.error = "复盘日期格式需为 YYYY-MM-DD";
+      state.todayDecisionFormOpen = true;
+      renderMain?.();
+      return showToast("⚠️ " + draft.error);
+    }
+
+    const submitBtn = host.querySelector("#today-dec-submit");
+    if (submitBtn) submitBtn.disabled = true;
+    let res;
+    try {
+      res = await callTool(
+        app,
+        "app_insights",
+        {
+          action: "decision_create",
+          kind: draft.kind || "decision",
+          title,
+          confidencePct: Math.round(confNum),
+          reviewAt: reviewAt || undefined,
+          rationale: String(draft.rationale || "").trim(),
+        },
+        { actionLabel: "记入复盘账本", showToast }
+      );
+    } finally {
+      if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
+    }
+
+    if (!res.ok) {
+      // 失败严格保留用户输入草稿
+      draft.error = res.error || "保存失败，请检查输入后重试";
+      state.todayDecisionFormOpen = true;
+      renderMain?.();
+      return res;
+    }
+
+    state.todayDecisionDraft = null;
+    state.todayDecisionFormOpen = false;
+    if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+    if (res.data?.calibration) state.decisionsOverview = res.data;
+    await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
+    renderMain?.();
+    showToast("✅ 已记入复盘账本");
+    return res;
+  });
+
+  const summaryItems = (state.decisionsOverview?.decisionSummary || state.decisionSummary)?.dueItems || [];
+  host.querySelectorAll("[data-today-rev-open]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.todayReviewOpenId = state.todayReviewOpenId === b.dataset.todayRevOpen ? null : b.dataset.todayRevOpen;
+      renderMain?.();
+    })
+  );
+  host.querySelectorAll("[data-today-rev-cancel]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.todayReviewOpenId = null;
+      renderMain?.();
+    })
+  );
+  host.querySelectorAll("[data-today-rev-save]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const id = b.dataset.todayRevSave;
+      const box = b.closest("[data-today-due-card]");
+      const val = box?.querySelector("[data-rev-res]")?.value || "true";
+      const outcomeNote = box?.querySelector("[data-rev-note]")?.value.trim() || "";
+      const deviationNote = box?.querySelector("[data-rev-dev]")?.value.trim() || "";
+      const payload =
+        val === "cancelled"
+          ? { action: "decision_review", decisionId: id, status: "cancelled", outcome: null, outcomeNote, deviationNote }
+          : { action: "decision_review", decisionId: id, outcome: val === "true", outcomeNote, deviationNote };
+      const res = await callTool(app, "app_insights", payload, { actionLabel: "保存复盘结论", showToast });
+      if (!res.ok) return;
+      state.todayReviewOpenId = null;
+      if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+      if (res.data?.calibration) state.decisionsOverview = res.data;
+      await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
+      renderMain?.();
+      showToast("✅ 已更新复盘结论");
+    })
+  );
+  host.querySelectorAll("[data-today-reflect]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const rec = summaryItems.find((x) => x && x.id === b.dataset.todayReflect);
+      if (rec) void startReflectReviewForDecision({ state, selectThread, showToast }, rec);
+    })
+  );
 }

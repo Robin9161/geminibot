@@ -155,3 +155,31 @@ export function getLocalWeekday(dateStr) {
   const day = Number.isNaN(d.getTime()) ? getLocalDayOfWeek() : d.getUTCDay();
   return "周" + ["日", "一", "二", "三", "四", "五", "六"][day];
 }
+
+/**
+ * 严格校验 YYYY-MM-DD 是否为真实公历日期（拒绝 2026-02-30、2026-13-01 等非法日期）。
+ * @param {unknown} dateStr
+ * @returns {boolean}
+ */
+export function isStrictCalendarDate(dateStr) {
+  const s = String(dateStr ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+/**
+ * 基于 UTC 日历对 YYYY-MM-DD 执行精确天数偏移（跨月、跨年、闰年安全）。
+ * @param {string} dateStr
+ * @param {number} deltaDays
+ * @returns {string}
+ */
+export function addCalendarDays(dateStr, deltaDays = 0) {
+  const clean = String(dateStr ?? "").trim().replace(/\//g, "-");
+  const base = isStrictCalendarDate(clean) ? clean : getLocalDate();
+  const [y, m, d] = base.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + Number(deltaDays || 0)));
+  return dt.toISOString().slice(0, 10);
+}
