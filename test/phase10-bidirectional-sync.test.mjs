@@ -26,7 +26,7 @@ import {
   normalizeSyncRelPath,
 } from "../src/lib/sync-merge.mjs";
 import { createMountDirBackend, createWebDavBackend } from "../src/lib/webdav-client.mjs";
-import { collectSyncFiles } from "../src/nas-sync.mjs";
+import { buildRsyncArgs, collectSyncFiles, shouldSkipSyncPath } from "../src/nas-sync.mjs";
 import { appendThreadMessage, deleteThreadMessage, readThread } from "../src/thread-store.mjs";
 import { createTmpWorkspace } from "./helpers/tmp-workspace.mjs";
 
@@ -648,6 +648,82 @@ describe("Phase 10B · 绿联 NAS 异构双向无损同步（MountDir ↔ WebDAV
       await fs.rm(nasRoot, { recursive: true, force: true });
       await fs.rm(wsB, { recursive: true, force: true });
       await wsA.cleanup();
+    }
+  });
+
+  it("5. shouldSkipSyncPath 跳过 *.bak.* 且仅更新本机同步状态时不触发无效轮转与次轮重传", async () => {
+    assert.equal(shouldSkipSyncPath("state/store.json.bak.1", "store.json.bak.1"), true);
+    assert.equal(shouldSkipSyncPath("state/store.json.bak.3", "store.json.bak.3"), true);
+    assert.equal(shouldSkipSyncPath("diaries/entries/bak-note.md", "bak-note.md"), false);
+    assert.equal(buildRsyncArgs("user@host:/dst").includes("--exclude=*.bak.[0-9]*"), true);
+
+    const ws = await createTmpWorkspace();
+    const nasRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gb-bak-skip-nas-"));
+    try {
+      const dev = { deviceId: "dev-bak-1", name: "Win主机", aliases: ["Win"], platform: "win32" };
+      const be = createMountDirBackend(nasRoot);
+      const mgr = createStoreManager({ getWorkspaceDirFn: () => ws.dir });
+      await mgr.loadStore();
+      mgr.getStore().studio.nasBackup = {
+        ...mgr.getStore().studio.nasBackup,
+        enabled: true,
+        mode: "mount",
+        mountPath: nasRoot,
+        syncMode: "bidirectional",
+      };
+      await mgr.persistStore();
+
+      // 修改一处共享字段触发一次真正 store.json 落盘，从而生成 store.json.bak.1
+      mgr.getStore().studio.briefFocus = "系统工程";
+      await mgr.persistStore();
+      const bak1Path = path.join(ws.stateDir, "store.json.bak.1");
+      assert.equal(fsSync.existsSync(bak1Path), true);
+      const bak1Before = await fs.readFile(bak1Path, "utf-8");
+
+      const res1 = await runBidirectionalSync({
+        workspaceDir: ws.dir,
+        backend: be,
+        deviceIdentity: dev,
+        localDeviceState: mgr.getLocalDeviceState(),
+        storeMgr: mgr,
+      });
+      assert.equal(res1.ok, true);
+      assert.equal((res1.conflicts || []).length, 0);
+
+      // 模拟真实 cluster-runtime.syncNow()：仅写回本机同步进度并 persistStore()
+      mgr.getStore().studio.nasBackup.lastSyncAt = res1.syncedAt;
+      mgr.getStore().studio.nasBackup.lastStatus = res1.message;
+      mgr.getStore().studio.nasBackup.lastFilesSynced = res1.filesSynced;
+      mgr.getStore().studio.nasBackup.lastError = "";
+      await mgr.persistStore();
+      assert.equal(
+        await fs.readFile(bak1Path, "utf-8"),
+        bak1Before,
+        "仅更新本机同步进度时 store.json 未变更，不得无效轮转覆盖 store.json.bak.1"
+      );
+
+      const res2 = await runBidirectionalSync({
+        workspaceDir: ws.dir,
+        backend: be,
+        deviceIdentity: dev,
+        localDeviceState: mgr.getLocalDeviceState(),
+        storeMgr: mgr,
+      });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.pulled, 0, "仅更新本机 lastSyncAt 后二次同步 pulled 必须为 0");
+      assert.equal(res2.pushed, 0, "仅更新本机 lastSyncAt 后二次同步 pushed 必须为 0");
+      assert.equal((res2.conflicts || []).length, 0);
+
+      const remoteStateFiles = await be.listDir("state");
+      assert.equal(
+        remoteStateFiles.some((x) => /\.bak\.\d+$/i.test(x.name || "")),
+        false,
+        "远端 NAS state/ 不应包含任何 *.bak.* 本机轮转备份文件"
+      );
+    } finally {
+      closeIndexDb(ws.dir);
+      await fs.rm(nasRoot, { recursive: true, force: true });
+      await ws.cleanup();
     }
   });
 });

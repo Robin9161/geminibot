@@ -4,6 +4,14 @@
 
 ---
 
+## [6.1.1] - 2026-12-06
+
+### 双向同步幂等与本地备份保护修复（Sync & Storage Fix）
+- **排除本机轮转备份文件同步（`src/nas-sync.mjs`）**：在 `shouldSkipSyncPath` 与 `buildRsyncArgs` 中跳过 `*.bak.<N>`（如 `store.json.bak.1~3`）本机原子写崩溃轮转文件，防止本机同步与跨机双端同步将其反复上传或互相覆盖。
+- **消除仅更新本机同步状态时的无效轮转（`src/lib/store-manager.mjs`）**：在 `persistStore()` 中若剥离本机独占字段后写入 `state/store.json` 的内容与磁盘完全一致，跳过 `rotateBackups` 与重写 `store.json`（保留合法损坏检测），保证真实双向同步在更新 `lastSyncAt` 后仍严格满足次轮零拉取/零推送幂等。
+
+---
+
 ## [6.1.0] - 2026-12-06
 
 ### 多设备异构 NAS 双向无损同步（Multi-Device Sync & Cluster）
