@@ -682,7 +682,14 @@ function matchMentionCandidate(rawTokNfc, candRaw) {
   };
 }
 
-function isClusterHostAuthorized(clusterRuntime) {
+async function isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn = null) {
+  if (typeof isHostAuthorizedFn === "function") {
+    const allowed = Boolean(await Promise.resolve(isHostAuthorizedFn()).catch(() => false));
+    if (!allowed) {
+      stopFeishuBridge();
+    }
+    return allowed;
+  }
   if (
     clusterRuntime?.isBidirectionalActive?.() &&
     typeof clusterRuntime.isHoldingFeishuHost === "function" &&
@@ -1224,6 +1231,7 @@ export async function handleFeishuCardAction({
   activeJobs = null,
   getViewingThreadId = null,
   clusterRuntime = null,
+  isHostAuthorizedFn = null,
   loadSecretsFn,
   secrets = {},
   sendReplyFn = sendFeishuMessage,
@@ -1242,7 +1250,7 @@ export async function handleFeishuCardAction({
       },
     };
   }
-  if (!isClusterHostAuthorized(clusterRuntime)) {
+  if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
     return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
   }
   if (!val || typeof val !== "object") return { toast: { type: "info", content: "已收到操作" } };
@@ -1425,13 +1433,14 @@ export async function handleFeishuMenuEvent({
   threads = {},
   persistStore,
   clusterRuntime = null,
+  isHostAuthorizedFn = null,
   loadSecretsFn,
   secrets = {},
   sendReplyFn = sendFeishuMessage,
 }) {
   const auth = isAuthorized(store, openId, "p2p");
   if (!auth.ok) return { ok: false, error: auth.reason };
-  if (!isClusterHostAuthorized(clusterRuntime)) return { ok: false, error: "NOT_FEISHU_HOST" };
+  if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) return { ok: false, error: "NOT_FEISHU_HOST" };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
   const creds = await resolveFeishuCreds(store, secrets, loadSecretsFn);
   const clusterStatus = clusterRuntime?.getStatus?.() || null;
@@ -1888,6 +1897,7 @@ export function createFeishuEventHandlers({
   onBotMenu,
   syncBeforeAuthFn = null,
   clusterRuntime = null,
+  isHostAuthorizedFn = null,
   pairPath = null,
   sendReplyFn = (opts) => sendFeishuMessage(opts),
   nowFn = Date.now,
@@ -1997,7 +2007,7 @@ export function createFeishuEventHandlers({
           }
           return;
         }
-        if (!isClusterHostAuthorized(clusterRuntime)) {
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
           return;
         }
 
@@ -2135,7 +2145,7 @@ export function createFeishuEventHandlers({
             },
           };
         }
-        if (!isClusterHostAuthorized(clusterRuntime)) {
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
           return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
         }
 
@@ -2150,6 +2160,7 @@ export function createFeishuEventHandlers({
           store,
           persistStore,
           clusterRuntime,
+          isHostAuthorizedFn,
         });
       } catch (e) {
         bridge.lastError = e.message;
@@ -2167,7 +2178,7 @@ export function createFeishuEventHandlers({
         if (!auth.ok) {
           return { ok: false, error: auth.reason };
         }
-        if (!isClusterHostAuthorized(clusterRuntime)) {
+        if (!(await isClusterHostAuthorized(clusterRuntime, isHostAuthorizedFn))) {
           return { ok: false, error: "NOT_FEISHU_HOST" };
         }
         if (eventKey && onBotMenu) {
@@ -2190,6 +2201,7 @@ export async function startFeishuBridge({
   onBotMenu,
   syncBeforeAuthFn = null,
   clusterRuntime = null,
+  isHostAuthorizedFn = null,
 }) {
   stopFeishuBridge();
   const cfg = store?.studio?.feishu || {};
@@ -2226,6 +2238,7 @@ export async function startFeishuBridge({
       onBotMenu,
       syncBeforeAuthFn,
       clusterRuntime,
+      isHostAuthorizedFn,
       sendReplyFn: (opts) => sendFeishuMessage({ appId, appSecret: secret, ...opts }),
     });
     const eventDispatcher = new Lark.EventDispatcher({}).register(handlers);

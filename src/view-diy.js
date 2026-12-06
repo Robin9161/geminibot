@@ -813,7 +813,7 @@ export function renderDiyView(state) {
                                   <div style="font-size:11px;color:var(--fg-3);margin-top:2px;">ID: <code>${escapeHtml(d.deviceId)}</code> · 平台: ${escapeHtml(d.platform || "-")} · 角色: ${escapeHtml(d.feishuRole || "primary")}${d.aliases?.length ? ` · 别名: ${escapeHtml(d.aliases.join(" / "))}` : ""}</div>
                                 </div>
                                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                                  ${!d.isPrimaryHost ? `<button type="button" class="gb-mini-btn" data-set-primary-dev="${escapeHtml(d.deviceId)}">设为首选主控</button>` : ""}
+                                  ${!d.isPrimaryHost ? `<button type="button" class="gb-mini-btn" data-set-primary-dev="${escapeHtml(d.deviceId)}" ${d.feishuRole === "worker" ? 'disabled title="worker 节点（未配飞书凭据）不可设为首选主控"' : ""}>设为首选主控</button>` : ""}
                                   ${!d.isSelf ? `<button type="button" class="gb-mini-btn" style="color:#F87171;" data-revoke-dev="${escapeHtml(d.deviceId)}" data-revoke-name="${escapeHtml(d.name)}">吊销踢出</button>` : ""}
                                 </div>
                               </div>`;

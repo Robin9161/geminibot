@@ -27,7 +27,13 @@ import {
   stopFeishuBridge,
   writeDaemonHeartbeat,
 } from "./feishu-bridge.mjs";
-import { checkAndPushMorningBrief, createDaemonStateController, routeDaemonEvent } from "./lib/daemon-controller.mjs";
+import {
+  checkAndPushMorningBrief,
+  createDaemonStateController,
+  reconcileDaemonWriterLease,
+  resolveDaemonFeishuHostAllowed,
+  routeDaemonEvent,
+} from "./lib/daemon-controller.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { atomicWriteJson, CorruptFileError, readJsonStrict, rotateBackups, withFileLock } from "./lib/storage.mjs";
 import {
@@ -369,16 +375,24 @@ async function ensureLeaseBeforeLocalWrite() {
   return res.ok;
 }
 
+async function checkDaemonFeishuHostAllowed() {
+  const wsDir = getWorkspaceDir();
+  const isBidi = Boolean(store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional");
+  if (!isBidi) return true;
+  const srv = await isServerOnline({ workspaceDir: wsDir });
+  return resolveDaemonFeishuHostAllowed({
+    workspaceDir: wsDir,
+    isBidirectional: true,
+    serverOnline: Boolean(srv?.online),
+    isClusterHoldingHostFn: () => clusterRuntime.isHoldingFeishuHost(),
+    loadLocalDeviceStateFn: loadLocalDeviceState,
+  });
+}
+
 async function bootBridge() {
   await reloadState();
   lastConnectedBridgeFingerprint = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
-  const wsDir = getWorkspaceDir();
-  const isBidi = Boolean(store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional");
-  let localHostAllowed = true;
-  if (isBidi) {
-    const localDev = await loadLocalDeviceState(wsDir).catch(() => null);
-    localHostAllowed = clusterRuntime.isHoldingFeishuHost() || Boolean(localDev?.feishuLocal?.holdingFeishuHost);
-  }
+  const localHostAllowed = await checkDaemonFeishuHostAllowed();
   if (localHostAllowed && store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
     await startFeishuBridge({
       store,
@@ -387,6 +401,7 @@ async function bootBridge() {
       saveAttachmentFn: saveAttachment,
       syncBeforeAuthFn: syncBridgeConfigIfChanged,
       clusterRuntime,
+      isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
       onIncomingMessage: async (msg) => {
         if (daemonCtrl.isRecoveryMode()) {
           const reply =
@@ -459,6 +474,7 @@ async function bootBridge() {
               activeJobs,
               getViewingThreadId: () => null,
               clusterRuntime,
+              isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
               loadSecretsFn: loadSecrets,
               secrets,
             });
@@ -496,6 +512,7 @@ async function bootBridge() {
               threads,
               persistStore,
               clusterRuntime,
+              isHostAuthorizedFn: checkDaemonFeishuHostAllowed,
               loadSecretsFn: loadSecrets,
               secrets,
             });
@@ -509,6 +526,25 @@ async function bootBridge() {
   await writeDaemonHeartbeat();
 }
 
+await reloadState().catch(() => {});
+if (!daemonCtrl.isRecoveryMode()) {
+  const initWs = getWorkspaceDir();
+  const initSrv = await isServerOnline({ workspaceDir: initWs }).catch(() => ({ online: false }));
+  const initLease = await reconcileDaemonWriterLease({
+    workspaceDir: initWs,
+    recoveryMode: false,
+    serverOnline: Boolean(initSrv?.online),
+    holdingWriterLease,
+    acquireFn: ({ workspaceDir }) => acquireWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    renewFn: ({ workspaceDir }) => renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    releaseFn: ({ workspaceDir }) => releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+  });
+  holdingWriterLease = initLease.holdingWriterLease;
+  if (holdingWriterLease && store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
+    await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => {});
+  }
+}
+
 await bootBridge().catch((err) => {
   log.error("Feishu daemon 初始化异常，进入待恢复守护态", { error: err });
 });
@@ -520,14 +556,19 @@ setInterval(async () => {
   try {
     const wsDir = getWorkspaceDir();
     const srv = await isServerOnline({ workspaceDir: wsDir });
-    if (srv.online) {
-      if (holdingWriterLease) {
-        await releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
-        holdingWriterLease = false;
-      }
-    } else if (holdingWriterLease) {
-      const renewed = await renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
-      holdingWriterLease = renewed.ok;
+    const leaseStep = await reconcileDaemonWriterLease({
+      workspaceDir: wsDir,
+      recoveryMode: daemonCtrl.isRecoveryMode(),
+      serverOnline: Boolean(srv?.online),
+      holdingWriterLease,
+      acquireFn: ({ workspaceDir }) => acquireWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+      renewFn: ({ workspaceDir }) => renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+      releaseFn: ({ workspaceDir }) => releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir }),
+    });
+    holdingWriterLease = leaseStep.holdingWriterLease;
+    if (leaseStep.action === "acquired" && store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
+      await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => {});
+      clusterRuntime.triggerDispatchPollNow?.();
     }
 
     await syncBridgeConfigIfChanged();
@@ -537,8 +578,7 @@ setInterval(async () => {
       return;
     }
     if (store.studio?.nasBackup?.enabled && store.studio?.nasBackup?.syncMode === "bidirectional") {
-      const localDev = await loadLocalDeviceState(wsDir).catch(() => null);
-      const localHostAllowed = Boolean(localDev?.feishuLocal?.holdingFeishuHost) || clusterRuntime.isHoldingFeishuHost();
+      const localHostAllowed = await checkDaemonFeishuHostAllowed();
       const feishuConnected = getFeishuStatus(store.studio?.feishu, { ignoreDaemon: true }).state === "connected";
       if (!localHostAllowed && feishuConnected) {
         stopFeishuBridge();

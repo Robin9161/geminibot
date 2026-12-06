@@ -285,6 +285,9 @@ export function createClusterRuntime({
       });
 
       await persistHoldingFlagIfChanged(wsDir, Boolean(leaseRes?.holding));
+      if (leaseRes?.holding) {
+        wasHoldingFeishuHost = true;
+      }
 
       if (stopping) {
         return {
@@ -693,7 +696,7 @@ export function createClusterRuntime({
       await Promise.allSettled(inflight);
     }
     await flushDirtyPaths().catch(() => {});
-    if (wasHoldingFeishuHost) {
+    if (wasHoldingFeishuHost || lastPersistedHolding) {
       wasHoldingFeishuHost = false;
       const backend = await resolveBackend().catch(() => null);
       const { wsDir, dev } = await ensureDeviceAndLocalState().catch(() => ({ wsDir: getWorkspaceDirFn(), dev: null }));
@@ -794,6 +797,15 @@ export function createClusterRuntime({
       return { ok: false, error: "BACKEND_NOT_READY", message: "尚未开启 NAS 双向同步，无法设置远端设备主控" };
     }
     if (feishuRole === "primary") {
+      const devices = await listClusterDevices(backend, { nowFn, includeRevoked: false }).catch(() => []);
+      const targetDev = devices.find((d) => d.deviceId === tid);
+      if (!targetDev || targetDev.feishuRole === "worker") {
+        return {
+          ok: false,
+          error: "TARGET_DEVICE_WORKER_OR_INVALID",
+          message: "目标设备当前为纯执行节点（worker，可能尚未配置飞书凭据），无法设为首选飞书主控；请先在该设备导入加密配对包并将角色设为 standby/primary。",
+        };
+      }
       const res = await setClusterPrimaryFeishuHost(backend, { primaryDeviceId: tid, nowFn });
       await refreshClusterMetadata(backend, wsDir);
       return { ok: res.ok, targetDeviceId: tid, feishuRole, lease: res.lease || cachedLease };

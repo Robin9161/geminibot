@@ -11,6 +11,7 @@ import { JSDOM } from "jsdom";
 import {
   buildDevicesControlCard,
   buildOfflineDeviceChoiceCard,
+  createFeishuEventHandlers,
   dispatchFeishuMessage,
   handleFeishuCardAction,
   handleFeishuMenuEvent,
@@ -23,6 +24,7 @@ import {
   releaseRemoteJobLock,
 } from "../src/lib/cluster-lease.mjs";
 import { createClusterRuntime } from "../src/lib/cluster-runtime.mjs";
+import { reconcileDaemonWriterLease, resolveDaemonFeishuHostAllowed } from "../src/lib/daemon-controller.mjs";
 import { loadOrCreateDeviceIdentity, updateDeviceIdentity } from "../src/lib/device-identity.mjs";
 import {
   claimNextInboxTask,
@@ -893,6 +895,80 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       await withDeviceEnv(filesB, () => rtB.stop());
       const localBAfterStop = await withDeviceEnv(filesB, () => loadLocalDeviceState(wsB.dir));
       assert.equal(localBAfterStop.feishuLocal.holdingFeishuHost, false);
+
+      // 4d-2b. 禁止将远端 worker 节点（无飞书凭据）设为首选主控（Minor #1）
+      const devCIdentity = await withDeviceEnv(filesC, () => loadOrCreateDeviceIdentity());
+      const assignWorkerRes = await withDeviceEnv(filesA, () =>
+        rtA.setDeviceFeishuRole({ targetDeviceId: devCIdentity.deviceId, feishuRole: "primary" })
+      );
+      assert.equal(assignWorkerRes.ok, false);
+      assert.equal(assignWorkerRes.error, "TARGET_DEVICE_WORKER_OR_INVALID");
+
+      // 4d-2c. 同机 server+daemon 共存下 daemon 的 WS 鉴权放行与 server 离线后 daemon 自动取得写租约（Blocking #1 + Minor #2）
+      const samePcStore = {
+        studio: {
+          nasBackup: { enabled: true, mode: "mount", syncMode: "bidirectional", mountPath: nasRoot },
+          feishu: { enabled: true, appId: "cli_samepc", ownerOpenIds: ["ou_owner"], defaultChatId: "oc_samepc" },
+        },
+        bots: [{ id: "bot-d", name: "日记师", enabled: true }],
+      };
+      // 模拟同机 server 已将 holdingFeishuHost=true 写入 local-device.json，而 daemon 的 clusterRuntime.isHoldingFeishuHost() 为 false
+      await withDeviceEnv(filesA, () => rtA.tickHeartbeatAndLease());
+      const daemonCheckSamePc = () =>
+        resolveDaemonFeishuHostAllowed({
+          workspaceDir: wsA.dir,
+          isBidirectional: true,
+          serverOnline: true,
+          isClusterHoldingHostFn: () => false,
+          loadLocalDeviceStateFn: () => withDeviceEnv(filesA, () => loadLocalDeviceState(wsA.dir)),
+        });
+      let wsIncomingDelivered = 0;
+      const wsHandlers = createFeishuEventHandlers({
+        store: samePcStore,
+        clusterRuntime: { isBidirectionalActive: () => true, isHoldingFeishuHost: () => false },
+        isHostAuthorizedFn: daemonCheckSamePc,
+        onIncomingMessage: async () => {
+          wsIncomingDelivered++;
+        },
+        sendReplyFn: async () => ({ ok: true }),
+      });
+      await wsHandlers["im.message.receive_v1"]({
+        sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+        message: { message_id: "m_samepc_1", chat_id: "oc_samepc", chat_type: "p2p", message_type: "text", content: JSON.stringify({ text: "hello" }) },
+      });
+      assert.equal(wsIncomingDelivered, 1, "同机 server 持有租约时，daemon WS 不得因自身 isHoldingFeishuHost=false 误断");
+
+      // 若 server 退租/失租后（local-device.json holdingFeishuHost=false），同机 daemon WS 应立即拒收并停止处理
+      await withDeviceEnv(filesA, () => rtA.stop());
+      await wsHandlers["im.message.receive_v1"]({
+        sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+        message: { message_id: "m_samepc_2", chat_id: "oc_samepc", chat_type: "p2p", message_type: "text", content: JSON.stringify({ text: "hello2" }) },
+      });
+      assert.equal(wsIncomingDelivered, 1);
+
+      // server 离线后 daemon 初始未持租 -> reconcileDaemonWriterLease 主动接手写租约
+      const acqStep = await reconcileDaemonWriterLease({
+        workspaceDir: wsA.dir,
+        recoveryMode: false,
+        serverOnline: false,
+        holdingWriterLease: false,
+        acquireFn: async () => ({ ok: true }),
+        renewFn: async () => ({ ok: true }),
+        releaseFn: async () => {},
+      });
+      assert.equal(acqStep.holdingWriterLease, true);
+      assert.equal(acqStep.action, "acquired");
+      const relStep = await reconcileDaemonWriterLease({
+        workspaceDir: wsA.dir,
+        recoveryMode: false,
+        serverOnline: true,
+        holdingWriterLease: true,
+        acquireFn: async () => ({ ok: true }),
+        renewFn: async () => ({ ok: true }),
+        releaseFn: async () => {},
+      });
+      assert.equal(relStep.holdingWriterLease, false);
+      assert.equal(relStep.action, "released");
 
       // 4d-3. daemon 双向局部叠加与剥离往返：kbDirs / mountedDirs / agySessionId / holdingFeishuHost 不丢失（Blocking #2）
       const memStore = {
