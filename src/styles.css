@@ -20,6 +20,9 @@ html, body {
   --accent: #E87D3E;
   --accent-soft: rgba(232, 125, 62, 0.14);
   --accent-glow: rgba(232, 125, 62, 0.36);
+  --sb-thumb: rgba(128, 128, 128, 0.28);
+  --sb-thumb-hover: rgba(128, 128, 128, 0.48);
+  --sb-thumb-idle: rgba(128, 128, 128, 0.14);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   background: var(--bg-0);
   color: var(--fg-0);
@@ -41,9 +44,9 @@ html, body {
   --fg-2: #9AA0AE;
   --fg-3: #6C7280;
   --user-bg: #252A35;
-  --sb-thumb: rgba(255, 255, 255, 0.16);
-  --sb-thumb-hover: rgba(255, 255, 255, 0.30);
-  --sb-thumb-idle: rgba(255, 255, 255, 0.06);
+  --sb-thumb: rgba(255, 255, 255, 0.22);
+  --sb-thumb-hover: rgba(255, 255, 255, 0.38);
+  --sb-thumb-idle: rgba(255, 255, 255, 0.12);
   --shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
 }
 
@@ -62,9 +65,9 @@ html, body {
   --fg-2: #666057;
   --fg-3: #968F84;
   --user-bg: #EFE9DE;
-  --sb-thumb: rgba(30, 24, 18, 0.16);
-  --sb-thumb-hover: rgba(30, 24, 18, 0.30);
-  --sb-thumb-idle: rgba(30, 24, 18, 0.06);
+  --sb-thumb: rgba(30, 24, 18, 0.28);
+  --sb-thumb-hover: rgba(30, 24, 18, 0.48);
+  --sb-thumb-idle: rgba(30, 24, 18, 0.15);
   --shadow: 0 12px 30px rgba(45, 34, 22, 0.10);
 }
 
@@ -93,13 +96,19 @@ html, body {
   width: 5px;
 }
 #app .gb-sb-scroll::-webkit-scrollbar-thumb {
-  background: var(--sb-thumb-idle);
-}
-#app .gb-sidebar:hover .gb-sb-scroll::-webkit-scrollbar-thumb {
   background: var(--sb-thumb);
 }
-#app .gb-sb-scroll::-webkit-scrollbar-thumb:hover {
-  background: var(--sb-thumb-hover);
+@media (hover: hover) {
+  #app .gb-sb-scroll::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb-idle);
+  }
+  #app .gb-sidebar:hover .gb-sb-scroll::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb);
+  }
+  #app .gb-sidebar:hover .gb-sb-scroll::-webkit-scrollbar-thumb:hover,
+  #app .gb-sb-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--sb-thumb-hover);
+  }
 }
 @supports not selector(::-webkit-scrollbar) {
   #app * {
