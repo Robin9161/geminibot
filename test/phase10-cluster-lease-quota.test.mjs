@@ -27,6 +27,7 @@ import {
   syncBudgetPauseState,
 } from "../src/lib/quota.mjs";
 import { createRoutineScheduler } from "../src/lib/routine-scheduler.mjs";
+import { setConfiguredTimezone } from "../src/lib/time.mjs";
 import { createMountDirBackend } from "../src/lib/webdav-client.mjs";
 import { createTmpWorkspace } from "./helpers/tmp-workspace.mjs";
 
@@ -129,6 +130,7 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
     const nasDir = await fs.mkdtemp(path.join(os.tmpdir(), "gb-runs-nas-"));
     const wsWin = await createTmpWorkspace();
     const wsMac = await fs.mkdtemp(path.join(os.tmpdir(), "gb-runs-mac-"));
+    setConfiguredTimezone("Asia/Shanghai");
     try {
       const be = createMountDirBackend(nasDir);
       const today = "2026-12-06";
@@ -233,6 +235,7 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
       });
       assert.equal(pushedTimes, 1);
     } finally {
+      setConfiguredTimezone("");
       closeIndexDb(wsMac);
       await fs.rm(nasDir, { recursive: true, force: true });
       await fs.rm(wsMac, { recursive: true, force: true });
