@@ -20,6 +20,9 @@ export const TOOL_SCHEMAS = {
     .object({
       threadId: nonEmptyStr,
       markRead: z.boolean().optional(),
+      beforeId: z.string().nullish(),
+      sinceId: z.string().nullish(),
+      limit: z.number().int().min(1).max(500).nullish(),
     })
     .passthrough(),
 
@@ -379,10 +382,20 @@ export const TOOL_SCHEMAS = {
 
   app_health: z
     .object({
-      action: z.enum(["check", "run_missed_routines"]),
+      action: z.enum(["check", "run_missed_routines", "restore_backup"]),
       forceRefresh: z.boolean().nullish(),
+      backupName: z.string().nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "restore_backup" && (!val.backupName || !String(val.backupName).trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "restore_backup 需要指定非空 backupName",
+          path: ["backupName"],
+        });
+      }
+    }),
 
   app_feishu: z
     .object({

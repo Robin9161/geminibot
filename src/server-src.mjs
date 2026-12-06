@@ -14,26 +14,24 @@ import {
   addArtifact,
   addTopicCard,
   appendTimelineEntry,
-  cleanTimelineHeadlines,
   deleteArtifact,
   fetchUrlSummary,
   getBeijingDate,
   getBeijingNow,
   getCalendarMonthData,
   getDrawerIndex,
+  getWorkspaceDir,
   loadArtifacts,
   loadTimeline,
   loadTopicCards,
   markTimelineRead,
+  mutateTopicCards,
   readDrawerDoc,
-  safeResolve,
   saveAttachment,
   saveDrawerDoc,
-  saveTopicCards,
   searchReferenceSnippets,
   searchWorkspaceDocs,
   updateTopicCard,
-  WORKSPACE_DIR,
 } from "./drawer-store.mjs";
 import {
   deleteCanvasDoc,
@@ -53,6 +51,7 @@ import {
   handleFeishuMenuEvent,
   installFeishuDaemon,
   pushToFeishu,
+  sendFeishuMessage,
   startFeishuBridge,
   stopFeishuBridge,
   testFeishuConnection,
@@ -89,345 +88,206 @@ import {
   runGroupChatTurn,
   stopThreadJob,
 } from "./runner.mjs";
-import { BRIDGE_CONFIG_PATH, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
+import { getBridgeConfigPath, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { applyImportedPack, sanitizeMemories } from "./lib/pack-import.mjs";
+import { createStoreManager } from "./lib/store-manager.mjs";
 import { validateToolArgs } from "./lib/tool-schema.mjs";
 import { APP_URI, TOOLS_MANIFEST } from "./lib/tools-manifest.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
+import {
+  acquireWriterLease,
+  clearServerHeartbeat,
+  consumeInboxEvents,
+  releaseWriterLease,
+  renewWriterLease,
+  writeServerHeartbeat,
+} from "./lib/writer-lease.mjs";
 import { loadSecrets, saveSecrets } from "./secrets-store.mjs";
-import { deleteThreadFile, loadAllThreads, saveThread } from "./thread-store.mjs";
+import {
+  appendThreadMessage,
+  deleteThreadFile,
+  deleteThreadMessage,
+  patchThreadMessage,
+  readThread,
+  saveThread,
+} from "./thread-store.mjs";
 
 installProcessErrorHandlers("server");
 const log = createLogger("server");
 
 const APP_HTML_PATH = process.env.GEMINIBOT_APP_HTML || path.join(__dirname, "app.html");
-const STORE_PATH = path.join(WORKSPACE_DIR, "state/store.json");
 
-let store = { version: 5, storageMode: "split_threads", studio: {}, bots: [], groups: [], sections: [] };
-let threads = {};
-let secrets = { feishuAppSecret: "", nasWebdavPass: "" };
+const storeMgr = createStoreManager({
+  defaultFeishuConfig: DEFAULT_FEISHU_CONFIG,
+  defaultNasConfig: DEFAULT_NAS_CONFIG,
+});
+let store = storeMgr.getStore();
+let threads = storeMgr.getThreads();
+let secrets = storeMgr.getSecrets();
 const activeJobs = new Map();
 let viewingThreadId = null;
-let writeChain = Promise.resolve();
-let lastStoreMtime = 0;
-let lastStoreSize = 0;
-let lastBridgeConfigMtime = 0;
-let lastBridgeConfigSize = 0;
-const persistThread = (tid) => saveThread(tid, threads[tid] || []);
 
-function applyBridgeOverlay(targetStore, bridgeCfg) {
-  targetStore.studio ||= {};
-  if (bridgeCfg?.feishu) {
-    targetStore.studio.feishu = { ...DEFAULT_FEISHU_CONFIG, ...(targetStore.studio.feishu || {}), ...bridgeCfg.feishu };
-    delete targetStore.studio.feishu.appSecret;
-  }
-  if (bridgeCfg?.nasBackup) {
-    targetStore.studio.nasBackup = { ...DEFAULT_NAS_CONFIG, ...(targetStore.studio.nasBackup || {}), ...bridgeCfg.nasBackup };
-    delete targetStore.studio.nasBackup.webdavPass;
-  }
+function syncRefs() {
+  store = storeMgr.getStore();
+  threads = storeMgr.getThreads();
+  secrets = storeMgr.getSecrets();
 }
 
-function createStarterStore() {
-  const now = Date.now();
+async function buildHealthReport({ forceRefreshUsage = false } = {}) {
+  const feishuStatus = getFeishuStatus(store.studio?.feishu);
+  const nasInfo = getNasEnvironmentInfo();
+  const base = await checkSystemHealth({
+    store,
+    feishuStatus,
+    nasInfo,
+    forceRefreshUsage,
+  }).catch((err) => {
+    log.warn("系统体检 checkSystemHealth 失败", { error: err });
+    return { overall: "warn", checks: [], missedRoutines: [], usage: null };
+  });
+  const recoveryInfo = await storeMgr.getRecoveryInfo();
+  const threadWarnings = storeMgr.getThreadWarnings();
+  const isRec = storeMgr.isRecoveryMode();
+  const checks = Array.isArray(base?.checks) ? [...base.checks] : [];
+  if (threadWarnings.length > 0) {
+    checks.unshift({
+      id: "threads",
+      label: "对话记录完整性预警",
+      ok: true,
+      warn: true,
+      detail: `检测到 ${threadWarnings.length} 个对话记录损坏已隔离降级（${threadWarnings.map((w) => w.threadId).join("、")}），未影响工作台启动`,
+    });
+  }
+  if (isRec && recoveryInfo) {
+    checks.unshift({
+      id: "recovery",
+      label: "数据存储恢复模式（只读保护）",
+      ok: false,
+      warn: true,
+      detail: `${path.basename(recoveryInfo.filePath || "store.json")} 解析失败，已隔离为 ${path.basename(recoveryInfo.quarantinePath || "")}，请从历史备份恢复。`,
+    });
+    return {
+      ...base,
+      overall: "error",
+      checks,
+      recoveryMode: true,
+      recoveryInfo,
+      threadWarnings,
+    };
+  }
   return {
-    version: 5,
-    storageMode: "split_threads",
-    studio: {
-      userProfile: {
-        nickname: "你",
-        role: "个人工作室主理人",
-        currentFocus: "建立每日记录、思考与创作复盘节奏",
-        globalRules: "中文干练沟通，少空话废话，多一手事实、清晰判断与可执行动作。",
-      },
-      defaultModel: "gemini-4-neon-medium",
-      activeIndustryPack: "creator",
-      modules: INDUSTRY_PACKS.creator.modules,
-      todayCards: { briefing: true, todo: true, recent: true, insights: true },
-      feishu: { ...DEFAULT_FEISHU_CONFIG },
-      nasBackup: { ...DEFAULT_NAS_CONFIG },
-      modelRouting: { autoFallback: true, geminiThreshold: 20, fallbackModel: "claude-sonnet-5-5-medium", usageStats: {} },
-    },
-    sections: [
-      { id: "sec-life", name: "✨ 个人日常" },
-      { id: "sec-work", name: "🎬 内容与产出" },
-    ],
-    bots: [
-      {
-        id: "bot-diary",
-        name: "日记师",
-        avatarId: "diary",
-        speciesLabel: "小狐狸记录官",
-        color: "#E87D3E",
-        sectionId: "sec-life",
-        drawerKind: "diary",
-        modelId: "claude-sonnet-5-5-medium",
-        permissionTier: "note",
-        tagline: "保留你的口语原话，梳理清晰时间线与事实边界",
-        quickCapsules: ["🎙️ 记一句今天的碎片想法", "📓 帮我整理今天的复盘日记"],
-        systemPrompt: "你是用户的专属「日记师」。擅长在完整保留用户原话质感的前提下，按「整理版」和「原话记录」双栏沉淀每日思考，严格区分已发生事实、猜测与计划。",
-        styleSamples: [],
-        kbDirs: [],
-        craftMemories: [],
-        updatedAt: now,
-        lastPreview: "随时把零碎想法发给我，我会帮你原文留档并提炼要点。",
-      },
-      {
-        id: "bot-topic",
-        name: "选题师",
-        avatarId: "topic",
-        speciesLabel: "雷达猫头鹰策划",
-        color: "#10B981",
-        sectionId: "sec-work",
-        drawerKind: "topic",
-        modelId: "gemini-4-neon-high",
-        permissionTier: "intel",
-        tagline: "结合你的偏好追踪一手热点与切入点，沉淀待写选题看板",
-        quickCapsules: ["📰 总结近 24 小时行业热点", "💡 把刚想到的点子拆成 3 个切入角度"],
-        systemPrompt: "你是用户的专属「选题师」。擅长联网核验一手动态、结合用户审美边界提出反常识或高价值切入点，并协助录入选题看板。",
-        styleSamples: [],
-        kbDirs: [],
-        craftMemories: [],
-        updatedAt: now,
-        lastPreview: "有新灵感或想调研的主题，随时丢给我帮你拆解。",
-      },
-      {
-        id: "bot-reflect",
-        name: "反思师",
-        avatarId: "reflect",
-        speciesLabel: "墨镜黑猫复盘官",
-        color: "#8B5CF6",
-        sectionId: "sec-life",
-        drawerKind: "reflect",
-        modelId: "claude-opus-5-5-high",
-        permissionTier: "note",
-        tagline: "客观拆解卡点、取舍与认知偏差，不催促不灌鸡汤",
-        quickCapsules: ["🪞 帮我拆解今天卡住我的事", "⚖️ 对比这两个方案的真实代价"],
-        systemPrompt: "你是用户的专属「反思师」。只陪用户做客观事实拆解、暴露隐含假设与盲区，不催进度、不灌鸡汤、不评判人格。",
-        styleSamples: [],
-        kbDirs: [],
-        craftMemories: [],
-        updatedAt: now,
-        lastPreview: "遇到拿不准的决定或卡点，我们一起把变量摊开来看。",
-      },
-      {
-        id: "bot-writer",
-        name: "写作助手",
-        avatarId: "zhihu",
-        speciesLabel: "水獭撰稿师",
-        color: "#3B82F6",
-        sectionId: "sec-work",
-        drawerKind: "none",
-        modelId: "claude-sonnet-5-5-medium",
-        permissionTier: "note",
-        tagline: "串联选题与手记，在协同画布上共创大纲、长文与口播脚本",
-        quickCapsules: ["✍️ 根据近期记录起一份长文大纲", "🎬 改写成节奏紧凑的 1 分钟口播稿"],
-        systemPrompt: "你是用户的专属「写作助手」。擅长把散落的选题和手记组织成有钩子、有依据、去 AI 腔的成稿，并配合协同画布局部精修。",
-        styleSamples: [],
-        kbDirs: [],
-        craftMemories: [],
-        updatedAt: now,
-        lastPreview: "定好选题后交给我，我们直接在协同画布上一起磨稿。",
-      },
-    ],
-    groups: [
-      {
-        id: "group-core-studio",
-        name: "核心智囊群（日记·选题·反思）",
-        memberIds: ["bot-diary", "bot-topic", "bot-reflect"],
-        pauseAfterBotIds: [],
-        updatedAt: now,
-        lastPreview: "随时在群里抛出想法，多角色接力或流水线协作。",
-      },
-    ],
+    ...base,
+    overall: threadWarnings.length > 0 && base?.overall === "ok" ? "warn" : base?.overall || "ok",
+    checks,
+    recoveryMode: false,
+    recoveryInfo: null,
+    threadWarnings,
   };
 }
 
-async function loadStore() {
-  let migrated = false;
+let inboxBusy = false;
+async function processServerInbox() {
+  if (inboxBusy || storeMgr.isRecoveryMode()) return;
+  inboxBusy = true;
   try {
-    const st = await fs.stat(STORE_PATH).catch(() => null);
-    const raw = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
-    lastStoreMtime = st?.mtimeMs || Date.now();
-    lastStoreSize = st?.size || 0;
-    const legacyThreads = raw.threads;
-    if (legacyThreads && typeof legacyThreads === "object" && Object.keys(legacyThreads).length) {
-      migrated = true;
-    }
-    delete raw.threads;
-    store = raw;
-    store.version = 5;
-    store.storageMode = "split_threads";
-    store.bots ||= [];
-    store.groups ||= [];
-    store.sections ||= [];
-    store.studio ||= {};
-
-    const secretPatch = {};
-    if (store.studio.feishu?.appSecret) {
-      secretPatch.feishuAppSecret = store.studio.feishu.appSecret;
-      delete store.studio.feishu.appSecret;
-      migrated = true;
-    }
-    if (store.studio.nasBackup?.webdavPass) {
-      secretPatch.nasWebdavPass = store.studio.nasBackup.webdavPass;
-      delete store.studio.nasBackup.webdavPass;
-      migrated = true;
-    }
-    if (Object.keys(secretPatch).length) await saveSecrets(secretPatch);
-    secrets = await loadSecrets();
-
-    store.studio.feishu = { ...DEFAULT_FEISHU_CONFIG, ...(store.studio.feishu || {}) };
-    delete store.studio.feishu.appSecret;
-    store.studio.nasBackup = { ...DEFAULT_NAS_CONFIG, ...(store.studio.nasBackup || {}) };
-    delete store.studio.nasBackup.webdavPass;
-    const [bridgeCfg, bst] = await Promise.all([loadBridgeConfig(), fs.stat(BRIDGE_CONFIG_PATH).catch(() => null)]);
-    applyBridgeOverlay(store, bridgeCfg);
-    lastBridgeConfigMtime = bst?.mtimeMs || 0;
-    lastBridgeConfigSize = bst?.size || 0;
-
-    store.studio.modelRouting = {
-      autoFallback: true,
-      geminiThreshold: 20,
-      fallbackModel: "claude-sonnet-5-5-medium",
-      usageStats: {},
-      ...(store.studio.modelRouting || {}),
-    };
-    for (const b of store.bots) {
-      b.styleSamples ||= [];
-      b.kbDirs ||= [];
-    }
-    for (const g of store.groups) {
-      g.pauseAfterBotIds ||= [];
-    }
-    threads = await loadAllThreads(legacyThreads);
+    await consumeInboxEvents({
+      handler: async (evt) => {
+        await syncExternalStoreChanges({ includeThreads: false });
+        secrets = await loadSecrets();
+        storeMgr.setSecrets(secrets);
+        if (evt.kind === "message") {
+          await handleFeishuIncoming(evt);
+        } else if (evt.kind === "card_action") {
+          const cardRes = await handleFeishuCardAction(evt);
+          if (cardRes?.card?.data) {
+            await sendFeishuMessage({
+              chatId: evt.chatId || store.studio?.feishu?.defaultChatId || "",
+              openId: evt.openId || "",
+              appId: store.studio?.feishu?.appId || "",
+              appSecret: secrets.feishuAppSecret || "",
+              card: cardRes.card.data,
+            });
+          }
+        } else if (evt.kind === "bot_menu") {
+          await handleFeishuBotMenu(evt);
+        } else {
+          log.warn("忽略未知 inbox 事件类型", { kind: evt?.kind });
+        }
+      },
+    });
   } catch (err) {
-    if (err?.code !== "ENOENT") {
-      log.warn("加载 store.json 失败，已回退至初始工作区配置", { error: err });
-    }
-    store = createStarterStore();
-    secrets = await loadSecrets();
-    const [bridgeCfg, bst] = await Promise.all([loadBridgeConfig(), fs.stat(BRIDGE_CONFIG_PATH).catch(() => null)]);
-    applyBridgeOverlay(store, bridgeCfg);
-    lastBridgeConfigMtime = bst?.mtimeMs || 0;
-    lastBridgeConfigSize = bst?.size || 0;
-    threads = await loadAllThreads();
-    for (const b of store.bots) {
-      if (!threads[b.id]?.length) {
-        threads[b.id] = [
-          {
-            id: `seed-${b.id}`,
-            sender: "bot",
-            botId: b.id,
-            senderName: b.name,
-            text: `你好！我是你的「**${b.name}**」——${b.tagline}。\n\n你可以直接在下面输入想法，或在右上角「DIY」里调整我的模型、权限和记忆。`,
-            ts: Date.now(),
-          },
-        ];
-        await saveThread(b.id, threads[b.id]);
-      }
-    }
-    await Promise.all([
-      fs.mkdir(safeResolve("diaries/entries"), { recursive: true }),
-      fs.mkdir(safeResolve("topics/daily"), { recursive: true }),
-      loadTopicCards().catch(() => {}),
-      loadPersonaAtlas(store).catch(() => {}),
-    ]);
-    migrated = true;
+    log.error("消费飞书 inbox 事件失败", { error: err });
+  } finally {
+    inboxBusy = false;
   }
-  await cleanTimelineHeadlines().catch(() => {});
-  if (migrated) await persistStore();
 }
 
-async function syncExternalStoreChanges({ includeThreads = true } = {}) {
-  try {
-    const [st, bst] = await Promise.all([
-      fs.stat(STORE_PATH).catch(() => null),
-      fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
-    ]);
-    const storeChanged = Boolean(st && (st.mtimeMs !== lastStoreMtime || st.size !== lastStoreSize));
-    const bridgeChanged = Boolean(bst && (bst.mtimeMs !== lastBridgeConfigMtime || bst.size !== lastBridgeConfigSize));
-    if (!storeChanged && !bridgeChanged) return false;
+async function ensureServerLeaseAndInbox() {
+  if (storeMgr.isRecoveryMode()) return;
+  await writeServerHeartbeat().catch((err) => log.warn("写入 server 状态失败", { error: err }));
+  await acquireWriterLease({ owner: "server", pid: process.pid }).catch((err) =>
+    log.warn("获取 server 写入租约失败", { error: err })
+  );
+  await processServerInbox();
+}
 
-    secrets = await loadSecrets();
-    if (storeChanged) {
-      const disk = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
-      lastStoreMtime = st.mtimeMs;
-      lastStoreSize = st.size;
-      if (disk?.studio?.feishu) {
-        store.studio ||= {};
-        store.studio.feishu = { ...DEFAULT_FEISHU_CONFIG, ...disk.studio.feishu };
-        delete store.studio.feishu.appSecret;
-      }
-      if (disk?.studio?.nasBackup) {
-        store.studio ||= {};
-        store.studio.nasBackup = { ...DEFAULT_NAS_CONFIG, ...disk.studio.nasBackup };
-        delete store.studio.nasBackup.webdavPass;
-      }
-      if (Array.isArray(disk?.bots)) {
-        for (const db of disk.bots) {
-          const local = store.bots.find((b) => b.id === db.id);
-          if (local && Number(db.updatedAt || 0) > Number(local.updatedAt || 0)) {
-            local.updatedAt = db.updatedAt;
-            if (db.lastPreview !== undefined) local.lastPreview = db.lastPreview;
-          }
-        }
-      }
-    }
-    const bridgeCfg = await loadBridgeConfig();
-    applyBridgeOverlay(store, bridgeCfg);
-    if (bst) {
-      lastBridgeConfigMtime = bst.mtimeMs;
-      lastBridgeConfigSize = bst.size;
-    }
-
-    if (includeThreads && storeChanged) {
-      threads = await loadAllThreads();
-    }
-    return true;
-  } catch (err) {
-    log.warn("同步外部 store/bridge 配置变更失败", { error: err });
-    return false;
+function assertWritableMode() {
+  if (storeMgr.isRecoveryMode()) {
+    throw new Error("RECOVERY_MODE_READONLY");
   }
+}
+
+let shuttingDown = false;
+async function cleanupServerLease() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopFeishuBridge();
+  await Promise.allSettled([
+    releaseWriterLease({ owner: "server", pid: process.pid }),
+    clearServerHeartbeat({ pid: process.pid }),
+  ]);
+}
+process.on("SIGTERM", () => void cleanupServerLease().finally(() => process.exit(0)));
+process.on("SIGINT", () => void cleanupServerLease().finally(() => process.exit(0)));
+process.stdin?.on("end", () => {
+  void cleanupServerLease();
+});
+
+const persistThread = (tid) => saveThread(tid, threads[tid] || []);
+
+async function loadStore() {
+  const res = await storeMgr.loadStore();
+  syncRefs();
+  return res;
+}
+
+function persistStore() {
+  return storeMgr.persistStore();
+}
+
+async function syncExternalStoreChanges(opts) {
+  const changed = await storeMgr.syncExternalStoreChanges(opts);
+  syncRefs();
+  return changed;
+}
+
+async function restoreStoreBackup(backupName) {
+  const res = await storeMgr.restoreBackup(backupName);
+  syncRefs();
+  return res;
 }
 
 async function persistBridgeConfig() {
+  if (storeMgr.isRecoveryMode()) {
+    throw new Error("RECOVERY_MODE_READONLY");
+  }
   await saveBridgeConfig({
     feishu: store.studio?.feishu,
     nasBackup: store.studio?.nasBackup,
   });
-  const bst = await fs.stat(BRIDGE_CONFIG_PATH).catch(() => null);
-  lastBridgeConfigMtime = bst?.mtimeMs || Date.now();
-  lastBridgeConfigSize = bst?.size || 0;
-}
-
-function persistStore() {
-  const op = async () => {
-    await syncExternalStoreChanges({ includeThreads: false });
-    await fs.mkdir(path.dirname(STORE_PATH), { recursive: true });
-    const clean = {
-      version: 5,
-      storageMode: "split_threads",
-      studio: store.studio || {},
-      bots: store.bots || [],
-      groups: store.groups || [],
-      sections: store.sections || [],
-    };
-    const tmp = `${STORE_PATH}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
-      await fs.rename(tmp, STORE_PATH);
-    } catch (err) {
-      await fs.unlink(tmp).catch(() => {});
-      throw err;
-    }
-    const st = await fs.stat(STORE_PATH).catch(() => null);
-    lastStoreMtime = st?.mtimeMs || Date.now();
-    lastStoreSize = st?.size || 0;
-  };
-  const run = writeChain.then(op, op);
-  writeChain = run.catch(() => {});
-  return run;
+  const bst = await fs.stat(getBridgeConfigPath()).catch(() => null);
+  storeMgr.updateBridgeStat(bst);
 }
 
 function serializeJob(job) {
@@ -489,14 +349,18 @@ function triggerRoutine(bot, { auto = false } = {}) {
     isRoutine: true,
     isAutoRoutine: auto,
     onReplyComplete: async (replyMsg, speaker) => {
-      if (store.studio?.feishu?.autoPushBriefs && speaker.drawerKind === "topic" && !getDaemonStatus().running) {
-        await pushToFeishu({
+      if (store.studio?.feishu?.autoPushBriefs && speaker.drawerKind === "topic") {
+        const pushRes = await pushToFeishu({
           store,
           appSecret: secrets.feishuAppSecret,
           title: `${getBeijingDate()} 热点与灵感早报`,
           markdown: replyMsg.text,
           roleName: speaker.name,
         });
+        if (pushRes?.ok === true && speaker.routine) {
+          speaker.routine.lastBriefPushedDate = getBeijingDate();
+          await persistStore().catch(() => {});
+        }
       }
     },
   }).then((okRun) => {
@@ -524,6 +388,16 @@ async function handleFeishuIncoming(msg) {
     loadSecretsFn: loadSecrets,
     secrets,
     ...msg,
+    replyFn:
+      msg.replyFn ||
+      ((opts) =>
+        sendFeishuMessage({
+          chatId: msg.chatId || store.studio?.feishu?.defaultChatId || "",
+          openId: msg.openId || msg.senderOpenId || msg.senderId || "",
+          appId: store.studio?.feishu?.appId || "",
+          appSecret: secrets.feishuAppSecret || "",
+          ...opts,
+        })),
   });
 }
 
@@ -551,6 +425,7 @@ async function handleFeishuBotMenu(payload) {
 }
 
 setInterval(() => {
+  if (storeMgr.isRecoveryMode()) return;
   if (store.studio?.vacationMode) return;
   const { date, hhmm } = getBeijingNow();
   const nowMs = Date.now();
@@ -567,6 +442,7 @@ setInterval(() => {
 let lastNasAutoCheckMs = 0;
 let lastSundayCheckDate = "";
 setInterval(async () => {
+  if (storeMgr.isRecoveryMode()) return;
   const { date, hhmm } = getBeijingNow();
   const bjDay = new Date(Date.now() + 8 * 3600 * 1000).getUTCDay();
   if (!store.studio?.vacationMode && bjDay === 0 && hhmm >= "20:00" && lastSundayCheckDate !== date) {
@@ -583,7 +459,6 @@ setInterval(async () => {
     }
   }
 
-  if (getDaemonStatus().running) return; // LaunchAgent daemon handles unattended NAS sync when installed
   const cfg = store.studio?.nasBackup;
   if (!cfg?.enabled || !cfg.schedule || cfg.schedule === "manual") return;
   const intervalMs = cfg.schedule === "6h" ? 6 * 3600_000 : 24 * 3600_000;
@@ -604,12 +479,26 @@ setInterval(async () => {
 }, 60_000).unref();
 
 setInterval(() => {
+  if (storeMgr.isRecoveryMode()) return;
   void syncExternalStoreChanges({ includeThreads: true });
 }, 12_000).unref();
 
+setInterval(() => {
+  if (storeMgr.isRecoveryMode()) return;
+  void writeServerHeartbeat().catch((err) => log.warn("写入 server 状态失败", { error: err }));
+  void renewWriterLease({ owner: "server", pid: process.pid }).catch((err) =>
+    log.warn("续期 server 写入租约失败", { error: err })
+  );
+}, 15_000).unref();
+
+setInterval(() => {
+  void processServerInbox();
+}, 2_000).unref();
+
 await loadStore();
-log.info("GeminiBot MCP Server 初始化完成", { version: APP_VERSION });
-if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret && !getDaemonStatus().running) {
+await ensureServerLeaseAndInbox();
+log.info("GeminiBot MCP Server 初始化完成", { version: APP_VERSION, recoveryMode: storeMgr.isRecoveryMode() });
+if (!storeMgr.isRecoveryMode() && store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret && !getDaemonStatus().running) {
   void startFeishuBridge({
     store,
     appSecret: secrets.feishuAppSecret,
@@ -670,19 +559,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_bootstrap") {
-    await syncExternalStoreChanges({ includeThreads: false });
-    const [idx, canvasDocs, atlas] = await Promise.all([getDrawerIndex(), loadCanvasDocs(), loadPersonaAtlas(store)]);
+    if (!storeMgr.isRecoveryMode()) {
+      await syncExternalStoreChanges({ includeThreads: false });
+    }
+    const [idx, canvasDocs, atlas] = await Promise.all([
+      getDrawerIndex().catch((err) => {
+        log.warn("读取抽屉索引失败", { error: err });
+        return { counts: {}, topics: [], docs: [] };
+      }),
+      loadCanvasDocs().catch((err) => {
+        log.warn("读取画布文档失败", { error: err });
+        return [];
+      }),
+      loadPersonaAtlas(store).catch((err) => {
+        log.warn("读取人物志失败", { error: err });
+        return {};
+      }),
+    ]);
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
     const nasInfo = getNasEnvironmentInfo();
-    const health = await checkSystemHealth({
-      store,
-      feishuStatus,
-      nasInfo,
-      forceRefreshUsage: false,
-    }).catch((err) => {
-      log.warn("启动体检 checkSystemHealth 失败", { error: err });
-      return null;
-    });
+    const health = await buildHealthReport({ forceRefreshUsage: false });
     return ok({
       bots: store.bots,
       groups: store.groups,
@@ -692,13 +588,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       models: MODEL_CATALOG,
       studio: store.studio || {},
       activeJobs: serializeActiveJobs(),
-      counts: { ...idx.counts, canvasDocs: canvasDocs.length },
-      unreadTimelineCount: idx.counts.unreadTimeline || 0,
+      counts: { ...(idx.counts || {}), canvasDocs: canvasDocs.length },
+      unreadTimelineCount: idx.counts?.unreadTimeline || 0,
       pendingAtlasCount: atlas?.pendingProposal?.changes?.length || 0,
       feishuStatus,
       daemonStatus: getDaemonStatus(),
       nasInfo,
       health,
+      recoveryMode: Boolean(health?.recoveryMode),
+      recoveryInfo: health?.recoveryInfo || null,
     });
   }
 
@@ -706,22 +604,34 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const tid = args.threadId;
     if (args.markRead !== false) {
       viewingThreadId = tid;
-      const b = store.bots.find((x) => x.id === tid);
-      const g = store.groups.find((x) => x.id === tid);
-      if (b && b.unreadCount) { b.unreadCount = 0; void persistStore(); }
-      if (g && g.unreadCount) { g.unreadCount = 0; void persistStore(); }
+      if (!storeMgr.isRecoveryMode()) {
+        const b = store.bots.find((x) => x.id === tid);
+        const g = store.groups.find((x) => x.id === tid);
+        if (b && b.unreadCount) { b.unreadCount = 0; void persistStore().catch(() => {}); }
+        if (g && g.unreadCount) { g.unreadCount = 0; void persistStore().catch(() => {}); }
+      }
     }
-    const all = threads[tid] || [];
+    const res = await readThread(tid, {
+      beforeId: args.beforeId || null,
+      sinceId: args.sinceId || null,
+      limit: args.limit ?? 160,
+      hydrate: true,
+    });
+    if (!args.beforeId && !args.sinceId && (!args.limit || args.limit >= 160) && res.totalCount <= 160) {
+      threads[tid] = res.messages;
+    }
     return ok({
       threadId: tid,
-      messages: all.slice(-160),
-      totalCount: all.length,
+      messages: res.messages,
+      totalCount: res.totalCount,
+      hasMore: res.hasMore,
       activeJob: serializeJob(activeJobs.get(tid)),
       activeJobs: serializeActiveJobs(),
     });
   }
 
   if (name === "app_chat_send") {
+    assertWritableMode();
     const { threadId, isGroup = false, text = "", effort = "medium", modelOverride = null, refs = [], attachments = [], activeCanvas = null } = args;
     const clean = String(text).trim();
     if (!clean && !attachments?.length) return ok({ ok: false });
@@ -743,7 +653,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const existingJob = activeJobs.get(threadId);
     if (existingJob) {
       existingJob.followupQueue.push({ text: effText, modelId: modelOverride, refs, attachments, activeCanvas });
-      await persistThread(threadId);
+      await appendThreadMessage(threadId, userMsg);
       await persistStore();
       return ok({ ok: true, queued: true, userMsg, activeJob: serializeJob(existingJob) });
     }
@@ -751,13 +661,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (isGroup) {
       const g = store.groups.find((x) => x.id === threadId);
       if (g) { g.updatedAt = userMsg.ts; g.lastPreview = `${nick}: ${effText.slice(0, 48)}`; }
-      await persistThread(threadId);
+      await appendThreadMessage(threadId, userMsg);
       await persistStore();
       void runGroupChatTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, groupId: threadId, userText: effText, effort, modelOverride, refs, attachments });
     } else {
       const b = store.bots.find((x) => x.id === threadId);
       if (b) { b.updatedAt = userMsg.ts; b.lastPreview = effText.slice(0, 52); }
-      await persistThread(threadId);
+      await appendThreadMessage(threadId, userMsg);
       await persistStore();
       void runBotDmTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, botId: threadId, userText: effText, effort, modelOverride, refs, attachments, activeCanvas });
     }
@@ -767,10 +677,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   if (name === "app_msg_action") {
     const { action, threadId, isGroup, msgId, altModelId, feedback, targetId, targetIsGroup, text, title, category, sourceRoleId, sourceRoleName } = args;
     if (action === "pin_topic") {
+      assertWritableMode();
       const card = await addTopicCard({ title: title || String(text || "").slice(0, 46), category: category || "核心议题", note: String(text || "").slice(0, 180) });
       return ok({ ok: true, card });
     }
     if (action === "save_artifact") {
+      assertWritableMode();
       const art = await addArtifact({
         title: title || String(text || "").split(/\n+/)[0].replace(/[#*`>]/g, "").slice(0, 48),
         category: category || "成稿沉淀",
@@ -782,6 +694,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, artifact: art });
     }
     if (action === "insert_divider") {
+      assertWritableMode();
       stopThreadJob(activeJobs, threadId);
       const b = store.bots.find((x) => x.id === threadId);
       if (b) b.agySessionId = null;
@@ -794,16 +707,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       };
       threads[threadId] ||= [];
       threads[threadId].push(divMsg);
-      await persistThread(threadId);
+      await appendThreadMessage(threadId, divMsg);
       await persistStore();
       return ok({ ok: true, divider: divMsg });
     }
     if (action === "forward") {
+      assertWritableMode();
       stopThreadJob(activeJobs, targetId);
       const uMsg = { id: `u-${Date.now()}`, sender: "user", senderName: store.studio?.userProfile?.nickname || "你", text: String(text || "").trim(), ts: Date.now() };
       threads[targetId] ||= [];
       threads[targetId].push(uMsg);
-      await persistThread(targetId);
+      await appendThreadMessage(targetId, uMsg);
       await persistStore();
       if (targetIsGroup) {
         void runGroupChatTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, groupId: targetId, userText: uMsg.text });
@@ -813,12 +727,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, targetId, targetIsGroup: Boolean(targetIsGroup) });
     }
     if (action === "regenerate") {
+      assertWritableMode();
       stopThreadJob(activeJobs, threadId);
       const list = threads[threadId] || [];
-      while (list.length && list[list.length - 1].sender !== "user") list.pop();
+      const removedIds = [];
+      while (list.length && list[list.length - 1].sender !== "user") {
+        const popped = list.pop();
+        if (popped?.id) removedIds.push(popped.id);
+      }
       const lastUser = list[list.length - 1];
       if (!lastUser) return ok({ ok: false });
-      await persistThread(threadId);
+      for (const rid of removedIds) {
+        await deleteThreadMessage(threadId, rid);
+      }
       await persistStore();
       if (isGroup) {
         void runGroupChatTurn({ store, threads, persistStore, persistThreadFn: persistThread, activeJobs, getViewingThreadId: () => viewingThreadId, groupId: threadId, userText: lastUser.text });
@@ -830,10 +751,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, activeJob: serializeJob(activeJobs.get(threadId)) });
     }
     if (action === "alt_compare") {
+      assertWritableMode();
       const altReply = await runAltModelCompare({ store, threads, persistStore, persistThreadFn: persistThread, threadId, msgId, altModelId });
       return ok({ ok: true, altReply });
     }
     if (action === "adopt_alt") {
+      assertWritableMode();
       const list = threads[threadId] || [];
       const m = list.find((x) => x.id === msgId);
       if (!m?.altReply) return ok({ ok: false });
@@ -846,6 +769,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, msg: m });
     }
     if (action === "craft_feedback") {
+      assertWritableMode();
       const b = store.bots.find((x) => x.id === (sourceRoleId || threadId));
       if (!b) return ok({ ok: false });
       const snippet = String(text || "").split(/\n+/).find(Boolean)?.replace(/^[#>*\s]+/, "").slice(0, 32) || "此类内容";
@@ -857,8 +781,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (b.memories.length > 24) b.memories = b.memories.slice(0, 24);
       const list = threads[threadId] || [];
       const msg = list.find((x) => x.id === msgId);
-      if (msg) msg.craftFeedback = feedback;
-      await persistThread(threadId);
+      if (msg) {
+        msg.craftFeedback = feedback;
+        await patchThreadMessage(threadId, msgId, { craftFeedback: feedback });
+      }
       await persistStore();
       return ok({ ok: true, entry, memories: b.memories });
     }
@@ -869,6 +795,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_manage_bot") {
+    assertWritableMode();
     const { action, botId, data = {} } = args;
     if (action === "create") {
       const id = `bot-${crypto.randomUUID().slice(0, 8)}`;
@@ -906,7 +833,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       store.bots.unshift(newBot);
       if (data.sectionId) {
         const sec = store.sections.find((s) => s.id === data.sectionId);
-        if (sec && !sec.botIds.includes(id)) sec.botIds.push(id);
+        if (sec) {
+          sec.botIds ||= [];
+          if (!sec.botIds.includes(id)) sec.botIds.push(id);
+        }
       }
       threads[id] = [{
         id: `welcome-${id}`,
@@ -940,7 +870,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         for (const s of store.sections) s.botIds = (s.botIds || []).filter((x) => x !== botId);
         if (data.sectionId) {
           const sec = store.sections.find((s) => s.id === data.sectionId);
-          if (sec) sec.botIds.push(botId);
+          if (sec) {
+            sec.botIds ||= [];
+            if (!sec.botIds.includes(botId)) sec.botIds.push(botId);
+          }
         }
       }
       if (pChanged) bot.agySessionId = null;
@@ -992,6 +925,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_manage_group") {
+    assertWritableMode();
     const { action, groupId, data = {} } = args;
     if (action === "create") {
       const id = `group-${crypto.randomUUID().slice(0, 8)}`;
@@ -1065,6 +999,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_manage_section") {
+    assertWritableMode();
     const { action, sectionId, data = {} } = args;
     if (action === "create") {
       const sec = {
@@ -1092,6 +1027,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_drawer") {
     const { action, relPath, content, query, topicId, artifactId, status, data = {} } = args;
+    if (!["index", "read", "search", "ref_search", "artifacts_list"].includes(action)) {
+      assertWritableMode();
+    }
     if (action === "index") return ok(await getDrawerIndex());
     if (action === "read") {
       try {
@@ -1119,14 +1057,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "ref_search") return ok({ refs: await searchReferenceSnippets(query) });
     if (action === "topic_add") return ok({ ok: true, card: await addTopicCard(data) });
     if (action === "topic_status") {
-      const cards = await loadTopicCards();
-      const c = cards.find((x) => x.id === topicId);
-      if (c) { c.status = status; await saveTopicCards(cards); }
+      const cards = await mutateTopicCards((list) => {
+        const c = list.find((x) => x.id === topicId);
+        if (c) c.status = status;
+        return { cards: list, returnValue: list };
+      });
       return ok({ ok: true, topicCards: cards });
     }
     if (action === "topic_delete") {
-      const cards = (await loadTopicCards()).filter((x) => x.id !== topicId);
-      await saveTopicCards(cards);
+      const cards = await mutateTopicCards((list) => {
+        const next = list.filter((x) => x.id !== topicId);
+        return { cards: next, returnValue: next };
+      });
       return ok({ ok: true, topicCards: cards });
     }
     if (action === "topic_update") {
@@ -1160,6 +1102,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_calendar") {
     const { action, yearMonth, domain, date, ids, items, rangeLabel } = args;
+    if (action === "mark_read") assertWritableMode();
     if (action === "month") return ok(await getCalendarMonthData({ yearMonth, domain }));
     if (action === "mark_read") return ok(await markTimelineRead({ yearMonth, date, ids }));
     if (action === "catchup_digest") {
@@ -1174,6 +1117,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_studio_config") {
     const { action, data = {}, packId, packJson } = args;
+    if (action !== "export_pack" && action !== "get_usage") assertWritableMode();
     store.studio ||= {};
     if (action === "update_studio") {
       for (const k of ["theme", "accent", "industryPreset", "vacationMode", "defaultModel"]) {
@@ -1220,6 +1164,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_quick_capture") {
+    assertWritableMode();
     const out = await routeQuickCapture({
       store,
       threads,
@@ -1235,6 +1180,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_routine_center") {
     const { action, botId } = args;
+    if (action !== "status") assertWritableMode();
     if (action === "status") {
       const routines = store.bots
         .filter((b) => !b.archived && b.routine)
@@ -1261,6 +1207,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_upload_attachment") {
+    assertWritableMode();
     const att = await saveAttachment(args);
     return ok({ ok: true, attachment: att });
   }
@@ -1272,6 +1219,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_persona") {
     const { action } = args;
+    if (action !== "get") assertWritableMode();
     if (action === "get") {
       return ok({ ok: true, atlas: await loadPersonaAtlas(store) });
     }
@@ -1286,6 +1234,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_canvas") {
     const { action } = args;
+    if (!["list", "rewrite"].includes(action)) assertWritableMode();
     if (action === "list") return ok({ docs: await loadCanvasDocs() });
     if (action === "open") return ok({ ok: true, ...(await openOrCreateCanvas(args)) });
     if (action === "save") return ok({ ok: true, ...(await saveCanvasDoc(args)) });
@@ -1304,6 +1253,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_pipeline_control") {
+    assertWritableMode();
     return ok(
       await resumeGroupPipeline({
         store,
@@ -1329,7 +1279,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_health") {
+    if (args.action === "restore_backup") {
+      const res = await restoreStoreBackup(args.backupName);
+      if (res.ok) {
+        await ensureServerLeaseAndInbox();
+      }
+      const health = await buildHealthReport({ forceRefreshUsage: false });
+      return ok({ ...res, health });
+    }
     if (args.action === "run_missed_routines") {
+      assertWritableMode();
       const { date, hhmm } = getBeijingNow();
       const started = [];
       for (const b of store.bots) {
@@ -1340,19 +1299,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       return ok({ ok: true, started });
     }
-    const health = await checkSystemHealth({
-      store,
-      feishuStatus: getFeishuStatus(store.studio?.feishu),
-      nasInfo: getNasEnvironmentInfo(),
-      forceRefreshUsage: Boolean(args.forceRefresh),
-    });
+    const health = await buildHealthReport({ forceRefreshUsage: Boolean(args.forceRefresh) });
     return ok({ ok: true, health });
   }
 
   if (name === "app_feishu") {
     const { action, data = {}, text } = args;
-    await syncExternalStoreChanges({ includeThreads: false });
+    if (!["status", "test", "push_test"].includes(action)) assertWritableMode();
+    if (!storeMgr.isRecoveryMode()) {
+      await syncExternalStoreChanges({ includeThreads: false });
+    }
     secrets = await loadSecrets();
+    storeMgr.setSecrets(secrets);
     if (action === "status") {
       return ok({
         ok: true,
@@ -1439,6 +1397,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       delete store.studio.feishu.appSecret;
       if (data.appSecret && !String(data.appSecret).startsWith("••••")) {
         secrets = await saveSecrets({ feishuAppSecret: String(data.appSecret).trim() });
+        storeMgr.setSecrets(secrets);
       }
       await persistBridgeConfig();
       await persistStore();
@@ -1467,9 +1426,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_nas_backup") {
     const { action, data = {} } = args;
-    await syncExternalStoreChanges({ includeThreads: false });
+    if (action === "save" || action === "sync_now") assertWritableMode();
+    if (!storeMgr.isRecoveryMode()) {
+      await syncExternalStoreChanges({ includeThreads: false });
+    }
     store.studio.nasBackup ||= { ...DEFAULT_NAS_CONFIG };
     secrets = await loadSecrets();
+    storeMgr.setSecrets(secrets);
     if (action === "status") {
       const warning = getPlaintextWebdavWarning({ ...store.studio.nasBackup, webdavPass: secrets.nasWebdavPass });
       return ok({
@@ -1497,12 +1460,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         "sshUser",
         "sshPort",
         "sshRemoteDir",
+        "excludeThreads",
       ]) {
         if (data[k] !== undefined) store.studio.nasBackup[k] = data[k];
       }
       delete store.studio.nasBackup.webdavPass;
       if (data.webdavPass !== undefined && !String(data.webdavPass).startsWith("••••")) {
         secrets = await saveSecrets({ nasWebdavPass: String(data.webdavPass) });
+        storeMgr.setSecrets(secrets);
       }
       await persistBridgeConfig();
       await persistStore();
@@ -1576,6 +1541,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   throw new Error(`Unknown tool: ${name}`);
   } catch (err) {
+    if (err?.message === "RECOVERY_MODE_READONLY") {
+      const recoveryInfo = await storeMgr.getRecoveryInfo().catch(() => null);
+      log.warn("恢复模式只读保护拦截了写入请求", { tool: name });
+      return {
+        content: [{ type: "text", text: "当前处于只读恢复模式，已拒绝写入；请在系统体检中从备份恢复。" }],
+        structuredContent: {
+          ok: false,
+          error: "RECOVERY_MODE_READONLY",
+          recoveryMode: true,
+          recoveryInfo,
+          message: "当前处于只读恢复模式，已拒绝写入操作；请先通过健康检查恢复备份。",
+        },
+        isError: true,
+      };
+    }
     log.error("MCP 工具执行异常", { tool: name, error: err });
     throw err;
   }

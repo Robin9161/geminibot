@@ -12,6 +12,7 @@ const STATUS_BADGES = {
   confirmed: ["check", "已确认", "var(--accent)"],
   corrected: ["edit", "我改过", "#10B981"],
   active: ["sparkles", "自动整理", "#6366F1"],
+  suggested: ["sparkles", "预置建议", "#F59E0B"],
   archived_past: ["clock", "以前", "var(--fg-3)"],
 };
 

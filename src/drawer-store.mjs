@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
 
 export const WORKSPACE_DIR =
   process.env.GEMINIBOT_WORKSPACE || path.join(os.homedir(), "GeminiBot-Workspace");
@@ -123,15 +125,7 @@ export async function readDrawerDoc(relPath) {
 export async function saveDrawerDoc(relPath, content) {
   const normRel = validateDrawerRelPath(relPath, { forSave: true });
   const fp = await safeResolveReal(normRel);
-  await fs.mkdir(path.dirname(fp), { recursive: true });
-  const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    await fs.writeFile(tmp, String(content ?? ""), "utf-8");
-    await fs.rename(tmp, fp);
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
+  await withFileLock(fp, () => atomicWriteText(fp, String(content ?? "")));
   return { ok: true, relPath: normRel };
 }
 
@@ -182,29 +176,63 @@ const SEED_TOPICS = [
   { title: "从零梳理可检索的本地 Markdown 知识库", category: "知识管理", note: "用按日归档、主题看板与月历回看，让碎片灵感随时间自然复利。", status: "todo" },
 ];
 
+const isTopicsShape = (v) =>
+  Array.isArray(v) || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.items));
+
+function unwrapTopics(raw) {
+  return Array.isArray(raw) ? raw : raw.items;
+}
+
+async function loadTopicCardsUnlocked(topicsPath, { initIfMissing = true } = {}) {
+  let missing = false;
+  const raw = await readJsonStrict(topicsPath, {
+    validate: isTopicsShape,
+    fallback: () => {
+      missing = true;
+      return null;
+    },
+  });
+  if (!missing) {
+    return unwrapTopics(raw);
+  }
+  if (!initIfMissing) return [];
+  const seeded = SEED_TOPICS.map((t, i) => ({
+    id: `tp-${i + 1}`,
+    ...t,
+    createdAt: getBeijingDate(),
+  }));
+  await atomicWriteJson(topicsPath, { schema: "geminibot.topics", version: 2, items: seeded });
+  return seeded;
+}
+
+async function saveTopicCardsUnlocked(topicsPath, cards) {
+  const items = Array.isArray(cards) ? cards : [];
+  await atomicWriteJson(topicsPath, { schema: "geminibot.topics", version: 2, items });
+  return items;
+}
+
 export async function loadTopicCards() {
   const topicsPath = getStateFilePath("topics.json");
-  try {
-    return JSON.parse(await fs.readFile(topicsPath, "utf-8"));
-  } catch {
-    const seeded = SEED_TOPICS.map((t, i) => ({
-      id: `tp-${i + 1}`,
-      ...t,
-      createdAt: getBeijingDate(),
-    }));
-    await saveTopicCards(seeded);
-    return seeded;
-  }
+  return withFileLock(topicsPath, () => loadTopicCardsUnlocked(topicsPath));
 }
 
 export async function saveTopicCards(cards) {
   const topicsPath = getStateFilePath("topics.json");
-  await fs.mkdir(path.dirname(topicsPath), { recursive: true });
-  await fs.writeFile(topicsPath, JSON.stringify(cards, null, 2), "utf-8");
+  return withFileLock(topicsPath, () => saveTopicCardsUnlocked(topicsPath, cards));
+}
+
+export async function mutateTopicCards(mutatorFn) {
+  const topicsPath = getStateFilePath("topics.json");
+  return withFileLock(topicsPath, async () => {
+    const cards = await loadTopicCardsUnlocked(topicsPath);
+    const result = await mutatorFn(cards);
+    const nextCards = Array.isArray(result?.cards) ? result.cards : cards;
+    await saveTopicCardsUnlocked(topicsPath, nextCards);
+    return result?.returnValue !== undefined ? result.returnValue : nextCards;
+  });
 }
 
 export async function addTopicCard({ title, category = "1分钟思考口播", note = "", status = "todo", linkedThreadId = "" }) {
-  const cards = await loadTopicCards();
   const item = {
     id: `tp-${crypto.randomUUID().slice(0, 6)}`,
     title: String(title || "").trim(),
@@ -217,31 +245,35 @@ export async function addTopicCard({ title, category = "1分钟思考口播", no
     metrics: null,
     createdAt: getBeijingDate(),
   };
-  cards.unshift(item);
-  await saveTopicCards(cards);
+  await mutateTopicCards((cards) => {
+    cards.unshift(item);
+    return { cards, returnValue: item };
+  });
 
   try {
     const fp = safeResolve("topics/灵感选题库.md");
-    const prev = await fs.readFile(fp, "utf-8").catch(() => "");
-    const header = prev.includes("### 新增灵感记录") ? "" : "\n\n### 新增灵感记录\n";
-    const line = `\n- **[${item.createdAt} · ${category}]** ${item.title}${item.note ? ` —— ${item.note}` : ""}\n`;
-    await fs.writeFile(fp, prev.trimEnd() + header + line, "utf-8");
+    await withFileLock(fp, async () => {
+      const prev = await fs.readFile(fp, "utf-8").catch(() => "");
+      const header = prev.includes("### 新增灵感记录") ? "" : "\n\n### 新增灵感记录\n";
+      const line = `\n- **[${item.createdAt} · ${category}]** ${item.title}${item.note ? ` —— ${item.note}` : ""}\n`;
+      await atomicWriteText(fp, prev.trimEnd() + header + line);
+    });
   } catch {}
   return item;
 }
 
 export async function updateTopicCard(topicId, patch = {}) {
-  const cards = await loadTopicCards();
-  const card = cards.find((c) => c.id === topicId);
-  if (!card) throw new Error("Topic card not found");
-  for (const k of ["title", "category", "note", "status", "linkedThreadId", "linkedCanvasId", "linkedArtifactId"]) {
-    if (patch[k] !== undefined) card[k] = patch[k];
-  }
-  if (patch.metrics && typeof patch.metrics === "object") {
-    card.metrics = { ...(card.metrics || {}), ...patch.metrics };
-  }
-  await saveTopicCards(cards);
-  return { card, topicCards: cards };
+  return mutateTopicCards((cards) => {
+    const card = cards.find((c) => c.id === topicId);
+    if (!card) throw new Error("Topic card not found");
+    for (const k of ["title", "category", "note", "status", "linkedThreadId", "linkedCanvasId", "linkedArtifactId"]) {
+      if (patch[k] !== undefined) card[k] = patch[k];
+    }
+    if (patch.metrics && typeof patch.metrics === "object") {
+      card.metrics = { ...(card.metrics || {}), ...patch.metrics };
+    }
+    return { cards, returnValue: { card, topicCards: cards } };
+  });
 }
 
 /* ---------- Craft Memories Normalization (#8) ---------- */
@@ -614,25 +646,154 @@ export async function fetchUrlSummary(
   };
 }
 
-/* ---------- Timeline Universal Calendar Index ---------- */
-export async function loadTimeline() {
-  const tlPath = getStateFilePath("timeline.json");
-  try {
-    const list = JSON.parse(await fs.readFile(tlPath, "utf-8"));
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
+/* ---------- Timeline Universal Calendar Index (按月分片 state/timeline/YYYY-MM.json) ---------- */
+const MONTH_FILE_RE = /^(\d{4}-\d{2})\.json$/;
+
+export function getTimelineDir(workspaceDir = getWorkspaceDir()) {
+  return path.join(workspaceDir, "state", "timeline");
+}
+
+export function getTimelineMonthPath(yearMonth, workspaceDir = getWorkspaceDir()) {
+  const ym = /^\d{4}-\d{2}$/.test(String(yearMonth || "")) ? String(yearMonth) : getBeijingNow().yearMonth;
+  return path.join(getTimelineDir(workspaceDir), `${ym}.json`);
+}
+
+function getLegacyTimelinePath(workspaceDir = getWorkspaceDir()) {
+  return path.join(workspaceDir, "state", "timeline.json");
+}
+
+function getTimelineMigratedMarkerPath(workspaceDir = getWorkspaceDir()) {
+  return path.join(getTimelineDir(workspaceDir), ".migrated.json");
+}
+
+const isTimelineShape = (v) =>
+  Array.isArray(v) || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.items));
+
+function unwrapTimeline(raw) {
+  return Array.isArray(raw) ? raw : raw.items;
+}
+
+function extractYearMonth(dateStr) {
+  const s = String(dateStr || "").trim();
+  return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : getBeijingNow().yearMonth;
+}
+
+function sortTimelineDesc(list) {
+  list.sort((a, b) => (String(b.date || "") + String(b.time || "")).localeCompare(String(a.date || "") + String(a.time || "")));
+  return list;
+}
+
+async function listTimelineMonths(workspaceDir = getWorkspaceDir()) {
+  const dir = getTimelineDir(workspaceDir);
+  const ents = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const months = [];
+  for (const ent of ents) {
+    if (!ent.isFile()) continue;
+    const m = ent.name.match(MONTH_FILE_RE);
+    if (m) months.push(m[1]);
+  }
+  return months.sort((a, b) => b.localeCompare(a));
+}
+
+async function readUnmigratedLegacyTimeline(workspaceDir = getWorkspaceDir()) {
+  const legacyPath = getLegacyTimelinePath(workspaceDir);
+  if (!fsSync.existsSync(legacyPath)) return [];
+  const markerPath = getTimelineMigratedMarkerPath(workspaceDir);
+  if (fsSync.existsSync(markerPath)) {
+    try {
+      const [st, marker] = await Promise.all([
+        fs.stat(legacyPath),
+        fs.readFile(markerPath, "utf-8").then((s) => JSON.parse(s)),
+      ]);
+      if (marker && marker.sourceMtimeMs === st.mtimeMs && marker.sourceSize === st.size) {
+        return [];
+      }
+    } catch {}
+  }
+  const raw = await readJsonStrict(legacyPath, { fallback: () => [], validate: isTimelineShape });
+  return unwrapTimeline(raw);
+}
+
+async function readMonthUnlocked(ym, workspaceDir = getWorkspaceDir(), legacyItemsForMonth = null) {
+  const monthPath = getTimelineMonthPath(ym, workspaceDir);
+  let missing = false;
+  const raw = await readJsonStrict(monthPath, {
+    validate: isTimelineShape,
+    fallback: () => {
+      missing = true;
+      return null;
+    },
+  });
+  if (!missing) {
+    return { items: unwrapTimeline(raw), existsOnDisk: true };
+  }
+  if (Array.isArray(legacyItemsForMonth)) {
+    return { items: [...legacyItemsForMonth], existsOnDisk: false };
+  }
+  const allLegacy = await readUnmigratedLegacyTimeline(workspaceDir);
+  return {
+    items: allLegacy.filter((x) => extractYearMonth(x?.date) === ym),
+    existsOnDisk: false,
+  };
+}
+
+async function writeMonthUnlocked(ym, items, workspaceDir = getWorkspaceDir()) {
+  const monthPath = getTimelineMonthPath(ym, workspaceDir);
+  const sorted = sortTimelineDesc([...items]);
+  await atomicWriteJson(monthPath, {
+    schema: "geminibot.timeline",
+    version: 2,
+    yearMonth: ym,
+    items: sorted,
+  });
+  return sorted;
+}
+
+export async function loadTimeline({ workspaceDir = getWorkspaceDir() } = {}) {
+  const months = await listTimelineMonths(workspaceDir);
+  const migratedSet = new Set(months);
+  const byId = new Map();
+  const out = [];
+
+  for (const ym of months) {
+    const monthPath = getTimelineMonthPath(ym, workspaceDir);
+    const items = await withFileLock(monthPath, async () => {
+      const res = await readMonthUnlocked(ym, workspaceDir, []);
+      return res.items;
+    });
+    for (const item of items) {
+      if (item?.id) byId.set(item.id, item);
+      out.push(item);
+    }
+  }
+
+  const legacyItems = await readUnmigratedLegacyTimeline(workspaceDir);
+  for (const item of legacyItems) {
+    const ym = extractYearMonth(item?.date);
+    if (migratedSet.has(ym)) continue;
+    if (item?.id && byId.has(item.id)) continue;
+    if (item?.id) byId.set(item.id, item);
+    out.push(item);
+  }
+
+  return sortTimelineDesc(out);
+}
+
+export async function saveTimeline(items, { workspaceDir = getWorkspaceDir() } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const byMonth = new Map();
+  for (const item of list) {
+    const ym = extractYearMonth(item?.date);
+    if (!byMonth.has(ym)) byMonth.set(ym, []);
+    byMonth.get(ym).push(item);
+  }
+  for (const [ym, ymItems] of byMonth.entries()) {
+    const monthPath = getTimelineMonthPath(ym, workspaceDir);
+    await withFileLock(monthPath, () => writeMonthUnlocked(ym, ymItems, workspaceDir));
   }
 }
 
-export async function saveTimeline(items) {
-  const tlPath = getStateFilePath("timeline.json");
-  await fs.mkdir(path.dirname(tlPath), { recursive: true });
-  await fs.writeFile(tlPath, JSON.stringify(items, null, 2), "utf-8");
-}
-
-export async function appendTimelineEntry(entry) {
-  const list = await loadTimeline();
+export async function appendTimelineEntry(entry, { workspaceDir = getWorkspaceDir() } = {}) {
   const { date, hhmm } = getBeijingNow();
   const norm = {
     id: entry.id || `tl-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
@@ -647,16 +808,22 @@ export async function appendTimelineEntry(entry) {
     threadId: entry.threadId || entry.roleId || null,
     unread: Boolean(entry.unread),
   };
-  const dupIdx = list.findIndex(
-    (x) => x.date === norm.date && x.domain === norm.domain && ((norm.relPath && x.relPath === norm.relPath) || x.headline === norm.headline)
-  );
-  if (dupIdx !== -1) {
-    list[dupIdx] = { ...list[dupIdx], ...norm, id: list[dupIdx].id };
-  } else {
-    list.unshift(norm);
-  }
-  list.sort((a, b) => (b.date + (b.time || "")).localeCompare(a.date + (a.time || "")));
-  await saveTimeline(list);
+  const ym = extractYearMonth(norm.date);
+  const monthPath = getTimelineMonthPath(ym, workspaceDir);
+
+  await withFileLock(monthPath, async () => {
+    const { items: list } = await readMonthUnlocked(ym, workspaceDir);
+    const dupIdx = list.findIndex(
+      (x) => x.date === norm.date && x.domain === norm.domain && ((norm.relPath && x.relPath === norm.relPath) || x.headline === norm.headline)
+    );
+    if (dupIdx !== -1) {
+      list[dupIdx] = { ...list[dupIdx], ...norm, id: list[dupIdx].id };
+    } else {
+      list.unshift(norm);
+    }
+    await writeMonthUnlocked(ym, list, workspaceDir);
+  });
+
   return norm;
 }
 
@@ -695,40 +862,79 @@ export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
   };
 }
 
-export async function markTimelineRead({ yearMonth, date, ids } = {}) {
-  const all = await loadTimeline();
-  let changed = 0;
-  for (const item of all) {
-    if (!item.unread) continue;
-    if (Array.isArray(ids) && !ids.includes(item.id)) continue;
-    if (date && item.date !== date) continue;
-    if (yearMonth && !String(item.date || "").startsWith(yearMonth)) continue;
-    item.unread = false;
-    changed++;
+export async function markTimelineRead({ yearMonth, date, ids } = {}, { workspaceDir = getWorkspaceDir() } = {}) {
+  let targetMonths;
+  if (date && /^\d{4}-\d{2}/.test(String(date))) {
+    targetMonths = [String(date).slice(0, 7)];
+  } else if (yearMonth && /^\d{4}-\d{2}$/.test(String(yearMonth))) {
+    targetMonths = [String(yearMonth)];
+  } else {
+    const diskMonths = await listTimelineMonths(workspaceDir);
+    const legacyItems = await readUnmigratedLegacyTimeline(workspaceDir);
+    const monthSet = new Set(diskMonths);
+    for (const it of legacyItems) monthSet.add(extractYearMonth(it?.date));
+    targetMonths = [...monthSet];
   }
-  if (changed) await saveTimeline(all);
+
+  let changed = 0;
+  for (const ym of targetMonths) {
+    const monthPath = getTimelineMonthPath(ym, workspaceDir);
+    await withFileLock(monthPath, async () => {
+      const { items } = await readMonthUnlocked(ym, workspaceDir);
+      let monthChanged = 0;
+      for (const item of items) {
+        if (!item.unread) continue;
+        if (Array.isArray(ids) && !ids.includes(item.id)) continue;
+        if (date && item.date !== date) continue;
+        if (yearMonth && !String(item.date || "").startsWith(yearMonth)) continue;
+        item.unread = false;
+        monthChanged++;
+      }
+      if (monthChanged > 0) {
+        changed += monthChanged;
+        await writeMonthUnlocked(ym, items, workspaceDir);
+      }
+    });
+  }
+
+  const all = await loadTimeline({ workspaceDir });
   return { changed, unreadRemaining: all.filter((x) => x.unread).length };
 }
 
 /* ---------- Pinned Artifacts Library (📌 成品库) ---------- */
+const isArtifactsShape = (v) =>
+  Array.isArray(v) || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.items));
+
+function unwrapArtifacts(raw) {
+  return Array.isArray(raw) ? raw : raw.items;
+}
+
+async function loadArtifactsUnlocked(artPath) {
+  const raw = await readJsonStrict(artPath, {
+    fallback: () => [],
+    validate: isArtifactsShape,
+  });
+  return unwrapArtifacts(raw);
+}
+
+async function saveArtifactsUnlocked(artPath, list) {
+  const items = Array.isArray(list) ? list : [];
+  await atomicWriteJson(artPath, { schema: "geminibot.artifacts", version: 2, items });
+  return items;
+}
+
 export async function loadArtifacts() {
   const artPath = getStateFilePath("artifacts.json");
-  try {
-    const list = JSON.parse(await fs.readFile(artPath, "utf-8"));
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
+  return withFileLock(artPath, () => loadArtifactsUnlocked(artPath));
 }
 
 export async function saveArtifacts(list) {
   const artPath = getStateFilePath("artifacts.json");
-  await fs.mkdir(path.dirname(artPath), { recursive: true });
-  await fs.writeFile(artPath, JSON.stringify(list, null, 2), "utf-8");
+  return withFileLock(artPath, () => saveArtifactsUnlocked(artPath, list));
 }
 
 export async function addArtifact({ title, category = "成稿沉淀", content = "", sourceRoleId = "", sourceRoleName = "", sourceThreadId = "" }) {
-  const list = await loadArtifacts();
+  const artPath = getStateFilePath("artifacts.json");
   const item = {
     id: `art-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
     title: String(title || "未命名成品").trim().slice(0, 80),
@@ -740,15 +946,21 @@ export async function addArtifact({ title, category = "成稿沉淀", content = 
     createdAt: getBeijingDate(),
     ts: Date.now(),
   };
-  list.unshift(item);
-  await saveArtifacts(list);
-  return item;
+  return withFileLock(artPath, async () => {
+    const list = await loadArtifactsUnlocked(artPath);
+    list.unshift(item);
+    await saveArtifactsUnlocked(artPath, list);
+    return item;
+  });
 }
 
 export async function deleteArtifact(id) {
-  const list = (await loadArtifacts()).filter((x) => x.id !== id);
-  await saveArtifacts(list);
-  return list;
+  const artPath = getStateFilePath("artifacts.json");
+  return withFileLock(artPath, async () => {
+    const list = (await loadArtifactsUnlocked(artPath)).filter((x) => x.id !== id);
+    await saveArtifactsUnlocked(artPath, list);
+    return list;
+  });
 }
 
 export async function listMdFiles(subDir, sortDesc = true) {
@@ -916,25 +1128,37 @@ function isCleanHeadline(str) {
   return true;
 }
 
-export async function cleanTimelineHeadlines() {
-  const all = await loadTimeline();
-  let dirty = false;
-  for (const item of all) {
-    if (!isCleanHeadline(item.headline)) {
-      const alt = (item.bullets || []).find((b) => isCleanHeadline(b)) || `${item.date || ""} ${item.roleName || "工作室"} 动态`;
-      item.headline = String(alt).replace(/[《》#*`]/g, "").trim().slice(0, 48);
-      dirty = true;
-    }
-    if (Array.isArray(item.bullets)) {
-      const cleanBullets = item.bullets.filter((b) => isCleanHeadline(b));
-      if (cleanBullets.length !== item.bullets.length) {
-        item.bullets = cleanBullets;
-        dirty = true;
+export async function cleanTimelineHeadlines({ workspaceDir = getWorkspaceDir() } = {}) {
+  const months = await listTimelineMonths(workspaceDir);
+  let dirtyAny = false;
+  let totalCount = 0;
+  for (const ym of months) {
+    const monthPath = getTimelineMonthPath(ym, workspaceDir);
+    await withFileLock(monthPath, async () => {
+      const { items } = await readMonthUnlocked(ym, workspaceDir, []);
+      totalCount += items.length;
+      let dirty = false;
+      for (const item of items) {
+        if (!isCleanHeadline(item.headline)) {
+          const alt = (item.bullets || []).find((b) => isCleanHeadline(b)) || `${item.date || ""} ${item.roleName || "工作室"} 动态`;
+          item.headline = String(alt).replace(/[《》#*`]/g, "").trim().slice(0, 48);
+          dirty = true;
+        }
+        if (Array.isArray(item.bullets)) {
+          const cleanBullets = item.bullets.filter((b) => isCleanHeadline(b));
+          if (cleanBullets.length !== item.bullets.length) {
+            item.bullets = cleanBullets;
+            dirty = true;
+          }
+        }
       }
-    }
+      if (dirty) {
+        dirtyAny = true;
+        await writeMonthUnlocked(ym, items, workspaceDir);
+      }
+    });
   }
-  if (dirty) await saveTimeline(all);
-  return { cleaned: dirty, count: all.length };
+  return { cleaned: dirtyAny, count: totalCount };
 }
 
 export function extractMagazineMeta(txt) {
@@ -1134,31 +1358,31 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
         .join(" · ");
       const relPath = `diaries/entries/${dt}.md`;
       const fp = safeResolve(relPath);
-      await fs.mkdir(path.dirname(fp), { recursive: true });
       const wd = getBeijingWeekday(dt);
       const verbatim = String(rawUserInput || "").trim().replace(/\n/g, "\n> ");
-      const prev = await fs.readFile(fp, "utf-8").catch(() => null);
-      if (prev !== null) {
-        await fs.writeFile(
-          fp,
-          `${prev.trimEnd()}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
-          "utf-8"
-        );
-      } else {
-        await fs.writeFile(
-          fp,
-          `# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`,
-          "utf-8"
-        );
-      }
+      await withFileLock(fp, async () => {
+        const prev = await fs.readFile(fp, "utf-8").catch(() => null);
+        if (prev !== null) {
+          await atomicWriteText(
+            fp,
+            `${prev.trimEnd()}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
+          );
+        } else {
+          await atomicWriteText(
+            fp,
+            `# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
+          );
+        }
+      });
       try {
         const bookFp = safeResolve("diaries/日记总汇编.md");
-        const prevBook = await fs.readFile(bookFp, "utf-8");
-        await fs.writeFile(
-          bookFp,
-          `${prevBook.trimEnd()}\n\n---\n\n## ${dt}（${wd}）\n**标签**：${tags}\n\n### 日记师整理版\n${body}\n\n### 你的原话记录\n> ${verbatim}\n`,
-          "utf-8"
-        );
+        await withFileLock(bookFp, async () => {
+          const prevBook = await fs.readFile(bookFp, "utf-8");
+          await atomicWriteText(
+            bookFp,
+            `${prevBook.trimEnd()}\n\n---\n\n## ${dt}（${wd}）\n**标签**：${tags}\n\n### 日记师整理版\n${body}\n\n### 你的原话记录\n> ${verbatim}\n`
+          );
+        });
       } catch {}
       await appendTimelineEntry({
         date: dt,
@@ -1205,8 +1429,7 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
       const body = unmaskCode(m[2] || "").trim();
       const relPath = `topics/daily/热点日报-${dt}.md`;
       const fp = safeResolve(relPath);
-      await fs.mkdir(path.dirname(fp), { recursive: true });
-      await fs.writeFile(fp, body + "\n", "utf-8");
+      await withFileLock(fp, () => atomicWriteText(fp, body + "\n"));
       const mag = extractMagazineMeta(body);
       await appendTimelineEntry({
         date: dt,

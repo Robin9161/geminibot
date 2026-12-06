@@ -22,7 +22,13 @@ export const TOOLS_MANIFEST = [
     name: "app_get_thread",
     inputSchema: {
       type: "object",
-      properties: { threadId: { type: "string" }, markRead: { type: "boolean" } },
+      properties: {
+        threadId: { type: "string" },
+        markRead: { type: "boolean" },
+        beforeId: { type: "string" },
+        sinceId: { type: "string" },
+        limit: { type: "integer" },
+      },
       required: ["threadId"],
     },
     _meta: APP_ONLY,
@@ -256,7 +262,11 @@ export const TOOLS_MANIFEST = [
     name: "app_health",
     inputSchema: {
       type: "object",
-      properties: { action: { type: "string" }, forceRefresh: { type: "boolean" } },
+      properties: {
+        action: { type: "string" },
+        forceRefresh: { type: "boolean" },
+        backupName: { type: "string" },
+      },
       required: ["action"],
     },
     _meta: APP_ONLY,
