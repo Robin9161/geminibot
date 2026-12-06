@@ -61,7 +61,12 @@ function getOrderedWinExts(env) {
 }
 
 function joinTargetPath(dir, name, platform) {
-  return platform === "win32" ? path.win32.join(dir, name) : path.posix.join(dir, name);
+  if (platform !== "win32") return path.posix.join(dir, name);
+  // POSIX 宿主（如 macOS CI）模拟 win32 扫描真实 POSIX 路径时保留正斜杠，避免 existsSync 找不到文件
+  if (process.platform !== "win32" && String(dir || "").startsWith("/")) {
+    return path.posix.join(dir, name);
+  }
+  return path.win32.join(dir, name);
 }
 
 /**
@@ -773,6 +778,14 @@ export function killProcessTree(
     } catch {
       try { proc.kill("SIGTERM"); } catch {}
     }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.off?.("close", finish);
+      resolve();
+    };
     const timer = setTimeout(() => {
       if (proc.exitCode === null && proc.signalCode === null) {
         try {
@@ -781,13 +794,9 @@ export function killProcessTree(
           try { proc.kill("SIGKILL"); } catch {}
         }
       }
-      resolve();
+      finish();
     }, graceMs);
-    timer.unref?.();
-    proc.once?.("close", () => {
-      clearTimeout(timer);
-      resolve();
-    });
+    proc.once?.("close", finish);
   });
 }
 
