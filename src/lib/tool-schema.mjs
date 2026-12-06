@@ -20,6 +20,9 @@ export const TOOL_SCHEMAS = {
     .object({
       threadId: nonEmptyStr,
       markRead: z.boolean().optional(),
+      beforeId: z.string().nullish(),
+      sinceId: z.string().nullish(),
+      limit: z.number().int().min(1).max(500).nullish(),
     })
     .passthrough(),
 
@@ -47,6 +50,8 @@ export const TOOL_SCHEMAS = {
         "alt_compare",
         "adopt_alt",
         "craft_feedback",
+        "confirm_decision",
+        "dismiss_decision",
       ]),
       threadId: z.string().nullish(),
       isGroup: z.boolean().nullish(),
@@ -60,11 +65,24 @@ export const TOOL_SCHEMAS = {
       category: z.string().nullish(),
       sourceRoleId: z.string().nullish(),
       sourceRoleName: z.string().nullish(),
+      decisionId: z.string().nullish(),
+      kind: z.enum(["decision", "prediction", "commitment"]).nullish(),
+      confidencePct: z.number().min(0).max(100).nullish(),
+      reviewAt: z.string().nullish(),
+      rationale: z.string().nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
       if (
-        ["insert_divider", "regenerate", "alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) &&
+        [
+          "insert_divider",
+          "regenerate",
+          "alt_compare",
+          "adopt_alt",
+          "craft_feedback",
+          "confirm_decision",
+          "dismiss_decision",
+        ].includes(val.action) &&
         !String(val.threadId || "").trim()
       ) {
         ctx.addIssue({
@@ -73,11 +91,21 @@ export const TOOL_SCHEMAS = {
           message: `action=${val.action} 需要 threadId`,
         });
       }
-      if (["alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) && !String(val.msgId || "").trim()) {
+      if (
+        ["alt_compare", "adopt_alt", "craft_feedback", "confirm_decision", "dismiss_decision"].includes(val.action) &&
+        !String(val.msgId || "").trim()
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["msgId"],
           message: `action=${val.action} 需要 msgId`,
+        });
+      }
+      if (["confirm_decision", "dismiss_decision"].includes(val.action) && !String(val.decisionId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["decisionId"],
+          message: `action=${val.action} 需要 decisionId`,
         });
       }
       if (val.action === "forward" && !String(val.targetId || "").trim()) {
@@ -104,11 +132,15 @@ export const TOOL_SCHEMAS = {
         "toggle_archive",
         "reset_session",
         "update_memories",
+        "approve_memory",
+        "reject_memory",
         "update_routine",
         "run_routine_now",
         "delete",
       ]),
       botId: z.string().nullish(),
+      memoryId: z.string().nullish(),
+      text: z.string().nullish(),
       data: openObject.optional(),
     })
     .passthrough()
@@ -170,6 +202,8 @@ export const TOOL_SCHEMAS = {
         "index",
         "read",
         "save",
+        "set_diary_mood",
+        "set_diary_private",
         "search",
         "ref_search",
         "topic_add",
@@ -181,8 +215,15 @@ export const TOOL_SCHEMAS = {
         "artifact_delete",
       ]),
       relPath: z.string().nullish(),
+      date: z.string().nullish(),
+      mood: z.number().int().min(1).max(5).nullish(),
+      private: z.boolean().nullish(),
       content: z.string().nullish(),
       query: z.string().nullish(),
+      kinds: z.array(z.string()).nullish(),
+      dateFrom: z.string().nullish(),
+      dateTo: z.string().nullish(),
+      limit: z.number().int().min(1).max(200).nullish(),
       topicId: z.string().nullish(),
       artifactId: z.string().nullish(),
       status: z.string().nullish(),
@@ -196,6 +237,29 @@ export const TOOL_SCHEMAS = {
           path: ["relPath"],
           message: `action=${val.action} 需要 relPath`,
         });
+      }
+      if (val.action === "set_diary_mood" && !String(val.relPath || "").trim() && !String(val.date || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["relPath"],
+          message: "set_diary_mood 需要 relPath 或 date",
+        });
+      }
+      if (val.action === "set_diary_private") {
+        if (!String(val.relPath || "").trim() && !String(val.date || "").trim()) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["relPath"],
+            message: "set_diary_private 需要 relPath 或 date",
+          });
+        }
+        if (typeof val.private !== "boolean") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["private"],
+            message: "set_diary_private 需要布尔值 private",
+          });
+        }
       }
       if (["topic_status", "topic_delete", "topic_update"].includes(val.action) && !String(val.topicId || "").trim()) {
         ctx.addIssue({
@@ -215,30 +279,83 @@ export const TOOL_SCHEMAS = {
 
   app_calendar: z
     .object({
-      action: z.enum(["month", "mark_read", "catchup_digest"]),
+      action: z.enum([
+        "month",
+        "year",
+        "compare",
+        "mark_read",
+        "catchup_digest",
+        "on_this_day",
+        "digest_list",
+        "digest_read",
+        "digest_generate",
+      ]),
       yearMonth: z.string().nullish(),
+      year: z.string().nullish(),
+      monthA: z.string().nullish(),
+      monthB: z.string().nullish(),
       domain: z.string().nullish(),
       date: z.string().nullish(),
       ids: z.array(z.string()).nullish(),
       items: z.array(z.unknown()).nullish(),
       rangeLabel: z.string().nullish(),
-    })
-    .passthrough(),
-
-  app_studio_config: z
-    .object({
-      action: z.enum(["update_studio", "apply_industry_pack", "export_pack", "import_pack", "get_usage"]),
-      data: openObject.optional(),
-      packId: z.string().nullish(),
-      packJson: z.string().nullish(),
+      level: z.enum(["daily", "weekly", "monthly", "yearly"]).nullish(),
+      period: z.string().nullish(),
+      relPath: z.string().nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
-      if (val.action === "apply_industry_pack" && !String(val.packId || "").trim()) {
+      if (val.action === "compare" && (!String(val.monthA || "").trim() || !String(val.monthB || "").trim())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["monthA"],
+          message: "compare 需要同时指定 monthA 与 monthB",
+        });
+      }
+      if (val.action === "digest_generate" && !val.level) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["level"],
+          message: "digest_generate 需要指定 level (daily/weekly/monthly/yearly)",
+        });
+      }
+    }),
+
+  app_studio_config: z
+    .object({
+      action: z.enum([
+        "update_studio",
+        "apply_industry_pack",
+        "install_role_pack",
+        "import_markdown",
+        "export_pack",
+        "import_pack",
+        "get_usage",
+      ]),
+      data: openObject.optional(),
+      packId: z.string().nullish(),
+      packJson: z.string().nullish(),
+      applyModules: z.boolean().nullish(),
+      sourceDir: z.string().nullish(),
+      botId: z.string().nullish(),
+      maxFiles: z.number().int().min(1).max(1000).nullish(),
+      force: z.boolean().nullish(),
+      days: z.number().int().min(1).max(30).nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if ((val.action === "apply_industry_pack" || val.action === "install_role_pack") && !String(val.packId || "").trim()) {
         ctx.addIssue({
           code: "custom",
           path: ["packId"],
-          message: "apply_industry_pack 需要 packId",
+          message: `${val.action} 需要 packId`,
+        });
+      }
+      if (val.action === "import_markdown" && !String(val.sourceDir || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourceDir"],
+          message: "import_markdown 需要非空 sourceDir",
         });
       }
       if (val.action === "import_pack" && !String(val.packJson || "").trim()) {
@@ -300,6 +417,11 @@ export const TOOL_SCHEMAS = {
         "restore_active",
         "toggle_private",
         "delete",
+        "restore_deleted",
+        "snapshot",
+        "snapshots",
+        "detect_patterns",
+        "onboarding_interview",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -309,17 +431,27 @@ export const TOOL_SCHEMAS = {
       privateOnly: z.boolean().nullish(),
       acceptIds: z.array(z.string()).nullish(),
       rejectIds: z.array(z.string()).nullish(),
+      yearMonth: z.string().nullish(),
+      minCount: z.number().int().min(2).max(20).nullish(),
+      answers: z.union([z.array(z.unknown()), openObject]).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
       if (
-        ["confirm", "correct", "archive_past", "restore_active", "toggle_private", "delete"].includes(val.action) &&
+        ["confirm", "correct", "archive_past", "restore_active", "toggle_private", "delete", "restore_deleted"].includes(val.action) &&
         !String(val.itemId || "").trim()
       ) {
         ctx.addIssue({
           code: "custom",
           path: ["itemId"],
           message: `action=${val.action} 需要 itemId`,
+        });
+      }
+      if (val.action === "onboarding_interview" && !val.answers) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["answers"],
+          message: "onboarding_interview 需要 answers",
         });
       }
     }),
@@ -368,21 +500,106 @@ export const TOOL_SCHEMAS = {
 
   app_insights: z
     .object({
-      action: z.enum(["monthly", "narrative"]),
+      action: z.enum([
+        "monthly",
+        "narrative",
+        "year",
+        "compare",
+        "on_this_day",
+        "digest_list",
+        "digest_read",
+        "digest_generate",
+        "decisions_overview",
+        "decision_create",
+        "decision_review",
+        "words_vs_actions",
+      ]),
       yearMonth: z.string().nullish(),
+      year: z.string().nullish(),
+      monthA: z.string().nullish(),
+      monthB: z.string().nullish(),
+      domain: z.string().nullish(),
+      date: z.string().nullish(),
+      level: z.enum(["daily", "weekly", "monthly", "yearly"]).nullish(),
+      period: z.string().nullish(),
+      relPath: z.string().nullish(),
+      decisionId: z.string().nullish(),
+      kind: z.enum(["decision", "prediction", "commitment"]).nullish(),
+      title: z.string().nullish(),
+      confidencePct: z.number().min(0).max(100).nullish(),
+      reviewAt: z.string().nullish(),
+      body: z.string().nullish(),
+      rationale: z.string().nullish(),
+      status: z.enum(["open", "reviewed", "fulfilled", "missed", "cancelled"]).nullish(),
+      outcome: z.boolean().nullish(),
+      outcomeNote: z.string().nullish(),
+      deviationNote: z.string().nullish(),
+      reviewedAt: z.string().nullish(),
+      tags: z.array(z.string()).nullish(),
+      months: z.number().int().min(1).max(12).nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "compare" && (!String(val.monthA || "").trim() || !String(val.monthB || "").trim())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["monthA"],
+          message: "compare 需要同时指定 monthA 与 monthB",
+        });
+      }
+      if (val.action === "digest_generate" && !val.level) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["level"],
+          message: "digest_generate 需要指定 level (daily/weekly/monthly/yearly)",
+        });
+      }
+      if (val.action === "decision_create" && !String(val.title || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["title"],
+          message: "decision_create 需要非空 title",
+        });
+      }
+      if (val.action === "decision_review" && !String(val.decisionId || "").trim() && !String(val.relPath || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["decisionId"],
+          message: "decision_review 需要 decisionId 或 relPath",
+        });
+      }
+    }),
 
   app_health: z
     .object({
-      action: z.enum(["check", "run_missed_routines"]),
+      action: z.enum(["check", "run_missed_routines", "restore_backup"]),
       forceRefresh: z.boolean().nullish(),
+      backupName: z.string().nullish(),
     })
-    .passthrough(),
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "restore_backup" && (!val.backupName || !String(val.backupName).trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "restore_backup 需要指定非空 backupName",
+          path: ["backupName"],
+        });
+      }
+    }),
 
   app_feishu: z
     .object({
-      action: z.enum(["status", "test", "push_test", "daemon_start", "daemon_stop", "save", "reconnect"]),
+      action: z.enum([
+        "status",
+        "test",
+        "push_test",
+        "daemon_start",
+        "daemon_stop",
+        "save",
+        "reconnect",
+        "generate_pair_code",
+        "unbind_owner",
+      ]),
       data: openObject.optional(),
       text: z.string().nullish(),
     })

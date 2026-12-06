@@ -1,156 +1,360 @@
+import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { BRIDGE_CONFIG_PATH, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
-import { saveAttachment, getBeijingDate, WORKSPACE_DIR } from "./drawer-store.mjs";
+import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
+import { checkAndPushDecisionReminders } from "./decision-store.mjs";
+import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
+import { closeAllIndexDbs } from "./lib/index-db.mjs";
+import { setConfiguredTimezone } from "./lib/time.mjs";
 import {
+  DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
   handleFeishuCardAction,
   handleFeishuMenuEvent,
   pushToFeishu,
+  sendFeishuMessage,
   startFeishuBridge,
   stopFeishuBridge,
   writeDaemonHeartbeat,
 } from "./feishu-bridge.mjs";
-import { syncToNas } from "./nas-sync.mjs";
+import { checkAndPushMorningBrief, createDaemonStateController, routeDaemonEvent } from "./lib/daemon-controller.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
+import { atomicWriteJson, CorruptFileError, readJsonStrict, rotateBackups, withFileLock } from "./lib/storage.mjs";
+import {
+  acquireWriterLease,
+  isServerOnline,
+  releaseWriterLease,
+  renewWriterLease,
+} from "./lib/writer-lease.mjs";
+import { DEFAULT_NAS_CONFIG, syncToNas } from "./nas-sync.mjs";
 import { loadSecrets } from "./secrets-store.mjs";
-import { loadAllThreads, saveThread } from "./thread-store.mjs";
+import { loadAllThreads, readThread, saveThread } from "./thread-store.mjs";
 
 installProcessErrorHandlers("feishu-daemon");
 const log = createLogger("feishu-daemon");
 
-const STORE_PATH = path.join(WORKSPACE_DIR, "state/store.json");
-let store = { version: 5, storageMode: "split_threads", studio: {}, bots: [], groups: [], sections: [] };
+const getStorePath = () => path.join(getWorkspaceDir(), "state/store.json");
+
+let store = { version: 6, storageMode: "v6_jsonl", studio: {}, bots: [], groups: [], sections: [] };
 let threads = {};
 let secrets = { feishuAppSecret: "", nasWebdavPass: "" };
 const activeJobs = new Map();
 let writeChain = Promise.resolve();
-let lastStoreMtime = 0;
-let lastBridgeConfigMtime = 0;
+let lastConnectedBridgeFingerprint = "";
+let lastSyncedFeishu = null;
+let lastSyncedNas = null;
+let holdingWriterLease = false;
+const briefState = { lastBriefDate: null };
+
+function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
+  const secretHash = appSecret
+    ? crypto.createHash("sha256").update(String(appSecret)).digest("hex")
+    : "";
+  return JSON.stringify({
+    enabled: Boolean(feishuCfg?.enabled),
+    appId: String(feishuCfg?.appId || "").trim(),
+    secretHash,
+  });
+}
+
+function recordSyncedBaseline() {
+  setConfiguredTimezone(store.studio?.timezone);
+  lastSyncedFeishu = structuredClone(store.studio?.feishu || { ...DEFAULT_FEISHU_CONFIG });
+  lastSyncedNas = structuredClone(store.studio?.nasBackup || { ...DEFAULT_NAS_CONFIG });
+}
 
 function applyBridgeOverlay(targetStore, bridgeCfg) {
   targetStore.studio ||= {};
-  if (bridgeCfg?.feishu) {
-    targetStore.studio.feishu = { ...(targetStore.studio.feishu || {}), ...bridgeCfg.feishu };
-    delete targetStore.studio.feishu.appSecret;
-  }
-  if (bridgeCfg?.nasBackup) {
-    targetStore.studio.nasBackup = { ...(targetStore.studio.nasBackup || {}), ...bridgeCfg.nasBackup };
-    delete targetStore.studio.nasBackup.webdavPass;
-  }
+  targetStore.studio.feishu = {
+    ...DEFAULT_FEISHU_CONFIG,
+    ...(targetStore.studio.feishu || {}),
+    ...(bridgeCfg?.feishu || {}),
+  };
+  delete targetStore.studio.feishu.appSecret;
+  targetStore.studio.nasBackup = {
+    ...DEFAULT_NAS_CONFIG,
+    ...(targetStore.studio.nasBackup || {}),
+    ...(bridgeCfg?.nasBackup || {}),
+  };
+  delete targetStore.studio.nasBackup.webdavPass;
 }
 
+const daemonCtrl = createDaemonStateController({
+  getWorkspaceDirFn: getWorkspaceDir,
+  getBridgeConfigPathFn: getBridgeConfigPath,
+  loadBridgeConfigFn: loadBridgeConfig,
+  loadSecretsFn: loadSecrets,
+  loadAllThreadsFn: loadAllThreads,
+  applyOverlayFn: applyBridgeOverlay,
+  defaultFeishuConfig: DEFAULT_FEISHU_CONFIG,
+  defaultNasConfig: DEFAULT_NAS_CONFIG,
+});
+
 async function reloadState({ reloadThreads = true } = {}) {
-  const [st, bst, rawStr, bridgeCfg, loadedSecrets] = await Promise.all([
-    fs.stat(STORE_PATH).catch(() => null),
-    fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
-    fs.readFile(STORE_PATH, "utf-8"),
-    loadBridgeConfig(),
-    loadSecrets(),
-  ]);
-  const raw = JSON.parse(rawStr);
-  const legacyMap = raw.threads;
-  delete raw.threads;
-  applyBridgeOverlay(raw, bridgeCfg);
+  return daemonCtrl.reloadState({
+    store,
+    reloadThreads,
+    onThreads: (t) => {
+      threads = t;
+    },
+    onSecrets: (s) => {
+      secrets = s;
+    },
+    onBaseline: recordSyncedBaseline,
+  });
+}
 
-  store.version = raw.version;
-  store.storageMode = raw.storageMode;
-  store.studio = raw.studio || {};
-  store.bots = raw.bots || [];
-  store.groups = raw.groups || [];
-  store.sections = raw.sections || [];
+async function syncBridgeConfigIfChanged() {
+  return daemonCtrl.syncBridgeIfChanged({
+    store,
+    onSecrets: (s) => {
+      secrets = s;
+    },
+    onBaseline: recordSyncedBaseline,
+  });
+}
 
-  if (reloadThreads) threads = await loadAllThreads(legacyMap);
-  secrets = loadedSecrets;
-  lastStoreMtime = st?.mtimeMs || Date.now();
-  lastBridgeConfigMtime = bst?.mtimeMs || 0;
+function mergeLocalFieldDiffs(diskBase, localCur, baseline, allowedKeys) {
+  const merged = { ...diskBase };
+  for (const k of allowedKeys) {
+    const localVal = localCur?.[k];
+    const baseVal = baseline?.[k];
+    if (localVal !== undefined && JSON.stringify(localVal) !== JSON.stringify(baseVal)) {
+      merged[k] = localVal;
+    }
+  }
+  return merged;
 }
 
 function persistStore() {
-  writeChain = writeChain.then(async () => {
-    await saveBridgeConfig({
-      feishu: store.studio?.feishu,
-      nasBackup: store.studio?.nasBackup,
-    });
-    const bst = await fs.stat(BRIDGE_CONFIG_PATH).catch(() => null);
-    lastBridgeConfigMtime = bst?.mtimeMs || Date.now();
+  if (daemonCtrl.isRecoveryMode()) {
+    return Promise.reject(new Error("RECOVERY_MODE_READONLY"));
+  }
+  const op = async () => {
+    if (daemonCtrl.isRecoveryMode()) {
+      throw new Error("RECOVERY_MODE_READONLY");
+    }
+    const storePath = getStorePath();
+    const bridgePath = getBridgeConfigPath();
+    const wsDir = getWorkspaceDir();
 
-    let disk = null;
-    try {
-      disk = JSON.parse(await fs.readFile(STORE_PATH, "utf-8"));
-    } catch {}
-    const mergedBots = Array.isArray(disk?.bots)
-      ? disk.bots.map((db) => {
-          const local = (store.bots || []).find((b) => b.id === db.id);
-          if (local && Number(local.updatedAt || 0) >= Number(db.updatedAt || 0)) return local;
-          return db;
-        })
-      : store.bots || [];
+    const srv = await isServerOnline({ workspaceDir: wsDir });
+    const allowWriteStore = !srv.online && holdingWriterLease;
 
-    const clean = {
-      version: 5,
-      storageMode: "split_threads",
-      studio: {
+    await withFileLock(storePath, async () => {
+      const [diskBridge, disk] = await Promise.all([
+        loadBridgeConfig(),
+        readJsonStrict(storePath, { fallback: () => null }),
+      ]);
+
+      const diskFeishuBase = {
+        ...DEFAULT_FEISHU_CONFIG,
+        ...(disk?.studio?.feishu || {}),
+        ...(diskBridge?.feishu || {}),
+      };
+      const diskNasBase = {
+        ...DEFAULT_NAS_CONFIG,
+        ...(disk?.studio?.nasBackup || {}),
+        ...(diskBridge?.nasBackup || {}),
+      };
+
+      const mergedFeishu = mergeLocalFieldDiffs(
+        diskFeishuBase,
+        store.studio?.feishu,
+        lastSyncedFeishu,
+        ["ownerOpenIds", "defaultChatId", "activeBotId", "lastError"]
+      );
+      const mergedNas = mergeLocalFieldDiffs(
+        diskNasBase,
+        store.studio?.nasBackup,
+        lastSyncedNas,
+        ["lastSyncAt", "lastStatus", "lastFilesSynced", "lastError"]
+      );
+      delete mergedFeishu.appSecret;
+      delete mergedNas.webdavPass;
+
+      await saveBridgeConfig({
+        feishu: mergedFeishu,
+        nasBackup: mergedNas,
+      });
+      const bst = await fs.stat(bridgePath).catch(() => null);
+      daemonCtrl.updateBridgeStat(bst);
+
+      if (!allowWriteStore) {
+        recordSyncedBaseline();
+        return;
+      }
+
+      const mergedBots = Array.isArray(disk?.bots)
+        ? disk.bots.map((db) => {
+            const local = (store.bots || []).find((b) => b.id === db.id);
+            if (local && Number(local.updatedAt || 0) >= Number(db.updatedAt || 0)) return local;
+            return db;
+          })
+        : store.bots || [];
+
+      const nextStudio = {
         ...(disk?.studio || {}),
-        ...(store.studio || {}),
-      },
-      bots: mergedBots,
-      groups: disk?.groups || store.groups || [],
-      sections: disk?.sections || store.sections || [],
-    };
-    const tmp = `${STORE_PATH}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(clean, null, 2), "utf-8");
-    await fs.rename(tmp, STORE_PATH);
-    lastStoreMtime = (await fs.stat(STORE_PATH).catch(() => null))?.mtimeMs || Date.now();
-  });
-  return writeChain;
+        feishu: mergedFeishu,
+        nasBackup: mergedNas,
+      };
+      store.studio = nextStudio;
+      recordSyncedBaseline();
+
+      if (fsSync.existsSync(storePath)) {
+        await rotateBackups(storePath, 3);
+      }
+
+      const clean = {
+        version: 6,
+        storageMode: "v6_jsonl",
+        studio: nextStudio,
+        bots: mergedBots,
+        groups: disk?.groups || store.groups || [],
+        sections: disk?.sections || store.sections || [],
+      };
+      await atomicWriteJson(storePath, clean);
+      const st = await fs.stat(storePath).catch(() => null);
+      daemonCtrl.updateStoreStat(st);
+    });
+  };
+  const run = writeChain.then(op, op);
+  writeChain = run.catch(() => {});
+  return run;
 }
 
 const persistThread = (tid) => saveThread(tid, threads[tid] || []);
 
+async function ensureLeaseBeforeLocalWrite() {
+  const res = await acquireWriterLease({
+    owner: "daemon",
+    pid: process.pid,
+    workspaceDir: getWorkspaceDir(),
+  });
+  holdingWriterLease = res.ok;
+  return res.ok;
+}
+
 async function bootBridge() {
   await reloadState();
+  lastConnectedBridgeFingerprint = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
   if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
     await startFeishuBridge({
       store,
       appSecret: secrets.feishuAppSecret,
       persistStore,
       saveAttachmentFn: saveAttachment,
+      syncBeforeAuthFn: syncBridgeConfigIfChanged,
       onIncomingMessage: async (msg) => {
-        await dispatchFeishuMessage({
-          store,
-          threads,
-          persistStore,
-          persistThread,
-          activeJobs,
-          getViewingThreadId: () => null,
-          loadSecretsFn: loadSecrets,
-          secrets,
-          ...msg,
+        if (daemonCtrl.isRecoveryMode()) {
+          const reply =
+            msg.replyFn ||
+            ((opts) =>
+              sendFeishuMessage({
+                chatId: msg.chatId || store.studio?.feishu?.defaultChatId || "",
+                openId: msg.openId || msg.senderOpenId || msg.senderId || "",
+                appId: store.studio?.feishu?.appId || "",
+                appSecret: secrets.feishuAppSecret || "",
+                ...opts,
+              }));
+          await reply({
+            roleName: "系统恢复保护",
+            headerTemplate: "red",
+            text: "⚠️ 桌面端主数据文件损坏，当前处于只读恢复模式（已保护历史数据），暂不支持处理对话写入；请先在桌面端系统体检弹窗中从备份恢复。",
+          }).catch(() => {});
+          return;
+        }
+        const { replyFn: _dropFn, ...serializable } = msg;
+        await routeDaemonEvent({
+          eventPayload: { kind: "message", ...serializable },
+          workspaceDir: getWorkspaceDir(),
+          onLocalExecute: async () => {
+            holdingWriterLease = true;
+            await reloadState();
+            await dispatchFeishuMessage({
+              store,
+              threads,
+              persistStore,
+              persistThread,
+              activeJobs,
+              getViewingThreadId: () => null,
+              loadSecretsFn: loadSecrets,
+              secrets,
+              ...msg,
+              replyFn:
+                msg.replyFn ||
+                ((opts) =>
+                  sendFeishuMessage({
+                    chatId: msg.chatId || store.studio?.feishu?.defaultChatId,
+                    appId: store.studio?.feishu?.appId,
+                    appSecret: secrets.feishuAppSecret,
+                    ...opts,
+                  })),
+            });
+          },
         });
       },
-      onCardAction: async ({ val, chatId, openId }) =>
-        handleFeishuCardAction({
-          val,
-          chatId,
-          openId,
-          store,
-          threads,
-          persistStore,
-          loadSecretsFn: loadSecrets,
-          secrets,
-        }),
-      onBotMenu: async ({ eventKey, chatId, openId }) =>
-        handleFeishuMenuEvent({
-          eventKey,
-          chatId,
-          openId,
-          store,
-          threads,
-          persistStore,
-          loadSecretsFn: loadSecrets,
-          secrets,
-        }),
+      onCardAction: async ({ val, chatId, openId, chatType }) => {
+        if (daemonCtrl.isRecoveryMode()) {
+          return { toast: { type: "error", content: "桌面端当前处于只读恢复模式，请先恢复备份" } };
+        }
+        const routed = await routeDaemonEvent({
+          eventPayload: { kind: "card_action", val, chatId, openId, chatType },
+          workspaceDir: getWorkspaceDir(),
+          onLocalExecute: async () => {
+            holdingWriterLease = true;
+            await reloadState();
+            return handleFeishuCardAction({
+              val,
+              chatId,
+              openId,
+              chatType,
+              store,
+              threads,
+              persistStore,
+              loadSecretsFn: loadSecrets,
+              secrets,
+            });
+          },
+        });
+        if (routed.routed === "inbox") {
+          return { toast: { type: "info", content: "已转交工作台主进程处理…" } };
+        }
+        return routed.result;
+      },
+      onBotMenu: async ({ eventKey, chatId, openId }) => {
+        if (daemonCtrl.isRecoveryMode()) {
+          await sendFeishuMessage({
+            chatId: chatId || store.studio?.feishu?.defaultChatId || "",
+            openId,
+            appId: store.studio?.feishu?.appId || "",
+            appSecret: secrets.feishuAppSecret || "",
+            roleName: "系统恢复保护",
+            headerTemplate: "red",
+            text: "⚠️ 桌面端主数据文件损坏，当前处于只读恢复模式，请先在桌面端恢复备份。",
+          }).catch(() => {});
+          return;
+        }
+        await routeDaemonEvent({
+          eventPayload: { kind: "bot_menu", eventKey, chatId, openId },
+          workspaceDir: getWorkspaceDir(),
+          onLocalExecute: async () => {
+            holdingWriterLease = true;
+            await reloadState();
+            return handleFeishuMenuEvent({
+              eventKey,
+              chatId,
+              openId,
+              store,
+              threads,
+              persistStore,
+              loadSecretsFn: loadSecrets,
+              secrets,
+            });
+          },
+        });
+      },
     });
   } else {
     stopFeishuBridge();
@@ -158,37 +362,68 @@ async function bootBridge() {
   await writeDaemonHeartbeat();
 }
 
-await bootBridge();
-log.info("Feishu daemon 启动完成");
+await bootBridge().catch((err) => {
+  log.error("Feishu daemon 初始化异常，进入待恢复守护态", { error: err });
+});
+log.info("Feishu daemon 启动完成", { recoveryMode: daemonCtrl.isRecoveryMode() });
 
-// Watch bridge-config changes for reconnects; reload store metadata silently without dropping WS
+// 15 秒心跳：同步配置、根据 server 在线状态管理写入租约并写入守护进程心跳
 setInterval(async () => {
   try {
-    const [bst, st] = await Promise.all([
-      fs.stat(BRIDGE_CONFIG_PATH).catch(() => null),
-      fs.stat(STORE_PATH).catch(() => null),
-    ]);
-    if (bst && bst.mtimeMs > lastBridgeConfigMtime + 500) {
+    const wsDir = getWorkspaceDir();
+    const srv = await isServerOnline({ workspaceDir: wsDir });
+    if (srv.online) {
+      if (holdingWriterLease) {
+        await releaseWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
+        holdingWriterLease = false;
+      }
+    } else if (holdingWriterLease) {
+      const renewed = await renewWriterLease({ owner: "daemon", pid: process.pid, workspaceDir: wsDir });
+      holdingWriterLease = renewed.ok;
+    }
+
+    await syncBridgeConfigIfChanged();
+    const nextFp = computeBridgeConnectFingerprint(store.studio?.feishu, secrets.feishuAppSecret);
+    if (nextFp !== lastConnectedBridgeFingerprint) {
       await bootBridge();
       return;
     }
-    if (st && st.mtimeMs > lastStoreMtime + 500) {
-      await reloadState({ reloadThreads: false });
-    }
+    await daemonCtrl.pollChanges({
+      store,
+      onThreads: (t) => {
+        threads = t;
+      },
+      onSecrets: (s) => {
+        secrets = s;
+      },
+      onBaseline: recordSyncedBaseline,
+      onRecovered: () => bootBridge(),
+    });
     await writeDaemonHeartbeat();
   } catch (err) {
-    log.warn("Daemon 监控状态刷新异常", { error: err });
+    if (err instanceof CorruptFileError) {
+      log.error("Daemon 检测到文件损坏，跳过刷新以防覆盖", { error: err });
+    } else {
+      log.warn("Daemon 监控状态刷新异常", { error: err });
+    }
   }
-}, 15_000).unref();
+}, 15_000);
 
-// Lightweight NAS mirror auto-sync even when IDE is closed
+// Lightweight NAS mirror auto-sync when server is offline and daemon acquires writer lease
 let lastNasCheckMs = 0;
 setInterval(async () => {
   try {
+    if (daemonCtrl.isRecoveryMode()) return;
+    const wsDir = getWorkspaceDir();
+    const srv = await isServerOnline({ workspaceDir: wsDir });
+    if (srv.online) return;
+
     const cfg = store.studio?.nasBackup;
     if (!cfg?.enabled || !cfg.schedule || cfg.schedule === "manual") return;
     const intervalMs = cfg.schedule === "6h" ? 6 * 3600_000 : 24 * 3600_000;
     if (Date.now() - lastNasCheckMs < Math.min(intervalMs, 30 * 60_000)) return;
+    if (!(await ensureLeaseBeforeLocalWrite())) return;
+
     lastNasCheckMs = Date.now();
     secrets = await loadSecrets();
     const res = await syncToNas({ ...cfg, webdavPass: secrets.nasWebdavPass || cfg.webdavPass || "" });
@@ -201,31 +436,56 @@ setInterval(async () => {
     log.error("Daemon NAS 自动镜像同步失败", { error: e });
     if (store.studio?.nasBackup) {
       store.studio.nasBackup.lastError = e.message;
-      await persistStore();
+      await persistStore().catch(() => {});
     }
   }
 }, 60_000).unref();
 
-// Morning brief helper when daemon runs unattended
-let lastBriefDate = null;
 setInterval(async () => {
-  if (store.studio?.vacationMode || !store.studio?.feishu?.autoPushBriefs) return;
-  const today = getBeijingDate();
-  if (lastBriefDate === today) return;
-  lastBriefDate = today;
-  const tp = (store.bots || []).find((b) => !b.archived && b.drawerKind === "topic");
-  if (tp?.routine?.lastRunDate === today && threads[tp.id]?.length) {
-    const latest = threads[tp.id][threads[tp.id].length - 1];
-    if (latest?.sender === "bot" && latest.badge?.includes("自动例行")) {
-      await pushToFeishu({ store, appSecret: secrets.feishuAppSecret, title: `${today} 早报提醒`, markdown: latest.text, roleName: tp.name });
+  try {
+    if (daemonCtrl.isRecoveryMode()) return;
+    const wsDir = getWorkspaceDir();
+    const srv = await isServerOnline({ workspaceDir: wsDir });
+    if (srv.online) return;
+    await reloadState({ reloadThreads: false });
+    if (daemonCtrl.isRecoveryMode()) return;
+    await checkAndPushMorningBrief({
+      store,
+      threads,
+      readThreadFn: readThread,
+      pushToFeishuFn: pushToFeishu,
+      persistStoreFn: async () => {
+        if (await ensureLeaseBeforeLocalWrite()) {
+          await persistStore();
+        }
+      },
+      state: briefState,
+      secrets,
+    });
+    if (store.studio?.feishu?.enabled && !store.studio?.vacationMode && (await ensureLeaseBeforeLocalWrite())) {
+      await checkAndPushDecisionReminders({
+        store,
+        secrets,
+        pushToFeishuFn: pushToFeishu,
+      });
     }
+  } catch (err) {
+    log.warn("Daemon 早报检查推送异常", { error: err });
   }
 }, 120_000).unref();
 
-const shutdown = () => {
+const shutdown = async () => {
   log.info("Feishu daemon 收到退出信号，正在停止");
   stopFeishuBridge();
+  try {
+    closeAllIndexDbs();
+  } catch {}
+  await releaseWriterLease({
+    owner: "daemon",
+    pid: process.pid,
+    workspaceDir: getWorkspaceDir(),
+  }).catch(() => {});
   process.exit(0);
 };
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());

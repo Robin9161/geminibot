@@ -1,6 +1,22 @@
 import { AVATAR_GALLERY, renderAvatarHtml } from "./avatars-data.js";
-import { escapeHtml } from "./drawer.js";
 import { icon } from "./icons.js";
+import { detectModelPool } from "./lib/quota-core.mjs";
+import { callTool } from "./ui/api.js";
+import {
+  attachFocusTrap,
+  closeConfirmDialog,
+  getFocusableElements,
+  manageDialogFocus,
+  openConfirmDialog,
+} from "./ui/common.js";
+import { escapeHtml, sanitizeHexColor } from "./ui/markdown.js";
+
+const MODEL_POOL_LABELS = { gemini: "Gemini", claude: "Claude", gpt: "GPT", other: "Custom" };
+
+function formatModelPoolBadge(m) {
+  const pool = m?.pool && MODEL_POOL_LABELS[m.pool] ? m.pool : detectModelPool(m?.id);
+  return MODEL_POOL_LABELS[pool] || "Custom";
+}
 
 function compressUploadToJpeg(file) {
   return new Promise((resolve, reject) => {
@@ -19,63 +35,113 @@ function compressUploadToJpeg(file) {
         ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
         resolve(c.toDataURL("image/jpeg", 0.82));
       };
-      img.onerror = reject;
+      img.onerror = () => reject(new Error("图片解码失败"));
       img.src = reader.result;
     };
-    reader.onerror = reject;
+    reader.onerror = () => reject(reader.error || new Error("读取图片文件失败"));
     reader.readAsDataURL(file);
   });
 }
 
+export function getCmdEntries(state, query = "") {
+  const q = String(query || "").trim().toLowerCase();
+  return [
+    { iconName: "sun", title: "回到「今日」", sub: "随手记 · 我的伙伴 · 最近记录", act: "view:today" },
+    { iconName: "user", title: "打开「我的画像」", sub: "整理的个人特点 · 手动修改 · 出处核对", act: "view:atlas" },
+    { iconName: "calendar", title: "打开「阅历」", sub: "按天翻看 · 跨天总结 · 月度统计", act: "view:calendar" },
+    { iconName: "sliders", title: "打开「DIY 设置」", sub: "外观皮肤 · 我的资料 · 连飞书 · NAS 备份", act: "view:diy" },
+    ...(state.groups || []).map((g) => ({
+      iconName: "users",
+      title: `群聊：${g.name}`,
+      sub: g.mode === "pipeline" ? "按顺序接力" : "自由讨论",
+      act: `grp:${g.id}`,
+    })),
+    ...(state.bots || [])
+      .filter((b) => !b.archived)
+      .map((b) => ({
+        iconName: "message",
+        title: `对话：${b.name}`,
+        sub: `${b.speciesLabel || ""} · ${b.tagline || ""}`,
+        act: `bot:${b.id}`,
+      })),
+  ].filter((e) => !q || `${e.title} ${e.sub}`.toLowerCase().includes(q));
+}
+
+export function renderCmdResultsHtml(entries, selIdx = 0) {
+  if (!entries.length) {
+    return `<div style="padding:20px;text-align:center;font-size:12px;color:var(--fg-3);">未匹配到相关伙伴或页面</div>`;
+  }
+  const safeIdx = Math.max(0, Math.min(selIdx, entries.length - 1));
+  return entries
+    .map((e, idx) => {
+      const isSel = idx === safeIdx;
+      return `<button type="button" id="cmd-opt-${idx}" role="option" aria-selected="${isSel ? "true" : "false"}" class="gb-preset-card gb-cmd-item ${isSel ? "sel" : ""}" data-cmd-idx="${idx}" data-cmd-act="${escapeHtml(e.act)}" style="padding:8px 10px;gap:10px;">
+        <span class="gb-cmd-ico">${icon(e.iconName, 15)}</span>
+        <div style="min-width:0;">
+          <div style="font-weight:600;font-size:12.5px;">${escapeHtml(e.title)}</div>
+          <div style="font-size:11px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(e.sub)}</div>
+        </div>
+      </button>`;
+    })
+    .join("");
+}
+
+export function renderConfirmDialog(state) {
+  const dlg = state?.confirmDialog;
+  if (!dlg) return "";
+  return `<div class="gb-modal-mask gb-confirm-mask" id="gb-confirm-mask" style="z-index:75;">
+    <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-confirm-title" style="width:min(420px, 100%);">
+      <div class="gb-modal-head">
+        <span id="gb-confirm-title" class="gb-row-inline">${dlg.danger ? icon("trash", 15) : icon("shield", 15)}<span>${escapeHtml(dlg.title || "确认操作")}</span></span>
+        <button type="button" id="gb-confirm-x" class="gb-mini-btn" aria-label="关闭确认框">✕</button>
+      </div>
+      <div class="gb-modal-body" style="font-size:13px;line-height:1.65;color:var(--fg-1);">
+        <p style="margin:0;">${escapeHtml(dlg.message || "确认继续执行此操作吗？")}</p>
+      </div>
+      <div class="gb-modal-foot">
+        <span></span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="gb-confirm-cancel" class="gb-btn" ${dlg.busy ? "disabled" : ""}>${escapeHtml(dlg.cancelLabel || "取消")}</button>
+          <button type="button" id="gb-confirm-ok" class="gb-btn ${dlg.danger ? "gb-btn-danger" : "gb-btn-primary"}" ${dlg.busy ? "disabled" : ""}>${dlg.busy ? "处理中…" : escapeHtml(dlg.confirmLabel || "确认")}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
 export function renderModal(state) {
-  if (!state.modal) return "";
+  const confirmHtml = renderConfirmDialog(state);
+  if (!state?.modal) return confirmHtml;
+
+  let modalHtml = "";
 
   if (state.modal.kind === "cmd") {
-    const q = (state.modal.query || "").toLowerCase();
-    const entries = [
-      { iconName: "sun", title: "回到「今日」", sub: "随手记 · 我的伙伴 · 最近记录", act: "view:today" },
-      { iconName: "user", title: "打开「我的画像」", sub: "整理的个人特点 · 手动修改 · 出处核对", act: "view:atlas" },
-      { iconName: "calendar", title: "打开「阅历」", sub: "按天翻看 · 跨天总结 · 月度统计", act: "view:calendar" },
-      { iconName: "sliders", title: "打开「DIY 设置」", sub: "外观皮肤 · 我的资料 · 连飞书 · NAS 备份", act: "view:diy" },
-      ...state.groups.map((g) => ({ iconName: "users", title: `群聊：${g.name}`, sub: g.mode === "pipeline" ? "按顺序接力" : "自由讨论", act: `grp:${g.id}` })),
-      ...state.bots
-        .filter((b) => !b.archived)
-        .map((b) => ({ iconName: "message", title: `对话：${b.name}`, sub: `${b.speciesLabel || ""} · ${b.tagline}`, act: `bot:${b.id}` })),
-    ].filter((e) => !q || `${e.title} ${e.sub}`.toLowerCase().includes(q));
+    const entries = getCmdEntries(state, state.modal.query || "");
+    const selIdx = Math.max(0, Math.min(Number(state.modal.selIdx || 0), Math.max(0, entries.length - 1)));
+    state.modal.selIdx = selIdx;
 
-    return `<div class="gb-modal-mask" id="gb-modal-mask" style="align-items:flex-start;padding-top:70px;">
-      <div class="gb-modal" style="width:520px;max-height:70vh;">
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask" style="align-items:flex-start;padding-top:70px;">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(520px, 100%);max-height:76%;">
+        <h2 id="gb-modal-title" class="gb-sr-only">搜索伙伴、群聊或跳转页面</h2>
         <div class="gb-modal-head" style="gap:8px;">
           <span class="gb-ico" style="width:16px;height:16px;color:var(--fg-3);">${icon("search", 15)}</span>
-          <input id="m-cmd-in" class="gb-input" style="border:none;background:transparent;padding:2px 4px;" value="${escapeHtml(state.modal.query || "")}" placeholder="搜索角色、群聊，或跳转到 今日 / 阅历 / 我的画像 / DIY…" />
-          <button id="btn-m-close" class="gb-mini-btn"><span class="gb-kbd" style="border:none;background:transparent;padding:0;">ESC</span></button>
+          <input id="m-cmd-in" class="gb-input" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmd-results" ${entries.length ? `aria-activedescendant="cmd-opt-${selIdx}"` : ""} style="border:none;background:transparent;padding:2px 4px;" value="${escapeHtml(state.modal.query || "")}" placeholder="搜索角色、群聊，或跳转到 今日 / 阅历 / 我的画像 / DIY…" />
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭搜索面板"><span class="gb-kbd" style="border:none;background:transparent;padding:0;">ESC</span></button>
         </div>
-        <div class="gb-modal-body" style="padding:8px;gap:4px;">
-          ${entries
-            .map(
-              (e) => `<button class="gb-preset-card" data-cmd-act="${escapeHtml(e.act)}" style="padding:8px 10px;gap:10px;">
-                <span class="gb-cmd-ico">${icon(e.iconName, 15)}</span>
-                <div style="min-width:0;">
-                  <div style="font-weight:600;font-size:12.5px;">${escapeHtml(e.title)}</div>
-                  <div style="font-size:11px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(e.sub)}</div>
-                </div>
-              </button>`
-            )
-            .join("")}
+        <div id="cmd-results" class="gb-modal-body" role="listbox" aria-label="搜索结果" style="padding:8px;gap:4px;">
+          ${renderCmdResultsHtml(entries, selIdx)}
         </div>
       </div>
     </div>`;
-  }
-
-  if (state.modal.kind === "bot") {
+  } else if (state.modal.kind === "bot") {
     const isEdit = Boolean(state.modal.botId);
-    const orig = isEdit ? state.bots.find((b) => b.id === state.modal.botId) || {} : {};
-    const curSec = state.sections.find((s) => (s.botIds || []).includes(orig.id))?.id || "";
+    const orig = isEdit ? (state.bots || []).find((b) => b.id === state.modal.botId) || {} : {};
+    const curSec = (state.sections || []).find((s) => (s.botIds || []).includes(orig.id))?.id || "";
     const d = state.modal.draft || {
       name: orig.name || "",
       avatarId: orig.avatarId || "gal_coder",
       avatarDataUrl: orig.avatarDataUrl || null,
-      speciesLabel: orig.speciesLabel || "潮玩新伙伴",
+      speciesLabel: orig.speciesLabel || "AI 伙伴",
       statusQuote: orig.statusQuote || "「随时在工位待命，把你想推进的事务丢过来吧。」",
       color: orig.color || "#E87D3E",
       tagline: orig.tagline || "",
@@ -97,29 +163,26 @@ export function renderModal(state) {
     };
     state.modal.draft = d;
 
-    return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal">
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title">
         <div class="gb-modal-head">
-          <span>${isEdit ? `🧸 角色设定 · ${escapeHtml(orig.name)}` : "✨ 新建伙伴"}</span>
-          <button id="btn-m-close" class="gb-mini-btn">✕</button>
+          <span id="gb-modal-title">${isEdit ? `🧸 角色设定 · ${escapeHtml(orig.name)}` : "✨ 新建伙伴"}</span>
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
-          <!-- Toy Hero Showcase + In-Character Quote -->
-          <div style="display:flex;gap:14px;align-items:center;padding:12px;border-radius:14px;background:var(--bg-1);border:1px solid var(--bd);">
+          <div class="gb-form-row" style="gap:14px;align-items:center;padding:12px;border-radius:14px;background:var(--bg-1);border:1px solid var(--bd);">
             <div>${renderAvatarHtml({ ...d, id: orig.id || "new" }, 84, false)}</div>
             <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <strong style="font-size:15px;">${escapeHtml(d.name || "未命名伙伴")}</strong>
-                <span class="gb-badge-sm" style="color:${escapeHtml(d.color)};">${escapeHtml(d.speciesLabel || "新伙伴")}</span>
+                <span class="gb-badge-sm" style="color:${sanitizeHexColor(d.color, "#E87D3E")};">${escapeHtml(d.speciesLabel || "新伙伴")}</span>
               </div>
-              <div style="padding:7px 10px;border-radius:9px;background:var(--bg-2);border-left:3px solid ${escapeHtml(d.color)};font-size:12px;color:var(--fg-1);">
+              <div style="padding:7px 10px;border-radius:9px;background:var(--bg-2);border-left:3px solid ${sanitizeHexColor(d.color, "#E87D3E")};font-size:12px;color:var(--fg-1);">
                 ${escapeHtml(d.statusQuote || "「随时待命中…」")}
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <label class="gb-mini-btn" style="cursor:pointer;">
-                  📤 上传头像图
-                  <input type="file" id="m-avatar-file" accept="image/*" style="display:none;" />
-                </label>
+                <button type="button" id="m-avatar-upload-btn" class="gb-mini-btn">📤 上传头像图</button>
+                <input type="file" id="m-avatar-file" accept="image/*" style="display:none;" />
                 ${d.avatarDataUrl ? `<button type="button" id="m-avatar-reset" class="gb-mini-btn">恢复默认头像</button>` : ""}
               </div>
             </div>
@@ -130,7 +193,7 @@ export function renderModal(state) {
               ? `<div>
                   <span class="gb-field-label">从现成模板快速创建（创建后可自由修改）</span>
                   <div class="gb-preset-grid" style="max-height:175px;overflow-y:auto;">
-                    ${state.presets
+                    ${(state.presets || [])
                       .map(
                         (p) => `<button type="button" class="gb-preset-card" data-preset="${escapeHtml(p.id)}">
                           ${renderAvatarHtml({ avatarId: p.avatarId, color: p.color }, 28)}
@@ -158,7 +221,7 @@ export function renderModal(state) {
             </div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:8px;">
+          <div class="gb-form-3col">
             <div>
               <span class="gb-field-label">角色名称</span>
               <input id="m-bot-name" class="gb-input" value="${escapeHtml(d.name)}" placeholder="如：选题师 / 程序员" />
@@ -167,7 +230,7 @@ export function renderModal(state) {
               <span class="gb-field-label">所属分组</span>
               <select id="m-bot-sec" class="gb-input">
                 <option value="">默认分组</option>
-                ${state.sections.map((s) => `<option value="${escapeHtml(s.id)}" ${d.sectionId === s.id ? "selected" : ""}>${escapeHtml(s.icon || "📁")} ${escapeHtml(s.name)}</option>`).join("")}
+                ${(state.sections || []).map((s) => `<option value="${escapeHtml(s.id)}" ${d.sectionId === s.id ? "selected" : ""}>${escapeHtml(s.icon || "📁")} ${escapeHtml(s.name)}</option>`).join("")}
               </select>
             </div>
             <div>
@@ -181,12 +244,11 @@ export function renderModal(state) {
             </div>
           </div>
 
-          <!-- Dual-Pool Model Selector + Global Profile Share -->
-          <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:8px;align-items:end;padding:10px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
+          <div class="gb-form-model" style="padding:10px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
             <div>
-              <span class="gb-field-label">🧠 使用模型（Gemini 4 与 Claude 5.5）</span>
+              <span class="gb-field-label">🧠 使用模型（支持 Gemini / Claude / GPT / 自定义模型）</span>
               <select id="m-bot-model" class="gb-input">
-                ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${d.modelId === m.id ? "selected" : ""}>${escapeHtml(m.label)} · ${escapeHtml(m.pool === "claude" ? "Claude" : "Gemini")}</option>`).join("")}
+                ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${d.modelId === m.id ? "selected" : ""}>${escapeHtml(m.label)} · ${escapeHtml(formatModelPoolBadge(m))}</option>`).join("")}
               </select>
             </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;padding:7px 8px;cursor:pointer;">
@@ -195,30 +257,31 @@ export function renderModal(state) {
             </label>
           </div>
 
-          <!-- 3-Tier Workspace Isolation & Conditional External Dir Mount -->
           <div style="padding:10px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:8px;">
             <span class="gb-field-label" style="margin:0;">🛡️ 权限设置（默认隔离运行）</span>
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
+            <div class="gb-form-3col">
               ${[
                 ["note", "🟢 纯净笔记级", "仅聊天与写记忆"],
                 ["intel", "🟡 联网情报级", "可联网禁改代码"],
                 ["sandbox", "🔵 沙箱执行级", "独立沙箱+挂目录"],
-              ].map(
-                ([tid, tLabel, tSub]) => `<button type="button" data-tier-pick="${tid}" style="padding:7px 8px;border-radius:9px;border:1px solid ${d.permissionTier === tid ? "var(--accent)" : "var(--bd)"};background:${d.permissionTier === tid ? "var(--accent-soft)" : "var(--bg-2)"};text-align:left;cursor:pointer;">
+              ]
+                .map(
+                  ([tid, tLabel, tSub]) => `<button type="button" data-tier-pick="${tid}" style="padding:7px 8px;border-radius:9px;border:1px solid ${d.permissionTier === tid ? "var(--accent)" : "var(--bd)"};background:${d.permissionTier === tid ? "var(--accent-soft)" : "var(--bg-2)"};text-align:left;cursor:pointer;">
                   <div style="font-size:11.5px;font-weight:700;color:var(--fg-0);">${tLabel}</div>
                   <div style="font-size:10.5px;color:var(--fg-2);">${tSub}</div>
                 </button>`
-              ).join("")}
+                )
+                .join("")}
             </div>
             ${
               d.permissionTier === "sandbox"
                 ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px dashed var(--bd);">
                     <div style="font-size:11px;color:var(--accent);">📂 按需授权挂载外部工作目录（通过 --add-dir 安全暴露给该角色）：</div>
                     <div style="display:flex;flex-wrap:wrap;gap:5px;">
-                      ${(d.mountedDirs || []).map((md, idx) => `<span class="gb-ref-chip">${escapeHtml(md)} <button type="button" data-dir-del="${idx}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
+                      ${(d.mountedDirs || []).map((md, idx) => `<span class="gb-ref-chip">${escapeHtml(md)} <button type="button" data-dir-del="${idx}" aria-label="移除挂载目录" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
                     </div>
-                    <div style="display:flex;gap:6px;">
-                      <input id="m-dir-in" class="gb-input" style="padding:4px 8px;font-size:11.5px;" placeholder="输入本机绝对路径或 ~/Documents/... 按需挂载" />
+                    <div class="gb-form-row">
+                      <input id="m-dir-in" class="gb-input" style="padding:4px 8px;font-size:11.5px;flex:1;min-width:0;" placeholder="输入本机绝对路径或 ~/Documents/... 按需挂载" />
                       <button type="button" id="m-dir-add" class="gb-mini-btn">授权挂载</button>
                     </div>
                   </div>`
@@ -226,7 +289,7 @@ export function renderModal(state) {
             }
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="gb-form-2col">
             <div style="padding:8px 10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
               <div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>表达篇幅</span><span>${d.concise}% 凝练</span></div>
               <input type="range" id="m-sl-concise" min="10" max="95" value="${d.concise}" style="width:100%;accent-color:var(--accent);" />
@@ -250,76 +313,75 @@ export function renderModal(state) {
             <textarea id="m-bot-prompt" class="gb-input" rows="4">${escapeHtml(d.systemPrompt)}</textarea>
           </div>
 
-          <!-- #6 Style Samples & Read-Only Knowledge Base -->
           <div style="border:1px solid var(--bd);border-radius:10px;padding:9px 11px;background:var(--bg-1);display:flex;flex-direction:column;gap:8px;">
             <span class="gb-field-label" style="margin:0;">📚 个人文风样本与只读知识库（去 AI 味 · 对话前按相关性自动注入参考）</span>
             <div style="display:flex;flex-wrap:wrap;gap:5px;">
-              ${(d.styleSamples || []).map((s, idx) => `<span class="gb-ref-chip">📝 ${escapeHtml(s.title)} <button type="button" data-ss-del="${idx}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
+              ${(d.styleSamples || []).map((s, idx) => `<span class="gb-ref-chip">📝 ${escapeHtml(s.title)} <button type="button" data-ss-del="${idx}" aria-label="删除样本" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
             </div>
-            <div style="display:grid;grid-template-columns:130px 1fr auto;gap:6px;align-items:start;">
+            <div class="gb-form-sample">
               <input id="m-ss-title" class="gb-input" style="padding:4px 7px;font-size:11.5px;" placeholder="样本标题" />
               <textarea id="m-ss-text" class="gb-input" rows="1" style="padding:4px 7px;font-size:11.5px;" placeholder="贴一段你最满意的原话或文章风格片段…"></textarea>
               <button type="button" id="m-ss-add" class="gb-mini-btn">+ 样本</button>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:5px;">
-              ${(d.kbDirs || []).map((kdir, idx) => `<span class="gb-ref-chip">🗂️ ${escapeHtml(kdir)} <button type="button" data-kb-del="${idx}" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
+              ${(d.kbDirs || []).map((kdir, idx) => `<span class="gb-ref-chip">🗂️ ${escapeHtml(kdir)} <button type="button" data-kb-del="${idx}" aria-label="移除知识库" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`).join("")}
             </div>
-            <div style="display:flex;gap:6px;">
-              <input id="m-kb-in" class="gb-input" style="padding:4px 7px;font-size:11.5px;" placeholder="挂载只读私有知识库目录（如 ~/Documents/ObsidianVault）" />
+            <div class="gb-form-row">
+              <input id="m-kb-in" class="gb-input" style="padding:4px 7px;font-size:11.5px;flex:1;min-width:0;" placeholder="挂载只读私有知识库目录（如 ~/Documents/ObsidianVault）" />
               <button type="button" id="m-kb-add" class="gb-mini-btn">+ 知识库</button>
             </div>
           </div>
 
           <div style="border:1px solid var(--bd);border-radius:10px;padding:9px 11px;background:var(--bg-1);">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;">
                 <input type="checkbox" id="m-rt-on" ${d.routineEnabled ? "checked" : ""} />
-                ⏰ 启用每日自动例行任务（北京时间）
+                ⏰ 启用每日自动例行任务（按工作室配置时区）
               </label>
               <div style="display:flex;gap:6px;align-items:center;">
                 <input type="time" id="m-rt-time" class="gb-input" style="width:105px;padding:3px 7px;" value="${escapeHtml(d.routineTime)}" />
                 ${isEdit ? `<button type="button" id="btn-rt-now" class="gb-mini-btn" style="color:var(--accent)">▶️ 立即试跑</button>` : ""}
               </div>
             </div>
-            <input id="m-rt-prompt" class="gb-input" style="margin-top:6px;font-size:12px;" value="${escapeHtml(d.routinePrompt)}" placeholder="留空按默认动作执行，也可自定义每日例行指令…" />
+            <input id="m-rt-prompt" class="gb-input" style="margin-top:6px;font-size:12px;" value="${escapeHtml(d.routinePrompt)}" placeholder="${orig.routine?.kind === "morning_brief" ? "留空则按「DIY → 早报关注主题 (briefFocus)」生成，未配置主题时将自动跳过" : "留空按默认动作执行，也可自定义每日例行指令…"}" />
           </div>
         </div>
-        <div class="gb-modal-foot">
-          <div style="display:flex;gap:6px;">
+        <div class="gb-modal-foot" style="flex-wrap:wrap;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${
               isEdit
-                ? `<button id="btn-b-pin" class="gb-btn">${orig.pinned ? "取消置顶" : "📌 置顶"}</button>
-                   <button id="btn-b-arch" class="gb-btn">${orig.archived ? "唤醒" : "归档"}</button>
-                   <button id="btn-b-del" class="gb-btn gb-btn-danger">删除</button>`
+                ? `<button type="button" id="btn-b-pin" class="gb-btn">${orig.pinned ? "取消置顶" : "📌 置顶"}</button>
+                   <button type="button" id="btn-b-arch" class="gb-btn">${orig.archived ? "唤醒" : "归档"}</button>
+                   <button type="button" id="btn-b-del" class="gb-btn gb-btn-danger">${icon("trash", 13)}<span>删除</span></button>`
                 : ""
             }
           </div>
           <div style="display:flex;gap:6px;">
-            <button id="btn-m-cancel" class="gb-btn">取消</button>
-            <button id="btn-b-save" class="gb-btn gb-btn-primary">${isEdit ? "保存设定" : "领养并创建"}</button>
+            <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
+            <button type="button" id="btn-b-save" class="gb-btn gb-btn-primary">${isEdit ? "保存设定" : "领养并创建"}</button>
           </div>
         </div>
       </div>
     </div>`;
-  }
-
-  if (state.modal.kind === "group") {
+  } else if (state.modal.kind === "group") {
     const isEdit = Boolean(state.modal.groupId);
-    const grp = isEdit ? state.groups.find((g) => g.id === state.modal.groupId) || {} : { name: "", mode: "discuss", description: "", memberIds: [] };
+    const grp = isEdit
+      ? (state.groups || []).find((g) => g.id === state.modal.groupId) || {}
+      : { name: "", mode: "discuss", description: "", memberIds: [] };
     const sel = new Set(grp.memberIds || []);
-    return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal">
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title">
         <div class="gb-modal-head">
-          <span>${isEdit ? `👥 群设置：${escapeHtml(grp.name)}` : "👥 拉群协作"}</span>
-          <button id="btn-m-close" class="gb-mini-btn">✕</button>
+          <span id="gb-modal-title">${isEdit ? `👥 群设置：${escapeHtml(grp.name)}` : "👥 拉群协作"}</span>
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
-          <div style="display:flex;gap:8px;">
-            <div style="flex:1;">
+          <div class="gb-form-row">
+            <div style="flex:1;min-width:0;">
               <span class="gb-field-label">群名称</span>
               <input id="m-g-name" class="gb-input" value="${escapeHtml(grp.name)}" placeholder="如：核心生产流水线群" />
             </div>
-            <div style="width:205px;">
+            <div class="gb-col-fixed-sm">
               <span class="gb-field-label">群协作秩序模式</span>
               <select id="m-g-mode" class="gb-input">
                 <option value="discuss" ${grp.mode !== "pipeline" ? "selected" : ""}>💬 自由讨论（挑1-2人精炼答）</option>
@@ -334,7 +396,7 @@ export function renderModal(state) {
           <div>
             <span class="gb-field-label">勾选群成员（流水线模式下将按顺序依次接力）</span>
             <div class="gb-preset-grid" style="max-height:230px;overflow-y:auto;">
-              ${state.bots
+              ${(state.bots || [])
                 .map(
                   (b) => `<label class="gb-preset-card" style="padding:6px 9px;">
                     <input type="checkbox" class="m-g-mem" value="${escapeHtml(b.id)}" ${sel.has(b.id) ? "checked" : ""} />
@@ -347,37 +409,35 @@ export function renderModal(state) {
           </div>
         </div>
         <div class="gb-modal-foot">
-          <div>${isEdit ? `<button id="btn-g-del" class="gb-btn gb-btn-danger">解散群聊</button>` : ""}</div>
+          <div>${isEdit ? `<button type="button" id="btn-g-del" class="gb-btn gb-btn-danger">${icon("trash", 13)}<span>解散群聊</span></button>` : ""}</div>
           <div style="display:flex;gap:6px;">
-            <button id="btn-m-cancel" class="gb-btn">取消</button>
-            <button id="btn-g-save" class="gb-btn gb-btn-primary">${isEdit ? "保存" : "创建群聊"}</button>
+            <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
+            <button type="button" id="btn-g-save" class="gb-btn gb-btn-primary">${isEdit ? "保存" : "创建群聊"}</button>
           </div>
         </div>
       </div>
     </div>`;
-  }
-
-  if (state.modal.kind === "forward") {
-    return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal" style="width:420px;">
+  } else if (state.modal.kind === "forward") {
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(420px, 100%);">
         <div class="gb-modal-head">
-          <span>↗ 转发内容给伙伴或群聊处理</span>
-          <button id="btn-m-close" class="gb-mini-btn">✕</button>
+          <span id="gb-modal-title">↗ 转发内容给伙伴或群聊处理</span>
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
           <input id="m-fwd-note" class="gb-input" placeholder="附言指令（可选，如：按此帮我出1分钟口播分镜）" />
           <div style="max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;">
-            ${state.groups
+            ${(state.groups || [])
               .map(
-                (g) => `<button class="gb-preset-card" data-fwd-target="${escapeHtml(g.id)}" data-isg="1">
+                (g) => `<button type="button" class="gb-preset-card" data-fwd-target="${escapeHtml(g.id)}" data-isg="1">
                   <span>👥</span><span style="font-weight:600;">${escapeHtml(g.name)}</span>
                 </button>`
               )
               .join("")}
-            ${state.bots
+            ${(state.bots || [])
               .filter((b) => !b.archived)
               .map(
-                (b) => `<button class="gb-preset-card" data-fwd-target="${escapeHtml(b.id)}" data-isg="0">
+                (b) => `<button type="button" class="gb-preset-card" data-fwd-target="${escapeHtml(b.id)}" data-isg="0">
                   ${renderAvatarHtml(b, 24)}
                   <span style="font-weight:600;">${escapeHtml(b.name)}</span>
                 </button>`
@@ -387,37 +447,76 @@ export function renderModal(state) {
         </div>
       </div>
     </div>`;
-  }
-
-  if (state.modal.kind === "section") {
-    return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal" style="width:360px;">
+  } else if (state.modal.kind === "section") {
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(360px, 100%);">
         <div class="gb-modal-head">
-          <span>📁 新建侧边栏业务板块</span>
-          <button id="btn-m-close" class="gb-mini-btn">✕</button>
+          <span id="gb-modal-title">📁 新建侧边栏业务板块</span>
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
           <div style="display:flex;gap:8px;">
-            <input id="m-sec-icon" class="gb-input" style="width:62px;text-align:center;" value="📂" />
+            <input id="m-sec-icon" class="gb-input" style="width:62px;text-align:center;" value="📂" aria-label="板块图标" />
             <input id="m-sec-name" class="gb-input" placeholder="如：技术研发 / 投资研究 / 学习成长" />
           </div>
         </div>
         <div class="gb-modal-foot">
           <span></span>
-          <button id="btn-sec-save" class="gb-btn gb-btn-primary">创建板块</button>
+          <div style="display:flex;gap:6px;">
+            <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
+            <button type="button" id="btn-sec-save" class="gb-btn gb-btn-primary">创建板块</button>
+          </div>
         </div>
       </div>
     </div>`;
-  }
-  if (state.modal.kind === "health") {
+  } else if (state.modal.kind === "health") {
     const hl = state.health || { overall: "ok", checks: [], missedRoutines: [] };
-    return `<div class="gb-modal-mask" id="gb-modal-mask">
-      <div class="gb-modal" style="width:520px;">
+    const recInfo = hl.recoveryInfo || state.recoveryInfo || null;
+    const isRec = Boolean(state.recoveryMode || hl.recoveryMode);
+    const backups = Array.isArray(recInfo?.backups) ? recInfo.backups : [];
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(540px, 100%);">
         <div class="gb-modal-head">
-          <span>🩺 环境与状态检查</span>
-          <button id="btn-m-close" class="gb-mini-btn">✕</button>
+          <span id="gb-modal-title">🩺 环境与状态检查</span>
+          <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
+          ${
+            state.modal.loading
+              ? `<div class="gb-state-card" role="status" style="padding:14px;"><div class="gb-shimmer" style="margin:0 auto 8px;"></div><div style="font-size:12px;color:var(--fg-2);">正在执行环境检查与实时配额刷新…</div></div>`
+              : ""
+          }
+          ${
+            state.modal.error
+              ? `<div style="padding:9px 11px;border-radius:9px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);font-size:12px;color:#FCA5A5;" role="alert">⚠️ ${escapeHtml(state.modal.error)}</div>`
+              : ""
+          }
+          ${
+            isRec && recInfo
+              ? `<div style="padding:11px 12px;border-radius:10px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:700;font-size:12.5px;color:#FCA5A5;">🛡️ 只读恢复模式已启动（禁止自动覆盖原数据）</div>
+                  <div style="font-size:11.5px;color:var(--fg-2);line-height:1.5;word-break:break-all;">
+                    损坏文件：<code>${escapeHtml(recInfo.filePath || "")}</code><br/>
+                    隔离副本：<code>${escapeHtml(recInfo.quarantinePath || "")}</code>
+                  </div>
+                  ${
+                    backups.length
+                      ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:2px;">
+                          <div style="font-size:11.5px;font-weight:600;">可用轮转备份（点击恢复）：</div>
+                          ${backups
+                            .map(
+                              (b) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 9px;border-radius:8px;background:var(--bg-1);border:1px solid var(--bd);font-size:11.5px;">
+                                <span><code>${escapeHtml(b.name)}</code> · ${Math.max(1, Math.round((b.size || 0) / 1024))} KB</span>
+                                <button type="button" class="gb-btn gb-btn-primary" data-restore-bak="${escapeHtml(b.name)}">恢复此备份</button>
+                              </div>`
+                            )
+                            .join("")}
+                        </div>`
+                      : `<div style="font-size:11.5px;color:var(--fg-3);">未发现可用的 <code>.bak.*</code> 轮转备份，请手动检查隔离副本文件。</div>`
+                  }
+                </div>`
+              : ""
+          }
           ${(hl.checks || [])
             .map(
               (c) => `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
@@ -430,58 +529,195 @@ export function renderModal(state) {
             .join("")}
           ${
             hl.missedRoutines?.length
-              ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.5);display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.5);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span style="font-size:12px;">有 ${hl.missedRoutines.length} 个例行推送尚未完成（${hl.missedRoutines.map((m) => escapeHtml(m.name)).join("、")}）</span>
-                  <button id="m-hl-missed" class="gb-btn gb-btn-primary">▶️ 立即补跑</button>
+                  <button type="button" id="m-hl-missed" class="gb-btn gb-btn-primary">▶️ 立即补跑</button>
                 </div>`
               : ""
           }
           <div style="font-size:11.5px;color:var(--fg-3);line-height:1.6;">
-            💡 如果遇到登录失效或钥匙串锁定：请保持 Mac 解锁状态，或在终端运行 <code>agy usage</code> 查看；如果 Gemini 额度紧张，可在「DIY → 模型设置」开启自动切到 Claude。
+            💡 如果遇到登录失效：请在终端运行一次 <code>agy</code> 或 <code>agy usage</code> 检查并恢复登录状态；如果 Gemini 额度紧张，可在「DIY → 模型设置」开启自动切到 Claude。
           </div>
         </div>
         <div class="gb-modal-foot">
           <span></span>
           <div style="display:flex;gap:6px;">
-            <button id="m-hl-refresh" class="gb-btn">🔄 重新体检（含配额）</button>
-            <button id="btn-m-cancel" class="gb-btn gb-btn-primary">完成</button>
+            <button type="button" id="m-hl-refresh" class="gb-btn">🔄 重新体检（含配额）</button>
+            <button type="button" id="btn-m-cancel" class="gb-btn gb-btn-primary">完成</button>
           </div>
         </div>
       </div>
     </div>`;
   }
-  return "";
+
+  return modalHtml + confirmHtml;
 }
 
 export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBootstrap, selectThread, setView, showToast }) {
   const host = document.getElementById("gb-modal-host");
-  if (!host || !state.modal) return;
-  const close = () => { state.modal = null; renderModalHost(); };
+  if (!host) return;
 
-  host.querySelector("#btn-m-close")?.addEventListener("click", close);
-  host.querySelector("#btn-m-cancel")?.addEventListener("click", close);
-  host.querySelector("#gb-modal-mask")?.addEventListener("click", (e) => {
-    if (e.target.id === "gb-modal-mask") close();
-  });
+  const hasAnyDialog = Boolean(state?.modal || state?.confirmDialog);
+  if (!hasAnyDialog) {
+    manageDialogFocus(host, false, "");
+    return;
+  }
+
+  const closeModal = () => {
+    state.modal = null;
+    renderModalHost();
+  };
+
+  // 1) 优先绑定顶层确认框 (#gb-confirm-mask)
+  const confirmMask = host.querySelector("#gb-confirm-mask");
+  if (confirmMask && state.confirmDialog) {
+    const dlg = state.confirmDialog;
+    const cancelConfirm = () => {
+      if (dlg.busy) return;
+      const onCancel = dlg.onCancel;
+      closeConfirmDialog(state, renderModalHost);
+      onCancel?.();
+    };
+    confirmMask.querySelector("#gb-confirm-x")?.addEventListener("click", cancelConfirm);
+    confirmMask.querySelector("#gb-confirm-cancel")?.addEventListener("click", cancelConfirm);
+    confirmMask.addEventListener("click", (e) => {
+      if (e.target.id === "gb-confirm-mask") cancelConfirm();
+    });
+    confirmMask.querySelector("#gb-confirm-ok")?.addEventListener("click", async () => {
+      if (dlg.busy) return;
+      dlg.busy = true;
+      renderModalHost();
+      try {
+        await dlg.onConfirm?.();
+      } finally {
+        if (state.confirmDialog === dlg) {
+          closeConfirmDialog(state, renderModalHost);
+        }
+      }
+    });
+
+    const confirmDialogEl = confirmMask.querySelector('[role="dialog"]');
+    attachFocusTrap(confirmDialogEl, cancelConfirm);
+    manageDialogFocus(
+      host,
+      true,
+      `confirm:${dlg.title}`,
+      () => confirmMask.querySelector("#gb-confirm-cancel") || getFocusableElements(confirmDialogEl)[0]
+    );
+  }
+
+  if (!state.modal) return;
+
+  const modalMask = host.querySelector("#gb-modal-mask");
+  const modalDialogEl = modalMask?.querySelector('[role="dialog"]');
+  if (modalMask) {
+    modalMask.querySelector("#btn-m-close")?.addEventListener("click", closeModal);
+    modalMask.querySelector("#btn-m-cancel")?.addEventListener("click", closeModal);
+    modalMask.addEventListener("click", (e) => {
+      if (e.target.id === "gb-modal-mask") closeModal();
+    });
+    attachFocusTrap(modalDialogEl, closeModal);
+  }
+
+  const curModalSig = `${state.modal.kind}:${state.modal.botId || state.modal.groupId || ""}`;
+  if (!confirmMask) {
+    manageDialogFocus(host, true, curModalSig, () => {
+      if (state.modal.kind === "cmd") return host.querySelector("#m-cmd-in");
+      const focusables = getFocusableElements(modalDialogEl);
+      const firstInput = modalDialogEl?.querySelector("input:not([type=hidden]), select, textarea");
+      return firstInput || focusables[0];
+    });
+  }
 
   if (state.modal.kind === "cmd") {
     const inp = host.querySelector("#m-cmd-in");
-    inp?.focus();
-    inp?.addEventListener("input", () => {
-      state.modal.query = inp.value;
-      renderModalHost();
-      const el = document.getElementById("m-cmd-in");
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    const resultsEl = host.querySelector("#cmd-results");
+
+    const bindResultItems = () => {
+      resultsEl?.querySelectorAll("[data-cmd-act]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const act = b.dataset.cmdAct;
+          closeModal();
+          if (act.startsWith("view:")) setView(act.slice(5));
+          else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
+          else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
+        });
+      });
+    };
+
+    const syncCmdSelectionDOM = (entries) => {
+      if (!resultsEl || !entries.length) return;
+      const idx = Math.max(0, Math.min(Number(state.modal.selIdx || 0), entries.length - 1));
+      state.modal.selIdx = idx;
+      resultsEl.querySelectorAll("[data-cmd-idx]").forEach((el) => {
+        const isSel = Number(el.dataset.cmdIdx) === idx;
+        el.classList.toggle("sel", isSel);
+        el.setAttribute("aria-selected", isSel ? "true" : "false");
+      });
+      const activeBtn = resultsEl.querySelector(`#cmd-opt-${idx}`);
+      if (activeBtn) {
+        inp?.setAttribute("aria-activedescendant", activeBtn.id);
+        activeBtn.scrollIntoView?.({ block: "nearest" });
+      }
+    };
+
+    const refreshCmdResultsOnly = () => {
+      const entries = getCmdEntries(state, state.modal.query || "");
+      const idx = Math.max(0, Math.min(Number(state.modal.selIdx || 0), Math.max(0, entries.length - 1)));
+      state.modal.selIdx = idx;
+      if (resultsEl) {
+        resultsEl.innerHTML = renderCmdResultsHtml(entries, idx);
+        bindResultItems();
+      }
+      if (entries.length) {
+        inp?.setAttribute("aria-activedescendant", `cmd-opt-${idx}`);
+      } else {
+        inp?.removeAttribute("aria-activedescendant");
+      }
+    };
+
+    let isComposing = false;
+    inp?.addEventListener("compositionstart", () => {
+      isComposing = true;
     });
-    host.querySelectorAll("[data-cmd-act]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const act = b.dataset.cmdAct;
-        close();
+    inp?.addEventListener("compositionend", () => {
+      isComposing = false;
+      state.modal.query = inp.value;
+      state.modal.selIdx = 0;
+      refreshCmdResultsOnly();
+    });
+    inp?.addEventListener("input", (e) => {
+      if (isComposing || e.isComposing) return;
+      state.modal.query = inp.value;
+      state.modal.selIdx = 0;
+      refreshCmdResultsOnly();
+    });
+    inp?.addEventListener("keydown", async (e) => {
+      if (isComposing || e.isComposing || e.keyCode === 229) return;
+      const entries = getCmdEntries(state, state.modal.query || "");
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!entries.length) return;
+        state.modal.selIdx = ((state.modal.selIdx || 0) + 1) % entries.length;
+        syncCmdSelectionDOM(entries);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!entries.length) return;
+        state.modal.selIdx = ((state.modal.selIdx || 0) - 1 + entries.length) % entries.length;
+        syncCmdSelectionDOM(entries);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (!entries.length) return;
+        const chosen = entries[Math.max(0, Math.min(state.modal.selIdx || 0, entries.length - 1))];
+        if (!chosen) return;
+        const act = chosen.act;
+        closeModal();
         if (act.startsWith("view:")) setView(act.slice(5));
         else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
         else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
-      });
+      }
     });
+    bindResultItems();
     return;
   }
 
@@ -506,13 +742,13 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
     host.querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         syncDraft();
-        const p = state.presets.find((x) => x.id === b.dataset.preset);
+        const p = (state.presets || []).find((x) => x.id === b.dataset.preset);
         if (!p) return;
         Object.assign(state.modal.draft, {
           name: p.name,
           avatarId: p.avatarId || "gal_coder",
           avatarDataUrl: null,
-          speciesLabel: p.speciesLabel || "潮玩新伙伴",
+          speciesLabel: p.speciesLabel || "AI 伙伴",
           color: p.color,
           tagline: p.tagline,
           drawerKind: p.drawerKind,
@@ -531,18 +767,28 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         const g = AVATAR_GALLERY.find((x) => x.id === b.dataset.avPick);
         state.modal.draft.avatarId = b.dataset.avPick;
         state.modal.draft.avatarDataUrl = null;
-        if (g) { state.modal.draft.speciesLabel = g.species; state.modal.draft.color = g.color; }
+        if (g) {
+          state.modal.draft.speciesLabel = g.species;
+          state.modal.draft.color = g.color;
+        }
         renderModalHost();
       });
     });
 
+    host.querySelector("#m-avatar-upload-btn")?.addEventListener("click", () => {
+      host.querySelector("#m-avatar-file")?.click();
+    });
     host.querySelector("#m-avatar-file")?.addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
       if (!f) return;
       syncDraft();
-      state.modal.draft.avatarDataUrl = await compressUploadToJpeg(f);
-      renderModalHost();
-      showToast("已载入本地自定义头像");
+      try {
+        state.modal.draft.avatarDataUrl = await compressUploadToJpeg(f);
+        renderModalHost();
+        showToast("已载入本地自定义头像");
+      } catch (err) {
+        showToast(`⚠️ 头像载入失败：${err?.message || "格式不受支持"}`);
+      }
     });
 
     host.querySelector("#m-avatar-reset")?.addEventListener("click", () => {
@@ -609,8 +855,9 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
 
     host.querySelector("#btn-rt-now")?.addEventListener("click", async () => {
       const bid = state.modal.botId;
-      close();
-      await app.callServerTool({ name: "app_manage_bot", arguments: { action: "run_routine_now", botId: bid } });
+      const res = await callTool(app, "app_manage_bot", { action: "run_routine_now", botId: bid }, { actionLabel: "立即试跑", showToast });
+      if (!res.ok) return;
+      closeModal();
       await selectThread(bid, false, true);
       showToast("⏰ 已触发立即执行例行任务！");
     });
@@ -620,8 +867,12 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       const d = state.modal.draft;
       if (!d.name.trim()) return showToast("请输入职能名称");
       const isEdit = Boolean(state.modal.botId);
-      const orig = state.bots.find((x) => x.id === state.modal.botId);
-      const quickCapsules = d.capsulesText.split(/\n+/).map((s) => s.trim()).filter(Boolean).slice(0, 4);
+      const orig = (state.bots || []).find((x) => x.id === state.modal.botId);
+      const quickCapsules = d.capsulesText
+        .split(/\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 4);
       const routine = {
         enabled: d.routineEnabled,
         time: d.routineTime || "22:00",
@@ -636,32 +887,53 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         quickCapsules,
         routine,
       };
-      const res = await app.callServerTool({
-        name: "app_manage_bot",
-        arguments: { action: isEdit ? "update" : "create", ...(isEdit ? { botId: state.modal.botId } : {}), data: payload },
-      });
-      close();
+      const res = await callTool(
+        app,
+        "app_manage_bot",
+        { action: isEdit ? "update" : "create", ...(isEdit ? { botId: state.modal.botId } : {}), data: payload },
+        { actionLabel: "保存角色设定", showToast }
+      );
+      if (!res.ok) return;
+      closeModal();
       await refreshBootstrap();
       renderAll();
-      if (!isEdit && res.structuredContent?.bot?.id) await selectThread(res.structuredContent.bot.id, false, true);
+      if (!isEdit && res.data?.bot?.id) await selectThread(res.data.bot.id, false, true);
       showToast(isEdit ? "档案设定已保存" : `已领养「${d.name}」`);
     });
 
     for (const [id, act, msg] of [
       ["#btn-b-pin", "toggle_pin", "已更新置顶"],
       ["#btn-b-arch", "toggle_archive", "已更新归档状态"],
-      ["#btn-b-del", "delete", "已删除角色"],
     ]) {
       host.querySelector(id)?.addEventListener("click", async () => {
         const bid = state.modal.botId;
-        await app.callServerTool({ name: "app_manage_bot", arguments: { action: act, botId: bid } });
-        close();
+        const res = await callTool(app, "app_manage_bot", { action: act, botId: bid }, { actionLabel: "更新角色状态", showToast });
+        if (!res.ok) return;
+        closeModal();
         await refreshBootstrap();
         renderAll();
-        if (act === "delete") setView("today");
         showToast(msg);
       });
     }
+
+    host.querySelector("#btn-b-del")?.addEventListener("click", () => {
+      const bid = state.modal.botId;
+      const targetBot = (state.bots || []).find((x) => x.id === bid);
+      openConfirmDialog(state, renderModalHost, {
+        title: "删除伙伴",
+        message: `确定要永久删除伙伴「${targetBot?.name || bid}」及其全部对话历史吗？此操作不可撤销。`,
+        confirmLabel: "确认删除",
+        danger: true,
+        onConfirm: async () => {
+          const res = await callTool(app, "app_manage_bot", { action: "delete", botId: bid }, { actionLabel: "删除角色", showToast });
+          if (!res.ok) return;
+          state.modal = null;
+          await refreshBootstrap();
+          setView("today");
+          showToast("已删除角色");
+        },
+      });
+    });
   }
 
   if (state.modal.kind === "group") {
@@ -676,23 +948,37 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         memberIds,
       };
       const isEdit = Boolean(state.modal.groupId);
-      const res = await app.callServerTool({
-        name: "app_manage_group",
-        arguments: { action: isEdit ? "update" : "create", ...(isEdit ? { groupId: state.modal.groupId } : {}), data },
-      });
-      close();
+      const res = await callTool(
+        app,
+        "app_manage_group",
+        { action: isEdit ? "update" : "create", ...(isEdit ? { groupId: state.modal.groupId } : {}), data },
+        { actionLabel: "保存群聊", showToast }
+      );
+      if (!res.ok) return;
+      closeModal();
       await refreshBootstrap();
       renderAll();
-      if (!isEdit && res.structuredContent?.group?.id) await selectThread(res.structuredContent.group.id, true, true);
+      if (!isEdit && res.data?.group?.id) await selectThread(res.data.group.id, true, true);
       showToast("群聊已保存");
     });
 
-    host.querySelector("#btn-g-del")?.addEventListener("click", async () => {
-      await app.callServerTool({ name: "app_manage_group", arguments: { action: "delete", groupId: state.modal.groupId } });
-      close();
-      await refreshBootstrap();
-      setView("today");
-      showToast("已解散群聊");
+    host.querySelector("#btn-g-del")?.addEventListener("click", () => {
+      const gid = state.modal.groupId;
+      const grp = (state.groups || []).find((g) => g.id === gid);
+      openConfirmDialog(state, renderModalHost, {
+        title: "解散群聊",
+        message: `确定要永久解散群聊「${grp?.name || gid}」并清除其聊天记录吗？此操作不可撤销。`,
+        confirmLabel: "确认解散",
+        danger: true,
+        onConfirm: async () => {
+          const res = await callTool(app, "app_manage_group", { action: "delete", groupId: gid }, { actionLabel: "解散群聊", showToast });
+          if (!res.ok) return;
+          state.modal = null;
+          await refreshBootstrap();
+          setView("today");
+          showToast("已解散群聊");
+        },
+      });
     });
   }
 
@@ -703,11 +989,14 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         const tid = b.dataset.fwdTarget;
         const isG = b.dataset.isg === "1";
         const full = note ? `${note}\n\n---\n转发内容：\n${state.modal.text}` : state.modal.text;
-        close();
-        await app.callServerTool({
-          name: "app_msg_action",
-          arguments: { action: "forward", targetId: tid, targetIsGroup: isG, text: full },
-        });
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          { action: "forward", targetId: tid, targetIsGroup: isG, text: full },
+          { actionLabel: "转发消息", showToast }
+        );
+        if (!res.ok) return;
+        closeModal();
         await selectThread(tid, isG, true);
         showToast("已转发并开始处理！");
       });
@@ -717,10 +1006,11 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   if (state.modal.kind === "section") {
     host.querySelector("#btn-sec-save")?.addEventListener("click", async () => {
       const name = host.querySelector("#m-sec-name")?.value.trim();
-      const icon = host.querySelector("#m-sec-icon")?.value.trim() || "📂";
-      if (!name) return;
-      await app.callServerTool({ name: "app_manage_section", arguments: { action: "create", data: { name, icon } } });
-      close();
+      const secIcon = host.querySelector("#m-sec-icon")?.value.trim() || "📂";
+      if (!name) return showToast("请输入板块名称");
+      const res = await callTool(app, "app_manage_section", { action: "create", data: { name, icon: secIcon } }, { actionLabel: "创建板块", showToast });
+      if (!res.ok) return;
+      closeModal();
       await refreshBootstrap();
       renderAll();
       showToast(`已创建板块「${name}」`);
@@ -728,18 +1018,51 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   }
 
   if (state.modal.kind === "health") {
+    host.querySelectorAll("[data-restore-bak]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const backupName = btn.dataset.restoreBak;
+        if (!backupName) return;
+        openConfirmDialog(state, renderModalHost, {
+          title: "确认从备份恢复",
+          message: `将使用备份文件「${backupName}」覆盖当前状态文件并解除只读恢复模式，是否确定继续？`,
+          confirmLabel: "确认恢复",
+          danger: true,
+          onConfirm: async () => {
+            const res = await callTool(app, "app_health", { action: "restore_backup", backupName }, { actionLabel: "恢复备份", showToast });
+            if (!res.ok) return;
+            state.modal = null;
+            await refreshBootstrap();
+            renderAll();
+            showToast(`✅ 已从 ${backupName} 恢复并解除只读保护`);
+          },
+        });
+      });
+    });
     host.querySelector("#m-hl-refresh")?.addEventListener("click", async () => {
-      showToast("🩺 正在自检与刷新实时配额…");
-      const res = await app.callServerTool({ name: "app_health", arguments: { action: "check", forceRefresh: true } });
-      state.health = res.structuredContent?.health || state.health;
+      state.modal.loading = true;
+      state.modal.error = "";
+      renderModalHost();
+      const res = await callTool(app, "app_health", { action: "check", forceRefresh: true }, { silent: true });
+      if (!state.modal || state.modal.kind !== "health") return;
+      state.modal.loading = false;
+      if (!res.ok) {
+        state.modal.error = res.error;
+        showToast(`⚠️ 体检刷新失败：${res.error}`);
+      } else {
+        state.health = res.data?.health || state.health;
+        state.recoveryMode = Boolean(state.health?.recoveryMode);
+        state.recoveryInfo = state.health?.recoveryInfo || null;
+        showToast("✓ 体检与配额已更新");
+      }
       renderModalHost();
     });
     host.querySelector("#m-hl-missed")?.addEventListener("click", async () => {
-      const res = await app.callServerTool({ name: "app_health", arguments: { action: "run_missed_routines" } });
-      close();
+      const res = await callTool(app, "app_health", { action: "run_missed_routines" }, { actionLabel: "补跑例行任务", showToast });
+      if (!res.ok) return;
+      closeModal();
       await refreshBootstrap();
       renderAll();
-      showToast(`⏰ 已后台补跑：${(res.structuredContent?.started || []).join("、")}`);
+      showToast(`⏰ 已后台补跑：${(res.data?.started || []).join("、")}`);
     });
   }
 }

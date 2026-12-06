@@ -13,6 +13,7 @@ let responseText = process.env.FAKE_AGY_RESPONSE || "你好，这是来自 fake-
 let delayMs = Number(process.env.FAKE_AGY_DELAY_MS || 0);
 let exitCode = Number(process.env.FAKE_AGY_EXIT_CODE || 1);
 let usageOutput = process.env.FAKE_AGY_USAGE_TEXT || "";
+let helpOutput = process.env.FAKE_AGY_HELP_TEXT || "";
 
 if (process.env.FAKE_AGY_CONFIG && fs.existsSync(process.env.FAKE_AGY_CONFIG)) {
   try {
@@ -23,6 +24,7 @@ if (process.env.FAKE_AGY_CONFIG && fs.existsSync(process.env.FAKE_AGY_CONFIG)) {
     if (cfg.delayMs !== undefined) delayMs = Number(cfg.delayMs);
     if (cfg.exitCode !== undefined) exitCode = Number(cfg.exitCode);
     if (cfg.usageOutput !== undefined) usageOutput = cfg.usageOutput;
+    if (cfg.helpOutput !== undefined) helpOutput = cfg.helpOutput;
   } catch (err) {
     process.stderr.write("Invalid FAKE_AGY_CONFIG: " + err.message + "\\n");
     process.exit(2);
@@ -32,6 +34,30 @@ if (process.env.FAKE_AGY_CONFIG && fs.existsSync(process.env.FAKE_AGY_CONFIG)) {
 process.on("SIGTERM", () => {
   process.exit(143);
 });
+
+if (args.includes("--version") || args.includes("-v")) {
+  process.stdout.write("agy 1.0.0\\n");
+  process.exit(0);
+}
+
+if (args.includes("--help") || args.includes("-h")) {
+  const txt =
+    helpOutput ||
+    [
+      "agy 1.0.0",
+      "Usage of fake-agy:",
+      "  --add-dir                       Add a directory to the workspace",
+      "  --conversation                  Resume a previous conversation by ID",
+      "  --effort                        Reasoning effort level (low, medium, high)",
+      "  --model                         Model identifier to use",
+      "  --output-format                 Output format (text, stream-json)",
+      "  -p, --print                     Run a single prompt non-interactively",
+      "  -r                              Short alias for resume conversation",
+      "  --sandbox                       Run in a sandbox",
+    ].join("\\n") + "\\n";
+  process.stdout.write(txt);
+  process.exit(0);
+}
 
 if (args.includes("usage")) {
   if (mode === "usage_empty") {
@@ -57,6 +83,32 @@ if (mode === "auth_required") {
   process.stdout.write("Authentication required. Please visit the URL https://example.com/login\\n");
   process.stderr.write("Waiting for authentication...\\n");
   setTimeout(() => process.exit(1), 50);
+} else if (mode === "partial_timeout") {
+  const waitMs = delayMs > 0 ? delayMs : 60000;
+  const partialText = process.env.FAKE_AGY_PARTIAL_TEXT || responseText || "已产出的半截流式结果";
+  const mid = Math.max(1, Math.floor(partialText.length / 2));
+  const p1 = partialText.slice(0, mid);
+  const p2 = partialText.slice(mid);
+  process.stdout.write(
+    JSON.stringify({
+      event: "step_update",
+      step_update: { conversation_id: convId, step_type: "agent_response", text_delta: p1 },
+    }) + "\\n"
+  );
+  if (p2) {
+    process.stdout.write(
+      JSON.stringify({
+        event: "step_update",
+        step_update: { conversation_id: convId, step_type: "agent_response", text_delta: p2 },
+      }) + "\\n"
+    );
+  }
+  setTimeout(() => {
+    process.stdout.write(
+      JSON.stringify({ event: "result", result: { conversation_id: convId, response: "late", argv: args } }) + "\\n"
+    );
+    process.exit(0);
+  }, waitMs);
 } else if (mode === "timeout") {
   const waitMs = delayMs > 0 ? delayMs : 60000;
   setTimeout(() => {

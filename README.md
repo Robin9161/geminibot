@@ -1,205 +1,180 @@
 <div align="center">
-  <img src="assets/logo.svg" alt="GeminiBot Studio Logo" width="84" height="84" />
-  <h1>GeminiBot</h1>
-  <p><strong>本地优先的多角色 AI 助手 · 支持 Antigravity、飞书远程对话与 NAS 自动备份</strong></p>
-  <p>
-    <img src="https://img.shields.io/badge/version-v5.1.0-E87D3E?style=flat-square" alt="Version v5.1.0" />
-    <img src="https://img.shields.io/badge/Node.js-20%2B-10B981?style=flat-square" alt="Node.js 20+" />
-    <img src="https://img.shields.io/badge/MCP_Apps-Ext--Apps-6366F1?style=flat-square" alt="MCP Apps" />
-    <img src="https://img.shields.io/badge/Feishu-WebSocket-3B82F6?style=flat-square" alt="Feishu WebSocket" />
-    <img src="https://img.shields.io/badge/License-MIT-9CA3AF?style=flat-square" alt="MIT License" />
-  </p>
+
+<img src="./assets/logo.svg" width="84" height="84" alt="GeminiBot Logo" />
+
+# GeminiBot v6.0.0
+
+**装进 Antigravity 侧边栏的本地「Grok Bot」型多角色协作与长期自我认知工作台**
+
+复用软件内置模型额度（免额外订阅费用） · 本地 Markdown 优先 · 跨记录自我剖析 · 决策预测与 Brier 校准 · 飞书安全遥控 · NAS 零删除备份
+
+[![Version](https://img.shields.io/badge/version-6.0.0-E87D3E.svg)](#)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.5.0-10B981.svg)](#)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6366F1.svg)](#)
+[![License](https://img.shields.io/badge/license-MIT-64748B.svg)](#)
+
+[核心定位与能力](#为什么做-geminibot-v6) · [界面预览](#界面预览) · [快速安装](#快速安装) · [模块架构与专题文档](#专题文档) · [项目结构](#项目目录结构)
+
 </div>
 
-> 把“单窗口聊天”拆成几个分工明确的小助手：日记、选题、复盘、写稿各自负责一块，所有记录直接存成你本地硬盘上的纯 Markdown 文件，不用绑死在云端，密钥也不会传到网盘里。
+---
+
+## 为什么做 GeminiBot v6
+
+很多用户同时需要两件事，却往往找不到合并方案：
+1. **像 Grok Bot 一样随时可用的侧边栏多模型伙伴**：直接在 Antigravity 插件侧栏中发起深度对话、切换 Gemini / Claude / GPT 等模型池或双模型平行对比，直接消费宿主已登录的内置额度，不需要额外购买另一套独立 Bot 订阅；
+2. **一个真正长期了解自己、帮你复盘纠错的工作台**：聊天记录和随手记不只是过眼云烟。GeminiBot 把每一次对话、双栏日记、预测与承诺、每月行为卡点都沉淀在本机 Markdown 目录，并通过证据验真与量化校准（Brier Score）帮你看清「自己以为的自己」和「真实记录里的自己」之间的差距。
+
+### v6.0.0 核心特性一览
+
+- **极简起步 + 按需扩展角色包**：新安装默认只开启「**日记师**」与「**反思师**」两位核心伙伴（降低初始心智负担；从 v5 升级的老用户会完整保留原有角色与设定）。在 DIY 中可按需一键幂等安装 5 套场景扩展包：内容创作者（`creator`）、学习与研究（`student`）、求职面试（`job_seeker`）、独立开发 / 创业（`founder`）、身心与习惯（`health`）。
+- **4 步可跳过新手引导 & Obsidian 只读导入**：支持填写自定称呼与思考原则、一键导入本地 Obsidian / Markdown 文件夹（仅只读构建外部知识库索引，严格校验拒绝软链接、Windows Junction 及系统敏感根目录）。
+- **三态响应式工作台 & Antigravity 360px 窄侧栏适配**：基于 `@container` 容器查询自适应 `360px` 窄侧栏到 `1280px+` 宽屏；所有视图提供一致的加载态、空态引导与错误重试；支持长消息轻量 `sinceId` 增量轮询、`beforeId` 历史分页、逐行 LCS Diff 的协同画布以及 `Ctrl+K` / `Cmd+K` 全局指令面板。
+- **长期自我认知闭环（防幻觉 + 决策校准 + 言行对照）**：
+  - **反幻觉画像（我的画像 / Atlas）**：AI 提炼特质必须附带指向真实本机文档的原文引文并经后端 `verifyEvidence` 原文逐字核验；未通过核验的建议明确标示并默认折叠；支持「我改过」修订快照、30 天回收站、`privateOnly` 仅个人伙伴可见开关，以及跨月「重复卡点模式（Patterns）」检出与月度演进时间线。
+  - **复盘账本（决策 / 预测 / 承诺）**：支持对话中确认 `<geminibot-decision>` 卡片或从「今日」手动记入待验证项；到期自动推送复盘提醒；客观计算 **Brier 校准分**、5 档置信度命中分布曲线、承诺兑现率与最近几个月「言行对照」交叉比对；反思角色内置非临床诊断边界与危机安抚引导。
+- **本地 SQLite FTS5 全文与中文兼容检索**：内置 Node.js 原生 `node:sqlite` + FTS5 `trigram` 索引（`state/.index.sqlite`），支持 3 字以上高频前缀查询以及 1–2 字中文子串回退检索，提供历史上的今天（`N 个月前 / 年前`）与「阅历」未读汇总。
+- **额度透明与预算软保护**：按「角色 × 任务类型（对话/例行/摘要/画像/改写/对比/其他）× 模型池 × 近 14 天趋势」本地透视调用；支持配置每日总调用上限与后台任务上限（到达阈值自动暂停后台例行与自动提案）；后台任务强制收敛至低档模型以保护主额度。
+- **隐私数据边界（`private: true`）**：单篇日记支持标为「🔒 仅本地私密（不送模型）」——从检索、历史摘要、画像提取、画布上下文到所有模型 Prompt 均强制排除，且严禁在远端透漏。
+- **数据可靠性与跨平台守护进程**：聊天消息改用 JSONL 追加写入（发现损坏时将损坏原件备份为同级 `.corrupt-*` 副本并自愈重整）；`bin/server.mjs` 采用单写者租约 `.writer.lock.json` 与 `state/inbox/`（异常事件移入 `state/inbox/.deadletter/`）协调后台进程；Windows 与 macOS 均原生支持 Antigravity CLI 探测（绕过 `cmd.exe` 参数转义风险）与飞书长连接守护进程（由 `src/feishu-bridge.mjs` 托管 Windows Task Scheduler `schtasks` / macOS LaunchAgent）。
+- **飞书安全配对 & NAS 零删除同步**：飞书接入采用 6 位一次性配对码绑定主人 OpenID，默认仅限私聊生效，密钥独立写入系统安全配置目录（`icacls` / `0600`）；NAS 备份支持 WebDAV（支持 SHA-256 证书指纹锁定与明文风险告警）、挂载盘与 SSH，严格零删除策略并排除本地密钥及 SQLite 索引库。
 
 ---
 
-## 📸 界面预览
+## 界面预览
 
-### 1. 今日主页 & 随手记
-> 打开就能看到问候、未读提示、「随手记」快速输入框、我的伙伴卡片，以及每日简报 / 日记与笔记 / 选题看板概览。
+| 今日工作台与待复盘提醒（`1280px`） | 反思承诺确认卡 & 双栏私密日记抽屉 |
+| :---: | :---: |
+| ![今日工作台](./docs/screenshots/01-studio-today.png) | ![对话确认卡与私密抽屉](./docs/screenshots/02-chat-drawer.png) |
 
-![今日主页](docs/screenshots/01-studio-today.png)
+| 画像校准曲线、Brier 分数与复盘台账 | DIY 额度透明与近 14 天趋势透视 |
+| :---: | :---: |
+| ![画像校准曲线与复盘台账](./docs/screenshots/03-atlas-calibration.png) | ![DIY 额度与每日预算](./docs/screenshots/04-diy-quota-privacy.png) |
 
-### 2. 分角色对话 & 右侧资料栏
-> 支持单条切换或并排对比不同模型回答；右侧直接翻看日报、双栏日记（整理版 + 口语原话）和选题看板，点一下就能推进到画布继续改稿。
+<div align="center">
 
-![分角色对话与右侧资料栏](docs/screenshots/02-chat-drawer.png)
+**Antigravity 窄侧栏容器自适应视图（`360px`）**
 
-### 3. 阅历：按天翻看与月度总结
-> 几天没打开也能很快跟上节奏：日历格子按天标出各角色记录，支持按类型筛选，也能一键把近几天的重点总结出来。
+<img src="./docs/screenshots/05-narrow-pane-360.png" width="380" alt="Antigravity 360px 窄侧栏自适应" />
 
-![阅历页面](docs/screenshots/03-calendar-atlas.png)
-
-### 4. DIY 设置：模型、连飞书与 NAS 备份
-> 在「DIY」里可以换皮肤、改模块名字、填个人资料、设模型额度切换规则，以及配置飞书长连接和 NAS 备份。
-
-![DIY 设置与连飞书](docs/screenshots/04-diy-bridge.png)
+</div>
 
 ---
 
-## ✨ 主要功能
+## 快速安装
 
-- **🎭 4 个开箱即用的角色 + 群聊接力**
-  - 默认自带 **日记师**（保留口语原话 + 整理重点双栏存档）、**选题师**（查动态、拆角度、写进看板）、**反思师**（就事论事拆卡点，不灌鸡汤）、**写作助手**（拉大纲、写正文和口播稿），也可以从预设列表新建 **全栈程序员 / 投研 / 产品** 等角色。
-  - **记忆分角色保存**：每个伙伴的写作习惯和规则分开记，互不串味。
-  - **群聊协作**：支持在群里 `@` 多个角色接力，或者设置按顺序依次发言。
-- **📅 阅历：按天回看 & 跨天总结**
-  - 日记、简报、复盘和看板变化按北京时间自动归入日历，支持按类别筛选、查看单日全部记录，也能一键总结最近几天没看的内容。
-- **🪞 我的画像（可手动修正的个人特点）**
-  - 根据平时的日记、复盘和对话整理出性格习惯、做事原则、审美偏好和近期变化；每条都有出处，不准的可以直接修改或删掉，还可以设成 `仅个人可见`。
-- **✏️ 分屏共创画布**
-  - 聊出来的初稿一键送到右侧画布编辑，支持划选一段局部改写并对比前后改动，支持多版本恢复和排版导出。
-- **📱 连飞书（主控模式 + 底部快捷菜单）**
-  - 基于飞书官方 **WebSocket 长连接**，不用买服务器或折腾内网穿透，手机发条消息就能和本地助手联动：
-    - **🎛️ 主控模式**：日常问候、查备份或查资料由主控直接回，明确属于日记/选题/复盘的消息会自动转给对应角色处理；
-    - **🔘 底部菜单 + 卡片按钮**：一键切到指定角色、看今日简报、查看待办选题或立即备份 NAS；
-    - 支持接收 **文字、图片、语音条和文件**，支持开启 macOS 后台开机自启（关掉 Antigravity 也能在线）。
-- **💾 NAS 备份 & 本地密钥隔离**
-  - **本地留一份原件，NAS 放一份完整镜像**：支持 **本地/绿联云同步文件夹**、**WebDAV**、**SSH + rsync** 三种方式，在 NAS 里直接就能打开看纯 Markdown 文件。
-  - 敏感信息分开保存：`store.json` 存界面状态，`bridge-config.json` 存飞书/NAS 连接配置（避免多进程互相覆盖），`.secrets.local.json`（`0600` 权限）单独存密钥，**默认不会备份进 NAS**。
+### 前置条件
 
----
+1. **Node.js `>= 22.5.0`**（用于原生内置 `node:sqlite` FTS5 引擎，详见 `package.json` 中的 `engines.node`）。
+2. 已安装并登录 **Antigravity** 客户端与 `agy` CLI（GeminiBot 所有对话与后台生成均通过宿主 `agy` 调用，无需单独申请 API Key 或订阅）。
 
-## 🏗️ 数据与进程结构
+### 一键安装到本机 Antigravity 插件目录
 
-```mermaid
-flowchart LR
-  UserDesktop["Antigravity 桌面界面 (app.html)"] <-->|"MCP App JSON-RPC"| Server["MCP 服务 (bin/server.mjs)"]
-  UserMobile["📱 手机飞书 (主控卡片 + 底部菜单)"] <-->|"官方 WebSocket 长连接"| Daemon["后台服务 (bin/feishu-daemon.mjs)"]
-
-  Server <-->|"分片读写 + mtime 同步"| Workspace["本地 Markdown 目录 (diaries / topics / state)"]
-  Daemon <-->|"监听 bridge-config.json"| Workspace
-  Daemon -.->|"0600 单独读取"| Secrets["state/.secrets.local.json (不进 NAS 备份)"]
-
-  Server & Daemon -->|"单向镜像 (自动跳过密钥)"| Mirror["NAS / 绿联云同步目录"]
-  Mirror -->|"UGREENlink / WebDAV / SSH"| HomeNAS["🏠 家里 NAS"]
-```
-
----
-
-## 🚀 快速安装
-
-### 运行环境
-- **Node.js 20+**
-- **[Antigravity (AGY)](https://antigravity.google/)** 且已登录 `agy` CLI（用来调用模型和看配额）
-- macOS / Linux / Windows（开机自启 LaunchAgent 原生支持 macOS；Linux / Windows 可用 `pm2` 托管守护进程）
-
-### 1. 构建并安装插件
 ```bash
 git clone https://github.com/Robin9161/geminibot.git
 cd geminibot
-./install.sh
-```
-或者直接用 npm：
-```bash
 npm install
 npm run install:plugin
 ```
-脚本会自动安装依赖、用 `esbuild` 打包 `bin/app.html`、`bin/server.mjs` 与 `bin/feishu-daemon.mjs`，并复制到 `~/.gemini/config/plugins/geminibot`（可通过 `ANTIGRAVITY_PLUGIN_DIR` 改目录）。
 
-### 2. 启用与使用
-1. 在 Antigravity 打开 **Plugins Manager**，刷新并启用 **GeminiBot**；
-2. 第一次启动会在本地（默认 `~/GeminiBot-Workspace`）自动建好干净文件夹、4 个默认伙伴和初始模板；
-3. 点进右上角 **🎨 DIY**，写上你的称呼和常用模型就能开始用。
+macOS / Linux 也可以直接运行安装脚本：
 
-### 可选环境变量
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `GEMINIBOT_WORKSPACE` | `~/GeminiBot-Workspace` | 本地资料与聊天记录存放目录 |
-| `AGY_BIN` | `~/.local/bin/agy`（自动查找） | `agy` CLI 路径 |
-| `ANTIGRAVITY_PLUGIN_DIR` | `~/.gemini/config/plugins/geminibot` | 插件安装位置 |
-| `GEMINIBOT_DAEMON_BIN` | `<PLUGIN_DIR>/bin/feishu-daemon.mjs` | 后台守护脚本路径 |
+```bash
+./install.sh
+```
+
+`npm run install:plugin` 会自动检测 Node.js 版本（低于 `22.5.0` 时拒绝安装并给出提示）、安装依赖、构建产物到 `~/.gemini/config/plugins/geminibot/bin`（或 Windows `%USERPROFILE%\.gemini\config\plugins\geminibot\bin`），并复制 `plugin.json`、`mcp_config.json` 与图标资源。重启或在 Antigravity Plugins Manager 中启用 **GeminiBot** 即可在侧边栏打开。
+
+> 说明：默认本地工作区初始化路径为 `~/GeminiBot-Workspace`（可通过环境变量 `GEMINIBOT_WORKSPACE` 覆盖）；飞书与 NAS 等敏感密钥保存在操作系统的安全配置目录，绝不写入工作区 Markdown 或 Git 目录。
 
 ---
 
-## 📱 连飞书（3 分钟配好）
+## 开发、校验与测试
 
-走飞书官方 **WebSocket 长连接**，不需要公网 IP 或云主机：
+仓库完整运行在独立沙盒与离线伪装 CLI（`test/helpers/fake-agy.mjs`）上，开发与 CI 过程**不消耗真实模型额度**：
 
-1. 打开 [飞书开放平台](https://open.feishu.cn/app) 新建一个**企业自建应用**，开启 **「机器人」** 能力，记下 **凭证与基础信息** 里的 `App ID` 和 `App Secret`。
-2. 在 **权限管理** 给应用开通这些权限：
-   - `im:message`
-   - `im:message:send_as_bot`
-   - `im:message.p2p_msg:readonly` / `im:message.group_at_msg:readonly`
-   - `im:resource`（收发图片和文件用）
-3. 回到 GeminiBot 界面 **DIY → 连飞书**，填入 `App ID` 和 `App Secret`，点 **「保存并连接」**（顺手把下面的「macOS 开机后台运行」打开，因为飞书要求客户端在线时才能保存长连接配置）。
-4. 回到飞书开放平台 **事件与回调**：
-   - 事件配置选 **「使用长连接接收事件」**，添加 `im.message.receive_v1` 和 `application.bot.menu_v6`；
-   - 回调配置选 **「使用长连接接收回调」**，添加 `card.action.trigger`。
-5. *(推荐开启)* 在 **应用能力 → 机器人 → 机器人自定义菜单** 配置底部菜单（触发方式全选「推送事件」）：
+```bash
+# 代码语法检查 + 自定义 Lint + MCP 工具 Schema 契约校验（23 个工具）
+npm run check
 
-| 一级菜单 | 二级菜单建议 | Event ID (`event_key`) |
-| :--- | :--- | :--- |
-| **🎛️ 主控台** | *(直接触发)* | `open_panel` |
-| **🎭 切换角色** | `💡 选题师` / `📔 日记师` / `🪞 反思师` / `🎬 视频师` / `✍️ 更多角色` | `switch_topic` / `switch_diary` / `switch_reflect` / `switch_video` / `switch_more` |
-| **⚡ 快捷操作** | `🎛️ 回到主控` / `📋 今日简报` / `☁️ 立即备份 NAS` / `📊 运行状态` | `mode_master` / `today_brief` / `nas_sync_now` / `studio_status` |
+# 运行完整自动化测试套件（Phase 0 - Phase 8 全量单元测试、集成测试与 FTS5 压测）
+npm test
 
-6. 在开放平台新建一个版本并发布（个人可见不用审核），然后去手机飞书给机器人发一句 `你好` 或 `/菜单`，主控卡片就会弹出来。
+# 构建单文件 MCP App 前端产物（bin/app.html）及后端/飞书守护进程入口
+npm run build
+```
 
-<details>
-<summary>💡 飞书常用文本指令</summary>
-
-- `/菜单` 或 `/panel`：打开主控台卡片（带所有角色的快捷切换按钮）
-- `/主控` 或 `/auto`：切回主控模式
-- `/切换 <角色名>` 或 `@角色名`：切到对应角色连续对话；`@角色名 问题` 为单次提问
-- `/简报`：发一条今天的新简报、日记摘要和待办选题
-- `/备份`：马上把本地文件镜像到 NAS
-- `/状态`：看一眼飞书长连接、后台进程和上次备份时间
-
-</details>
+GitHub Actions 工作流（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）在每个 `push` 与 `pull_request` 上针对 `windows-latest` 与 `macos-latest`、Node `22` 与 `24` 自动执行 `npm run check`、`npm test` 与 `npm run build`。
 
 ---
 
-## 💾 绿联 / 通用 NAS 备份
+## 专题文档
 
-坚持**本地一份原件 + NAS 一份镜像**，不打包不加密，在 NAS 手机 App 里就能直接打开看每篇 Markdown 日记和选题。
-
-| 方式 | 适合什么情况 | 怎么配 |
-| :--- | :--- | :--- |
-| **📁 同步文件夹 / 挂载盘** *(推荐绿联用户)* | 想在外面也通过绿联云 UGREENlink **免端口转发**自动传回家 | GeminiBot 定时镜像到本地 `~/Backups/GeminiBot`；在绿联云客户端建一条「仅上传」同步任务指过去即可 |
-| **🌐 WebDAV 直连** | 家里有 DDNS、公网 IPv6 或 Tailscale | 填 `https://<host>:5006` 和账号密码，按改动文件增量上传 |
-| **🔐 SSH + rsync** | 局域网或 Tailscale 内网同步 | 填好 NAS IP、用户名和目标目录即可 |
-
-> 🔒 **安全说明**：`state/.secrets.local.json`（飞书和 WebDAV 密码）、`state/.daemon-status.json`、临时 `.tmp` 文件和 `.plugin-src/` 默认**自动排除**，不会同步到 NAS。
+- [系统架构说明 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)：MCP App 协议架构、单写者租约、JSONL 事件化存储、FTS5 检索架构与防注入边界。
+- [隐私与安全白皮书 (`docs/PRIVACY.md`)](./docs/PRIVACY.md)：密钥隔离存储权限模型、模型上下文边界、`private: true` 排除保证、飞书配对与 NAS TLS 指纹锁定。
+- [v5 → v6 升级与回退指南 (`docs/UPGRADE-v6.md`)](./docs/UPGRADE-v6.md)：自动备份策略、无损数据迁移清单、Node 版本要求与只读恢复模式。
+- [更新日志 (`CHANGELOG.md`)](./CHANGELOG.md)：v6.0.0 全十阶段迭代完整变更记录。
 
 ---
 
-## 📁 目录说明
+## 项目目录结构
 
 ```text
 geminibot/
 ├── assets/
-│   └── logo.svg                 # 图标
+│   └── logo.svg                     # 品牌矢量徽标
+├── bin/                             # 构建产出与 MCP / 飞书守护运行入口
+│   ├── app.html                     # 单文件前端构建包
+│   ├── server.mjs                   # MCP Server 打包入口
+│   └── feishu-daemon.mjs            # 飞书后台长连接守护进程入口
 ├── docs/
-│   └── screenshots/             # 界面截图
+│   ├── ARCHITECTURE.md              # 架构设计与数据流说明
+│   ├── PRIVACY.md                   # 隐私数据流与安全边界说明
+│   ├── UPGRADE-v6.md                # v5 -> v6 无损升级指南
+│   └── screenshots/                 # v6.0.0 实机校验截图 (01~05)
 ├── scripts/
-│   ├── build.mjs                # esbuild 打包脚本（生成 bin/app.html, server.mjs, feishu-daemon.mjs）
-│   └── install.mjs              # 一键安装到 Antigravity 插件目录
+│   ├── build.mjs                    # esbuild 打包脚本
+│   ├── check-schemas.mjs            # TOOLS_MANIFEST 与 TOOL_SCHEMAS 一致性检查
+│   ├── install.mjs                  # 跨平台插件安装脚本（含 Node>=22.5 检查）
+│   ├── lint.mjs                     # 跨平台换行、版本号及安全 Lint
+│   └── run-tests.mjs                # 自动化测试统一运行器
 ├── src/
-│   ├── server-src.mjs           # MCP 服务、工具路由、冷启动初始化、多进程 mtime 保护
-│   ├── feishu-daemon-src.mjs    # 后台守护进程（飞书长连接 + NAS 定时同步 + 简报推送）
-│   ├── feishu-bridge.mjs        # 飞书消息分发、主控卡片、按钮回调与自定义菜单
-│   ├── bridge-config-store.mjs  # 独立读写 state/bridge-config.json
-│   ├── secrets-store.mjs        # 0600 权限读写 state/.secrets.local.json
-│   ├── nas-sync.mjs             # 本地同步目录 / WebDAV / SSH+rsync 备份逻辑
-│   ├── runner.mjs               # agy CLI 调用、主控路由、模型额度检查与切换
-│   ├── drawer-store.mjs         # 日记双栏解析、选题看板、阅历索引与成品库
-│   ├── persona-store.mjs        # 我的画像、月度统计与角色记忆读写
-│   ├── canvas-store.mjs         # 画布文档与历史版本
-│   ├── presets.mjs              # 模型清单、场景模板与预设角色
-│   ├── thread-store.mjs         # 按对话 ID 分片保存聊天记录
-│   └── client.js / view-*.js    # 前端页面（今日 / 阅历 / 我的画像 / 画布 / 资料栏 / DIY）
-├── install.sh                   # 一键安装脚本
-├── mcp_config.json              # Antigravity MCP 配置
-├── plugin.json                  # 插件元信息
+│   ├── lib/
+│   │   ├── migrations/              # v5 -> v6 自动备份与幂等迁移引擎
+│   │   ├── agy.mjs                  # Antigravity CLI 探测与跨平台执行器
+│   │   ├── daemon-controller.mjs    # 守护进程状态恢复、inbox/租约事件路由与早报推进
+│   │   ├── index-db.mjs             # SQLite FTS5 trigram 索引与外部知识库索引
+│   │   ├── kb-security.mjs          # 知识库路径校验（防软链/Junction/系统根目录）
+│   │   ├── log.mjs                  # 结构化日志与自动轮转
+│   │   ├── markdown-import.mjs      # Obsidian / Markdown 只读批导入与前置元数据解析
+│   │   ├── preview-store.mjs        # 聊天大附件 Base64 剥离存储 (attachments/previews/)
+│   │   ├── quota-core.mjs / quota.mjs # 用量矩阵统计、低档约束与预算熔断
+│   │   ├── role-packs.mjs           # 5 套可选场景扩展包与幂等安装
+│   │   ├── routine-scheduler.mjs    # 本地时区定时任务与离线补跑引擎
+│   │   ├── storage.mjs              # 原子写、跨平台文件锁与严格 JSON 解析
+│   │   ├── time.mjs                 # 工作室时区与安全日期工具
+│   │   ├── tool-schema.mjs          # 23 个 MCP 工具 Zod 校验契约
+│   │   ├── tools-manifest.mjs       # MCP 工具清单定义
+│   │   ├── version.mjs              # 全局版本号单一数据源 (6.0.0)
+│   │   └── writer-lease.mjs         # .writer.lock 单写者租约与 inbox 收敛
+│   ├── ui/                          # 前端模块化视图与状态层
+│   │   ├── api.js / common.js / composer.js / chat.js
+│   │   ├── markdown.js / onboarding.js / shell.js / sidebar.js / state.js
+│   ├── decision-store.mjs           # 决策/预测/承诺 Markdown 账本、Brier 校准与言行对照
+│   ├── digest-store.mjs             # 周报/月报按需增量摘要生成
+│   ├── drawer-store.mjs             # Markdown 文件系统、双栏日记与结构化标签处理
+│   ├── feishu-bridge.mjs / feishu-daemon-src.mjs # 飞书长连接、6位配对、事件推送与 schtasks/LaunchAgent 托管
+│   ├── nas-sync.mjs                 # WebDAV / 挂载盘 / SSH 零删除备份引擎
+│   ├── persona-store.mjs            # 反幻觉自我画像、原文验真、重复卡点与月度快照
+│   ├── runner.mjs                   # 伙伴对话调度、Prompt 组装与隐私过滤
+│   ├── secrets-store.mjs            # 系统安全目录隔离密钥管理
+│   ├── server-src.mjs               # MCP 服务端路由主控
+│   ├── thread-store.mjs             # JSONL 增量线程读写与坏行隔离
+│   └── view-*.js / drawer.js / modals.js / presets.mjs / styles.css
+├── test/                            # Phase 0 - Phase 8 完整集成测试与压测辅助
+├── CHANGELOG.md
+├── install.sh
+├── mcp_config.json
 ├── package.json
-└── LICENSE                      # MIT License
+└── plugin.json
 ```
-
----
-
-## 📄 开源协议
-
-使用 [MIT License](LICENSE) 开源。

@@ -1,6 +1,7 @@
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getLocalDate } from "./time.mjs";
 
 const DEFAULT_RETENTION_DAYS = 14;
 const LOG_FILE_RE = /^geminibot-(\d{4}-\d{2}-\d{2})\.log$/;
@@ -24,12 +25,13 @@ export function getLogDir(workspaceDir = getWorkspaceDir()) {
 }
 
 /**
- * 获取北京时间 YYYY-MM-DD 日期字符串。
+ * 获取当前配置/本地时区 YYYY-MM-DD 日期字符串。
  * @param {number} [tsMs]
+ * @param {string} [tz]
  * @returns {string}
  */
-export function getLogDate(tsMs = Date.now()) {
-  return new Date(tsMs + 8 * 3600 * 1000).toISOString().slice(0, 10);
+export function getLogDate(tsMs = Date.now(), tz) {
+  return getLocalDate(tsMs, tz);
 }
 
 /**

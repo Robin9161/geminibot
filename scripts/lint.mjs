@@ -69,41 +69,48 @@ for (const shFile of shFiles) {
   }
 }
 
-// d) 禁止裸 marked.parse
-// TODO(Phase 1): 完成 DOMPurify + 安全 Markdown 封装后，移除下方已知旧文件基线清单。
-const MARKED_PARSE_BASELINE = new Map([
-  ["src/client.js", 3],
-  ["src/drawer.js", 4],
-  ["src/view-canvas.js", 1],
-]);
+// d) 禁止裸 marked.parse（仅 src/ui/markdown.js 允许封装调用）
 for (const file of jsFiles) {
   const rel = toPosixRel(file);
-  if (rel === "scripts/lint.mjs") continue;
+  if (rel === "scripts/lint.mjs" || rel === "src/ui/markdown.js") continue;
   const content = fs.readFileSync(file, "utf-8");
   const matches = content.match(/\bmarked\.parse\b/g) || [];
-  if (!matches.length) continue;
-  const allowed = MARKED_PARSE_BASELINE.get(rel);
-  if (allowed === undefined) {
-    errors.push(`[安全规范] 新增文件或未豁免文件 ${rel} 禁止直接使用裸 marked.parse（共 ${matches.length} 处）`);
-  } else if (matches.length > allowed) {
-    errors.push(`[安全规范] ${rel} 中裸 marked.parse 数量 (${matches.length}) 超出 Phase 1 前基线 (${allowed})`);
+  if (matches.length) {
+    errors.push(
+      `[安全规范] ${rel} 禁止直接使用裸 marked.parse，请改用 src/ui/markdown.js 的 renderMd（共 ${matches.length} 处）`
+    );
   }
 }
 
-// e) 禁止 process.env.HOME
-// TODO(Phase 4): 完成跨平台路径解析改造后，移除 persona-store.mjs 中的 process.env.HOME 基线豁免。
-const ENV_HOME_BASELINE = new Map([["src/persona-store.mjs", 1]]);
+// e) 禁止 process.env.HOME（全仓零容忍，必须使用 os.homedir()）
 for (const file of jsFiles) {
   const rel = toPosixRel(file);
   if (rel === "scripts/lint.mjs") continue;
   const content = fs.readFileSync(file, "utf-8");
   const matches = content.match(/\bprocess\.env\.HOME\b/g) || [];
   if (!matches.length) continue;
-  const allowed = ENV_HOME_BASELINE.get(rel);
-  if (allowed === undefined) {
-    errors.push(`[跨平台规范] ${rel} 禁止使用 process.env.HOME，请使用 os.homedir()（共 ${matches.length} 处）`);
-  } else if (matches.length > allowed) {
-    errors.push(`[跨平台规范] ${rel} 中 process.env.HOME 数量 (${matches.length}) 超出 Phase 4 前基线 (${allowed})`);
+  errors.push(`[跨平台规范] ${rel} 禁止使用 process.env.HOME，请使用 os.homedir()（共 ${matches.length} 处）`);
+}
+
+// f) Phase 2 数据可靠性规范：禁止 src/ 中在 storage.mjs 之外直接使用裸 fs.rename / renameSync 或绕过 withFileLock 直接引入 proper-lockfile
+for (const file of jsFiles) {
+  const rel = toPosixRel(file);
+  if (!rel.startsWith("src/") || rel === "src/lib/storage.mjs") continue;
+  const content = fs.readFileSync(file, "utf-8");
+  if (/\b(?:fs|fsSync|promises)\.rename\s*\(|\brenameSync\s*\(/.test(content)) {
+    errors.push(`[存储规范] ${rel} 禁止裸调用 rename/renameSync，请使用 src/lib/storage.mjs 的 renameWithRetry 或 atomicWrite*`);
+  }
+  if (/["']proper-lockfile["']/.test(content)) {
+    errors.push(`[锁规范] ${rel} 禁止直接引入 proper-lockfile，请统一使用 src/lib/storage.mjs 的 withFileLock`);
+  }
+}
+
+// g) Phase 2 NAS 安全规范：禁止 rsync 使用 --delete 危险参数
+{
+  const nasRel = "src/nas-sync.mjs";
+  const nasContent = fs.readFileSync(path.join(ROOT_DIR, nasRel), "utf-8");
+  if (/["']--delete["']/.test(nasContent)) {
+    errors.push(`[备份规范] ${nasRel} 禁止使用 rsync --delete，请改用 --backup --backup-dir 保留旧版本`);
   }
 }
 
