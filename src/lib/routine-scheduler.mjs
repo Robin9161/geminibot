@@ -95,6 +95,22 @@ export function createRoutineScheduler({
 
   const inFlightBots = new Set();
   const routineRetryAfter = new Map();
+  let cachedClusterDailyUsage = null;
+  let clusterUsageLoaded = false;
+
+  async function refreshClusterDailyUsage() {
+    if (typeof getClusterDailyUsageFn !== "function") return null;
+    try {
+      const usage = await getClusterDailyUsageFn();
+      if (usage && typeof usage === "object") {
+        cachedClusterDailyUsage = usage;
+      }
+      clusterUsageLoaded = true;
+      return cachedClusterDailyUsage;
+    } catch {
+      return cachedClusterDailyUsage;
+    }
+  }
 
   async function triggerRoutine(bot, { auto = false } = {}) {
     if (!bot || !bot.id) return { ok: false, skipped: true, reason: "INVALID_BOT" };
@@ -115,7 +131,8 @@ export function createRoutineScheduler({
       };
     }
 
-    const clusterDailyUsage = typeof getClusterDailyUsageFn === "function" ? await getClusterDailyUsageFn().catch(() => null) : null;
+    const clusterDailyUsage =
+      typeof getClusterDailyUsageFn === "function" ? await refreshClusterDailyUsage() : null;
     const budgetSync = syncBudgetPauseState(storePre, {
       today: date,
       isBackground: Boolean(auto),
@@ -338,7 +355,18 @@ export function createRoutineScheduler({
     if (store?.studio?.vacationMode) return [];
     const nowMs = nowFn();
     const { date, hhmm } = getLocalNow(nowMs);
-    const budgetSync = syncBudgetPauseState(store, { today: date, isBackground: true });
+    if (typeof getClusterDailyUsageFn === "function" && !clusterUsageLoaded) {
+      refreshClusterDailyUsage().catch(() => {});
+      // 尚未载入跨设备预算汇总时，不擅自解除已有熔断，并先按当前状态谨慎判断
+      if (store?.studio?.modelRouting?.pausedByBudget) {
+        return [];
+      }
+    }
+    const budgetSync = syncBudgetPauseState(store, {
+      today: date,
+      isBackground: true,
+      clusterDailyUsage: cachedClusterDailyUsage,
+    });
     if (budgetSync.changed) {
       persistStore?.().catch(() => {});
     }
@@ -377,6 +405,7 @@ export function createRoutineScheduler({
     },
     triggerRoutine,
     tickAutoRoutines,
+    refreshClusterDailyUsage,
     getRetryAfter: (botId) => routineRetryAfter.get(botId) || 0,
   };
 }

@@ -39,6 +39,25 @@ const SYNC_ALLOWED_TOP = [
 const DEFAULT_LAZY_THRESHOLD_BYTES = 1024 * 1024;
 const TOMBSTONE_RETENTION_MS = 30 * 86_400_000;
 
+const workspaceSyncQueues = new Map();
+
+function withWorkspaceSyncLock(workspaceDir, fn) {
+  const rawKey = path.resolve(workspaceDir || ".");
+  const key = process.platform === "win32" ? rawKey.toLowerCase() : rawKey;
+  const prev = workspaceSyncQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => {
+      if (workspaceSyncQueues.get(key) === tail) workspaceSyncQueues.delete(key);
+    },
+    () => {
+      if (workspaceSyncQueues.get(key) === tail) workspaceSyncQueues.delete(key);
+    }
+  );
+  workspaceSyncQueues.set(key, tail);
+  return next;
+}
+
 export function getManifestV2Path(workspaceDir) {
   return path.join(workspaceDir, "state", ".nas-sync-manifest-v2.json");
 }
@@ -55,16 +74,71 @@ function getBaseStoreCachePath(workspaceDir) {
   return path.join(workspaceDir, "state", "sync-cache", "base-store.json");
 }
 
+function isMergeableJsonRelPath(relPath) {
+  return (
+    relPath === "state/store.json" ||
+    relPath === "state/persona-atlas.json" ||
+    relPath === "state/topics.json" ||
+    relPath === "state/artifacts.json" ||
+    (relPath.startsWith("state/timeline/") && relPath.endsWith(".json")) ||
+    (relPath.startsWith("state/canvas/") && relPath.endsWith(".json"))
+  );
+}
+
+function getBaseJsonCachePath(workspaceDir, relPath) {
+  const hash = crypto.createHash("sha1").update(String(relPath)).digest("hex").slice(0, 16);
+  return path.join(workspaceDir, "state", "sync-cache", "base", `${hash}.json`);
+}
+
+async function readBaseJsonCache(workspaceDir, relPath) {
+  if (!isMergeableJsonRelPath(relPath)) return null;
+  const p = getBaseJsonCachePath(workspaceDir, relPath);
+  const hit = await readJsonStrict(p, { fallback: () => null }).catch(() => null);
+  if (hit) return hit;
+  if (relPath === "state/store.json") {
+    return readJsonStrict(getBaseStoreCachePath(workspaceDir), { fallback: () => null }).catch(() => null);
+  }
+  return null;
+}
+
+async function writeBaseJsonCache(workspaceDir, relPath, textOrBuf) {
+  if (!isMergeableJsonRelPath(relPath)) return;
+  const text = Buffer.isBuffer(textOrBuf) ? textOrBuf.toString("utf-8") : String(textOrBuf);
+  const p = getBaseJsonCachePath(workspaceDir, relPath);
+  await atomicWriteText(p, text).catch(() => {});
+  if (relPath === "state/store.json") {
+    await atomicWriteText(getBaseStoreCachePath(workspaceDir), text).catch(() => {});
+  }
+}
+
+function shouldRefreshSearchIndexForRel(relPath) {
+  if (!relPath || relPath.startsWith("state/threads/") || relPath.startsWith("attachments/")) return false;
+  if (
+    relPath === "state/topics.json" ||
+    relPath === "state/artifacts.json" ||
+    relPath === "state/persona-atlas.json"
+  ) {
+    return true;
+  }
+  return !relPath.startsWith("state/") && isTextSyncRelPath(relPath);
+}
+
+function isAllowedSyncTopRel(relPath) {
+  return SYNC_ALLOWED_TOP.some((top) => relPath === top || relPath.startsWith(`${top}/`));
+}
+
 function resolveSafeWorkspaceRel(workspaceDir, relPath) {
   const norm = normalizeSyncRelPath(relPath);
   if (!norm || isWindowsUnsafeOrNoisePath(norm)) {
     throw new Error(`同步路径不合法或包含受限字符: ${relPath}`);
   }
   const wsAbs = path.resolve(workspaceDir);
+  const wsPrefix = wsAbs.endsWith(path.sep) ? wsAbs : wsAbs + path.sep;
   const abs = path.resolve(wsAbs, ...norm.split("/"));
   const cmpWs = process.platform === "win32" ? wsAbs.toLowerCase() : wsAbs;
+  const cmpPrefix = process.platform === "win32" ? wsPrefix.toLowerCase() : wsPrefix;
   const cmpAbs = process.platform === "win32" ? abs.toLowerCase() : abs;
-  if (cmpAbs !== cmpWs && !cmpAbs.startsWith(cmpWs + path.sep)) {
+  if (cmpAbs !== cmpWs && !cmpAbs.startsWith(cmpPrefix)) {
     throw new Error(`同步路径越界被拒绝: ${relPath}`);
   }
   return { normRel: norm, absPath: abs };
@@ -75,9 +149,34 @@ function isWithinRealRoot(candidateReal, rootReal) {
   if (process.platform === "win32") {
     const c = candidateReal.toLowerCase();
     const r = rootReal.toLowerCase();
-    return c === r || c.startsWith(r + path.sep);
+    const rPrefix = r.endsWith(path.sep) ? r : r + path.sep;
+    return c === r || c.startsWith(rPrefix);
   }
-  return candidateReal === rootReal || candidateReal.startsWith(rootReal + path.sep);
+  const rPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+  return candidateReal === rootReal || candidateReal.startsWith(rPrefix);
+}
+
+async function assertPathSafeInsideWorkspace(workspaceDir, absPath) {
+  const wsAbs = path.resolve(workspaceDir);
+  const wsReal = await fs.realpath(wsAbs).catch(() => wsAbs);
+  const rel = path.relative(wsAbs, absPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`同步路径越界被拒绝: ${absPath}`);
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = wsAbs;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    const st = await fs.lstat(cur).catch(() => null);
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new Error(`同步路径包含符号链接被拒绝: ${rel}`);
+    }
+    const real = await fs.realpath(cur).catch(() => null);
+    if (!isWithinRealRoot(real, wsReal)) {
+      throw new Error(`同步真实路径越界被拒绝: ${rel}`);
+    }
+  }
 }
 
 /**
@@ -149,6 +248,7 @@ function preparePulledPayload(relPath, buf) {
 
 async function writeNormalizedFile(workspaceDir, relPath, buf) {
   const { normRel, absPath } = resolveSafeWorkspaceRel(workspaceDir, relPath);
+  await assertPathSafeInsideWorkspace(workspaceDir, absPath);
   await withFileLock(absPath, async () => {
     await atomicWriteBuffer(absPath, buf);
   });
@@ -241,12 +341,18 @@ async function loadMergedTombstones(backend, workspaceDir, nowMs) {
   }
 
   const merged = {};
+  let hasExpiredRemote = false;
+  const overriddenCutoffs = new Map();
   for (const src of [remoteItems, localItems]) {
+    const isRemote = src === remoteItems;
     for (const [rawRel, rec] of Object.entries(src)) {
       const norm = normalizeSyncRelPath(rawRel);
       if (!norm || !rec) continue;
       const delAt = Number(rec.deletedAt || 0);
-      if (delAt > 0 && nowMs - delAt > TOMBSTONE_RETENTION_MS) continue;
+      if (delAt > 0 && nowMs - delAt > TOMBSTONE_RETENTION_MS) {
+        if (isRemote) hasExpiredRemote = true;
+        continue;
+      }
       const prev = merged[norm];
       if (!prev || delAt >= Number(prev.deletedAt || 0)) {
         merged[norm] = {
@@ -257,25 +363,49 @@ async function loadMergedTombstones(backend, workspaceDir, nowMs) {
     }
   }
 
-  return { merged, localItems, remoteEtag };
+  return { merged, localItems, remoteEtag, hasExpiredRemote, overriddenCutoffs };
 }
 
-async function syncMergedTombstonesBack(backend, workspaceDir, localItems, merged, remoteEtag) {
-  const dirty = Object.keys(localItems || {}).length > 0;
-  if (!dirty && remoteEtag) return;
-  const payload = Buffer.from(JSON.stringify({ version: 1, items: merged }, null, 2), "utf-8");
-  const putRes = await backend.putBuffer("sync/tombstones.json", payload, remoteEtag ? { ifMatch: remoteEtag } : {});
-  if (putRes.conflict) {
-    const latest = await backend.getBuffer("sync/tombstones.json");
+async function syncMergedTombstonesBack(backend, workspaceDir, tombInfo, nowMs = Date.now()) {
+  const dirty = Object.keys(tombInfo?.localItems || {}).length > 0;
+  const hasRemoved = (tombInfo?.overriddenCutoffs?.size || 0) > 0 || Boolean(tombInfo?.hasExpiredRemote);
+  if (!dirty && !hasRemoved && tombInfo?.remoteEtag) return;
+
+  let curEtag = tombInfo?.remoteEtag || "";
+  let bodyItems = tombInfo?.merged || {};
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const payload = Buffer.from(JSON.stringify({ version: 1, items: bodyItems }, null, 2), "utf-8");
+    const putRes = await backend.putBuffer(
+      "sync/tombstones.json",
+      payload,
+      curEtag ? { ifMatch: curEtag } : {}
+    );
+    if (!putRes.conflict) break;
+
+    const latest = await backend.getBuffer("sync/tombstones.json").catch(() => null);
+    curEtag = latest?.etag || "";
     let latestItems = {};
-    if (latest.ok && latest.buffer) {
+    if (latest?.ok && latest.buffer) {
       try {
         latestItems = JSON.parse(latest.buffer.toString("utf-8"))?.items || {};
       } catch {}
     }
-    const reMerged = { ...latestItems, ...merged };
-    await backend.putBuffer("sync/tombstones.json", Buffer.from(JSON.stringify({ version: 1, items: reMerged }, null, 2), "utf-8"));
+    const filteredLatest = {};
+    for (const [rawKey, rec] of Object.entries(latestItems)) {
+      const normKey = normalizeSyncRelPath(rawKey);
+      if (!normKey || !rec) continue;
+      const delAt = Number(rec.deletedAt || 0);
+      if (delAt > 0 && nowMs - delAt > TOMBSTONE_RETENTION_MS) continue;
+      if (tombInfo?.overriddenCutoffs?.has(normKey)) {
+        const cutoff = Number(tombInfo.overriddenCutoffs.get(normKey) || 0);
+        if (delAt <= cutoff) continue;
+      }
+      filteredLatest[normKey] = rec;
+    }
+    bodyItems = { ...filteredLatest, ...(tombInfo?.merged || {}) };
   }
+
   if (dirty) {
     const p = getPendingTombstonesPath(workspaceDir);
     await withFileLock(p, () => atomicWriteJson(p, { items: {} })).catch(() => {});
@@ -313,34 +443,37 @@ async function saveLazyAttachmentsIndex(workspaceDir, doc) {
  * 按需将 >阈值 的远端大附件从绿联 NAS 下载到本地工作区并更新懒加载索引。
  */
 export async function ensureAttachmentMaterialized({ workspaceDir, backend, relPath }) {
-  const norm = normalizeSyncRelPath(relPath);
-  if (!norm.startsWith("attachments/")) {
-    throw new Error(`仅支持对 attachments/ 路径按需拉取: ${relPath}`);
-  }
-  const { absPath } = resolveSafeWorkspaceRel(workspaceDir, norm);
-  if (fsSync.existsSync(absPath)) {
-    return { ok: true, alreadyLocal: true, relPath: norm, absPath };
-  }
-  const got = await backend.getBuffer(norm);
-  if (!got.ok || !got.buffer) {
-    return { ok: false, error: "REMOTE_ATTACHMENT_NOT_FOUND", message: `远端未找到附件：${norm}` };
-  }
-  await writeNormalizedFile(workspaceDir, norm, got.buffer);
+  return withWorkspaceSyncLock(workspaceDir, async () => {
+    const norm = normalizeSyncRelPath(relPath);
+    if (!norm.startsWith("attachments/")) {
+      throw new Error(`仅支持对 attachments/ 路径按需拉取: ${relPath}`);
+    }
+    const { absPath } = resolveSafeWorkspaceRel(workspaceDir, norm);
+    await assertPathSafeInsideWorkspace(workspaceDir, absPath);
+    if (fsSync.existsSync(absPath)) {
+      return { ok: true, alreadyLocal: true, relPath: norm, absPath };
+    }
+    const got = await backend.getBuffer(norm);
+    if (!got.ok || !got.buffer) {
+      return { ok: false, error: "REMOTE_ATTACHMENT_NOT_FOUND", message: `远端未找到附件：${norm}` };
+    }
+    await writeNormalizedFile(workspaceDir, norm, got.buffer);
 
-  const lazyIdx = await loadLazyAttachmentsIndex(workspaceDir);
-  if (lazyIdx.files?.[norm]) {
-    delete lazyIdx.files[norm];
-    await saveLazyAttachmentsIndex(workspaceDir, lazyIdx);
-  }
-  const manifest = await readManifestV2(workspaceDir);
-  manifest.files[norm] = {
-    localSha1: computeNormalizedSha1(got.buffer, norm),
-    remoteEtag: got.etag || "",
-    remoteSize: got.buffer.length,
-    syncedAt: Date.now(),
-  };
-  await writeManifestV2(workspaceDir, manifest);
-  return { ok: true, downloaded: true, relPath: norm, absPath, size: got.buffer.length };
+    const lazyIdx = await loadLazyAttachmentsIndex(workspaceDir);
+    if (lazyIdx.files?.[norm]) {
+      delete lazyIdx.files[norm];
+      await saveLazyAttachmentsIndex(workspaceDir, lazyIdx);
+    }
+    const manifest = await readManifestV2(workspaceDir);
+    manifest.files[norm] = {
+      localSha1: computeNormalizedSha1(got.buffer, norm),
+      remoteEtag: got.etag || "",
+      remoteSize: got.buffer.length,
+      syncedAt: Date.now(),
+    };
+    await writeManifestV2(workspaceDir, manifest);
+    return { ok: true, downloaded: true, relPath: norm, absPath, size: got.buffer.length };
+  });
 }
 
 /**
@@ -414,7 +547,6 @@ async function mergeAndPushTwoSided({
   relPath,
   localBuf,
   remoteEntry,
-  baseStoreObj,
   deviceName,
   nowFn,
   conflicts,
@@ -422,6 +554,7 @@ async function mergeAndPushTwoSided({
   const nowMs = nowFn();
   const cleanLocal = prepareUploadPayload(relPath, localBuf);
   const localSha = computeNormalizedSha1(cleanLocal, relPath);
+  const baseObj = await readBaseJsonCache(workspaceDir, relPath);
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const gotRemote = await backend.getBuffer(relPath);
@@ -477,7 +610,7 @@ async function mergeAndPushTwoSided({
       } catch {}
       if (lObj && rObj) {
         const res = mergeStructuredJsonByPath(relPath, lObj, rObj, {
-          baseObj: relPath === "state/store.json" ? baseStoreObj : null,
+          baseObj,
           nowMs,
         });
         if (res.mergeable && res.merged) {
@@ -485,10 +618,7 @@ async function mergeAndPushTwoSided({
           const putRes = await backend.putBuffer(relPath, mergedPayload, currentEtag ? { ifMatch: currentEtag } : {});
           if (putRes.conflict) continue;
           await writeNormalizedFile(workspaceDir, relPath, mergedPayload);
-          if (relPath === "state/store.json") {
-            const baseCacheP = getBaseStoreCachePath(workspaceDir);
-            await atomicWriteText(baseCacheP, mergedPayload.toString("utf-8")).catch(() => {});
-          }
+          await writeBaseJsonCache(workspaceDir, relPath, mergedPayload);
           return {
             action: "merged",
             localChangedDisk: true,
@@ -534,233 +664,160 @@ export async function runBidirectionalSync({
   nowFn = Date.now,
 } = {}) {
   if (!backend) throw new Error("缺少 NAS 同步后端实例");
-  const nowMs = nowFn();
-  const { date: todayDate, hhmm } = getLocalNow(nowMs);
-  const dev = deviceIdentity || (await loadOrCreateDeviceIdentity());
-  const excludeThreads = Boolean(localDeviceState?.syncState?.excludeThreads);
-  const lazyThreshold = Number(localDeviceState?.syncState?.lazyAttachmentThresholdBytes || DEFAULT_LAZY_THRESHOLD_BYTES);
+  return withWorkspaceSyncLock(workspaceDir, async () => {
+    const nowMs = nowFn();
+    const { date: todayDate, hhmm } = getLocalNow(nowMs);
+    const dev = deviceIdentity || (await loadOrCreateDeviceIdentity());
+    const excludeThreads = Boolean(localDeviceState?.syncState?.excludeThreads);
+    const lazyThreshold = Number(localDeviceState?.syncState?.lazyAttachmentThresholdBytes || DEFAULT_LAZY_THRESHOLD_BYTES);
 
-  const clusterCheck = await loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJoinCluster, nowFn });
-  if (!clusterCheck.ok) {
-    return clusterCheck;
-  }
+    const clusterCheck = await loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJoinCluster, nowFn });
+    if (!clusterCheck.ok) {
+      return clusterCheck;
+    }
 
-  const [manifest, tombInfo, localFiles, remoteList, lazyIdx, baseStoreObj] = await Promise.all([
-    readManifestV2(workspaceDir),
-    loadMergedTombstones(backend, workspaceDir, nowMs),
-    collectBidirectionalLocalFiles(workspaceDir, { excludeThreads }),
-    backend.listTree("", { excludePrefixes: [".versions/", ".snapshots/", "sync/"] }),
-    loadLazyAttachmentsIndex(workspaceDir),
-    readJsonStrict(getBaseStoreCachePath(workspaceDir), { fallback: () => null }).catch(() => null),
-  ]);
+    const [manifest, tombInfo, localFiles, remoteList, lazyIdx] = await Promise.all([
+      readManifestV2(workspaceDir),
+      loadMergedTombstones(backend, workspaceDir, nowMs),
+      collectBidirectionalLocalFiles(workspaceDir, { excludeThreads }),
+      backend.listTree("", { excludePrefixes: [".versions/", ".snapshots/", "sync/"] }),
+      loadLazyAttachmentsIndex(workspaceDir),
+    ]);
 
-  manifest.clusterId = clusterCheck.clusterId;
-  const remoteMap = new Map();
-  for (const r of remoteList) {
-    const norm = normalizeSyncRelPath(r.relPath);
-    if (!norm || isWindowsUnsafeOrNoisePath(norm) || isConflictRelPath(norm)) continue;
-    if (shouldSkipSyncPath(norm, path.posix.basename(norm), { excludeThreads })) continue;
-    remoteMap.set(norm, { ...r, relPath: norm });
-  }
+    manifest.clusterId = clusterCheck.clusterId;
+    const remoteMap = new Map();
+    for (const r of remoteList) {
+      const norm = normalizeSyncRelPath(r.relPath);
+      if (!norm || isWindowsUnsafeOrNoisePath(norm) || isConflictRelPath(norm)) continue;
+      if (!isAllowedSyncTopRel(norm)) continue;
+      if (shouldSkipSyncPath(norm, path.posix.basename(norm), { excludeThreads })) continue;
+      remoteMap.set(norm, { ...r, relPath: norm });
+    }
 
-  const allPaths = new Set([...localFiles.keys(), ...remoteMap.keys(), ...Object.keys(manifest.files || {})]);
-  const orderedPaths = [...allPaths].sort((a, b) => {
-    const aAtt = a.startsWith("attachments/") ? 1 : 0;
-    const bAtt = b.startsWith("attachments/") ? 1 : 0;
-    if (aAtt !== bAtt) return aAtt - bAtt; // 文本与状态文件（Stage 1）严格先于附件（Stage 2）
-    return a.localeCompare(b);
-  });
+    const allPaths = new Set([...localFiles.keys(), ...remoteMap.keys(), ...Object.keys(manifest.files || {})]);
+    const orderedPaths = [...allPaths].sort((a, b) => {
+      const aAtt = a.startsWith("attachments/") ? 1 : 0;
+      const bAtt = b.startsWith("attachments/") ? 1 : 0;
+      if (aAtt !== bAtt) return aAtt - bAtt; // 文本与状态文件（Stage 1）严格先于附件（Stage 2）
+      return a.localeCompare(b);
+    });
 
-  let pulled = 0;
-  let pushed = 0;
-  let merged = 0;
-  let deleted = 0;
-  let localTouched = false;
-  let localNonThreadMarkdownTouched = false;
-  const conflicts = [];
-  const nextLazyFiles = { ...(lazyIdx.files || {}) };
+    let pulled = 0;
+    let pushed = 0;
+    let merged = 0;
+    let deleted = 0;
+    let localTouched = false;
+    let localNonThreadMarkdownTouched = false;
+    const conflicts = [];
+    const nextLazyFiles = { ...(lazyIdx.files || {}) };
 
-  for (const relPath of orderedPaths) {
-    const localMeta = localFiles.get(relPath) || null;
-    const remoteMeta = remoteMap.get(relPath) || null;
-    const baseEntry = manifest.files[relPath] || null;
-    const tomb = tombInfo.merged[relPath] || null;
+    for (const relPath of orderedPaths) {
+      const localMeta = localFiles.get(relPath) || null;
+      const remoteMeta = remoteMap.get(relPath) || null;
+      const baseEntry = manifest.files[relPath] || null;
+      const tomb = tombInfo.merged[relPath] || null;
 
-    // 显式软删除墓碑裁决
-    if (tomb) {
-      const remoteNewer = Boolean(remoteMeta && remoteMeta.lastModifiedMs > tomb.deletedAt + 2000 && (!baseEntry || remoteMeta.etag !== baseEntry.remoteEtag));
-      let localNewer = false;
-      if (localMeta) {
-        const lBuf = await fs.readFile(localMeta.absPath);
-        const lSha = computeNormalizedSha1(prepareUploadPayload(relPath, lBuf), relPath);
-        localNewer = Boolean(baseEntry ? lSha !== baseEntry.localSha1 : localMeta.mtimeMs > tomb.deletedAt + 2000);
+      // 显式软删除墓碑裁决
+      if (tomb) {
+        const remoteNewer = Boolean(remoteMeta && remoteMeta.lastModifiedMs > tomb.deletedAt + 2000 && (!baseEntry || remoteMeta.etag !== baseEntry.remoteEtag));
+        let localNewer = false;
+        if (localMeta) {
+          const lBuf = await fs.readFile(localMeta.absPath);
+          const lSha = computeNormalizedSha1(prepareUploadPayload(relPath, lBuf), relPath);
+          localNewer = Boolean(baseEntry ? lSha !== baseEntry.localSha1 : localMeta.mtimeMs > tomb.deletedAt + 2000);
+        }
+
+        if (!remoteNewer && !localNewer) {
+          if (remoteMeta) {
+            await backend.moveToVersionBackup(relPath, todayDate);
+            deleted++;
+          }
+          if (localMeta && fsSync.existsSync(localMeta.absPath)) {
+            await fs.unlink(localMeta.absPath).catch(() => {});
+            localTouched = true;
+            if (shouldRefreshSearchIndexForRel(relPath)) localNonThreadMarkdownTouched = true;
+          }
+          delete manifest.files[relPath];
+          delete nextLazyFiles[relPath];
+          continue;
+        }
+        // 若删除后又有更新编辑，记录截止时间并移除墓碑，确保回写同步防止次轮复删
+        tombInfo.overriddenCutoffs.set(relPath, Number(tomb.deletedAt || 0));
+        delete tombInfo.merged[relPath];
       }
 
-      if (!remoteNewer && !localNewer) {
-        if (remoteMeta) {
-          await backend.moveToVersionBackup(relPath, todayDate);
-          deleted++;
-        }
-        if (localMeta && fsSync.existsSync(localMeta.absPath)) {
-          await fs.unlink(localMeta.absPath).catch(() => {});
-          localTouched = true;
-          if (!relPath.startsWith("state/")) localNonThreadMarkdownTouched = true;
-        }
+      // 仅 manifest 中残留、双端都已消失
+      if (!localMeta && !remoteMeta) {
         delete manifest.files[relPath];
         delete nextLazyFiles[relPath];
         continue;
       }
-      // 若删除后又有更新编辑，删除墓碑使新版本生效
-      delete tombInfo.merged[relPath];
-    }
 
-    // 仅 manifest 中残留、双端都已消失
-    if (!localMeta && !remoteMeta) {
-      delete manifest.files[relPath];
-      delete nextLazyFiles[relPath];
-      continue;
-    }
-
-    // Case 1: 仅远端存在
-    if (!localMeta && remoteMeta) {
-      if (relPath.startsWith("attachments/") && remoteMeta.size > lazyThreshold) {
-        nextLazyFiles[relPath] = {
-          relPath,
-          size: remoteMeta.size,
-          etag: remoteMeta.etag || "",
-          lastModifiedMs: remoteMeta.lastModifiedMs || 0,
-        };
-        continue;
-      }
-      const got = await backend.getBuffer(relPath);
-      if (!got.ok || !got.buffer) continue;
-      const cleanBuf = preparePulledPayload(relPath, got.buffer);
-      await writeNormalizedFile(workspaceDir, relPath, cleanBuf);
-      if (relPath === "state/store.json") {
-        await atomicWriteText(getBaseStoreCachePath(workspaceDir), cleanBuf.toString("utf-8")).catch(() => {});
-      }
-      manifest.files[relPath] = {
-        localSha1: computeNormalizedSha1(cleanBuf, relPath),
-        remoteEtag: got.etag || remoteMeta.etag || "",
-        remoteSize: cleanBuf.length,
-        syncedAt: nowMs,
-      };
-      delete nextLazyFiles[relPath];
-      pulled++;
-      localTouched = true;
-      if (!relPath.startsWith("state/threads/") && isTextSyncRelPath(relPath) && !relPath.startsWith("state/")) {
-        localNonThreadMarkdownTouched = true;
-      }
-      continue;
-    }
-
-    // 读取本地文件内容并规范化 Hash
-    const rawLocalBuf = await fs.readFile(localMeta.absPath);
-    const cleanLocalBuf = prepareUploadPayload(relPath, rawLocalBuf);
-    const localSha = computeNormalizedSha1(cleanLocalBuf, relPath);
-
-    // Case 2: 仅本地存在（新文件上传，使用 If-None-Match: "*" 防止并发覆盖先上传者的文件）
-    if (localMeta && !remoteMeta) {
-      const putRes = await backend.putBuffer(relPath, cleanLocalBuf, { ifNoneMatch: "*" });
-      if (putRes.conflict) {
-        const res = await mergeAndPushTwoSided({
-          workspaceDir,
-          backend,
-          relPath,
-          localBuf: rawLocalBuf,
-          remoteEntry: null,
-          baseStoreObj,
-          deviceName: dev.name,
-          nowFn,
-          conflicts,
-        });
-        manifest.files[relPath] = {
-          localSha1: res.localSha,
-          remoteEtag: res.remoteEtag,
-          remoteSize: res.remoteSize,
-          syncedAt: nowMs,
-        };
-        if (res.action === "merged") merged++;
-        else if (res.action === "pushed") pushed++;
-        if (res.localChangedDisk) {
-          localTouched = true;
-          if (!relPath.startsWith("state/")) localNonThreadMarkdownTouched = true;
+      // Case 1: 仅远端存在
+      if (!localMeta && remoteMeta) {
+        if (relPath.startsWith("attachments/") && remoteMeta.size > lazyThreshold) {
+          nextLazyFiles[relPath] = {
+            relPath,
+            size: remoteMeta.size,
+            etag: remoteMeta.etag || "",
+            lastModifiedMs: remoteMeta.lastModifiedMs || 0,
+          };
+          continue;
         }
-        continue;
-      }
-      if (relPath === "state/store.json") {
-        await atomicWriteText(getBaseStoreCachePath(workspaceDir), cleanLocalBuf.toString("utf-8")).catch(() => {});
-      }
-      manifest.files[relPath] = {
-        localSha1: localSha,
-        remoteEtag: putRes.etag || "",
-        remoteSize: cleanLocalBuf.length,
-        syncedAt: nowMs,
-      };
-      pushed++;
-      continue;
-    }
-
-    // Case 3: 双端均存在 -> 3-way 判断变更侧
-    const localChanged = !baseEntry || baseEntry.localSha1 !== localSha;
-    const remoteChanged =
-      !baseEntry ||
-      (remoteMeta.etag && baseEntry.remoteEtag
-        ? remoteMeta.etag !== baseEntry.remoteEtag
-        : remoteMeta.size !== baseEntry.remoteSize);
-
-    if (!localChanged && !remoteChanged) {
-      continue;
-    }
-
-    if (!localChanged && remoteChanged) {
-      if (relPath.startsWith("attachments/") && remoteMeta.size > lazyThreshold) {
-        nextLazyFiles[relPath] = {
-          relPath,
-          size: remoteMeta.size,
-          etag: remoteMeta.etag || "",
-          lastModifiedMs: remoteMeta.lastModifiedMs || 0,
-        };
-        continue;
-      }
-      const got = await backend.getBuffer(relPath);
-      if (!got.ok || !got.buffer) continue;
-      const cleanRemote = preparePulledPayload(relPath, got.buffer);
-      const remoteSha = computeNormalizedSha1(cleanRemote, relPath);
-      if (remoteSha === localSha) {
+        const got = await backend.getBuffer(relPath);
+        if (!got.ok || !got.buffer) continue;
+        const cleanBuf = preparePulledPayload(relPath, got.buffer);
+        await writeNormalizedFile(workspaceDir, relPath, cleanBuf);
+        await writeBaseJsonCache(workspaceDir, relPath, cleanBuf);
         manifest.files[relPath] = {
-          localSha1: localSha,
+          localSha1: computeNormalizedSha1(cleanBuf, relPath),
           remoteEtag: got.etag || remoteMeta.etag || "",
-          remoteSize: cleanRemote.length,
+          remoteSize: cleanBuf.length,
           syncedAt: nowMs,
         };
+        delete nextLazyFiles[relPath];
+        pulled++;
+        localTouched = true;
+        if (shouldRefreshSearchIndexForRel(relPath)) {
+          localNonThreadMarkdownTouched = true;
+        }
         continue;
       }
-      await writeNormalizedFile(workspaceDir, relPath, cleanRemote);
-      if (relPath === "state/store.json") {
-        await atomicWriteText(getBaseStoreCachePath(workspaceDir), cleanRemote.toString("utf-8")).catch(() => {});
-      }
-      manifest.files[relPath] = {
-        localSha1: remoteSha,
-        remoteEtag: got.etag || remoteMeta.etag || "",
-        remoteSize: cleanRemote.length,
-        syncedAt: nowMs,
-      };
-      delete nextLazyFiles[relPath];
-      pulled++;
-      localTouched = true;
-      if (!relPath.startsWith("state/threads/") && !relPath.startsWith("state/")) {
-        localNonThreadMarkdownTouched = true;
-      }
-      continue;
-    }
 
-    if (localChanged && !remoteChanged) {
-      const putRes = await backend.putBuffer(relPath, cleanLocalBuf, baseEntry?.remoteEtag ? { ifMatch: baseEntry.remoteEtag } : {});
-      if (!putRes.conflict) {
-        if (relPath === "state/store.json") {
-          await atomicWriteText(getBaseStoreCachePath(workspaceDir), cleanLocalBuf.toString("utf-8")).catch(() => {});
+      // 读取本地文件内容并规范化 Hash
+      const rawLocalBuf = await fs.readFile(localMeta.absPath);
+      const cleanLocalBuf = prepareUploadPayload(relPath, rawLocalBuf);
+      const localSha = computeNormalizedSha1(cleanLocalBuf, relPath);
+
+      // Case 2: 仅本地存在（新文件上传，使用 If-None-Match: "*" 防止并发覆盖先上传者的文件）
+      if (localMeta && !remoteMeta) {
+        const putRes = await backend.putBuffer(relPath, cleanLocalBuf, { ifNoneMatch: "*" });
+        if (putRes.conflict) {
+          const res = await mergeAndPushTwoSided({
+            workspaceDir,
+            backend,
+            relPath,
+            localBuf: rawLocalBuf,
+            remoteEntry: null,
+            deviceName: dev.name,
+            nowFn,
+            conflicts,
+          });
+          manifest.files[relPath] = {
+            localSha1: res.localSha,
+            remoteEtag: res.remoteEtag,
+            remoteSize: res.remoteSize,
+            syncedAt: nowMs,
+          };
+          if (res.action === "merged") merged++;
+          else if (res.action === "pushed") pushed++;
+          if (res.localChangedDisk) {
+            localTouched = true;
+            if (shouldRefreshSearchIndexForRel(relPath)) localNonThreadMarkdownTouched = true;
+          }
+          continue;
         }
+        await writeBaseJsonCache(workspaceDir, relPath, cleanLocalBuf);
         manifest.files[relPath] = {
           localSha1: localSha,
           remoteEtag: putRes.etag || "",
@@ -770,80 +827,147 @@ export async function runBidirectionalSync({
         pushed++;
         continue;
       }
-      // 遇 412 竞态冲突，立即转入双侧合并流程
+
+      // Case 3: 双端均存在 -> 3-way 判断变更侧
+      const localChanged = !baseEntry || baseEntry.localSha1 !== localSha;
+      const remoteChanged =
+        !baseEntry ||
+        (remoteMeta.etag && baseEntry.remoteEtag
+          ? remoteMeta.etag !== baseEntry.remoteEtag
+          : remoteMeta.size !== baseEntry.remoteSize);
+
+      if (!localChanged && !remoteChanged) {
+        continue;
+      }
+
+      if (!localChanged && remoteChanged) {
+        if (relPath.startsWith("attachments/") && remoteMeta.size > lazyThreshold) {
+          nextLazyFiles[relPath] = {
+            relPath,
+            size: remoteMeta.size,
+            etag: remoteMeta.etag || "",
+            lastModifiedMs: remoteMeta.lastModifiedMs || 0,
+          };
+          continue;
+        }
+        const got = await backend.getBuffer(relPath);
+        if (!got.ok || !got.buffer) continue;
+        const cleanRemote = preparePulledPayload(relPath, got.buffer);
+        const remoteSha = computeNormalizedSha1(cleanRemote, relPath);
+        if (remoteSha === localSha) {
+          await writeBaseJsonCache(workspaceDir, relPath, cleanRemote);
+          manifest.files[relPath] = {
+            localSha1: localSha,
+            remoteEtag: got.etag || remoteMeta.etag || "",
+            remoteSize: cleanRemote.length,
+            syncedAt: nowMs,
+          };
+          continue;
+        }
+        await writeNormalizedFile(workspaceDir, relPath, cleanRemote);
+        await writeBaseJsonCache(workspaceDir, relPath, cleanRemote);
+        manifest.files[relPath] = {
+          localSha1: remoteSha,
+          remoteEtag: got.etag || remoteMeta.etag || "",
+          remoteSize: cleanRemote.length,
+          syncedAt: nowMs,
+        };
+        delete nextLazyFiles[relPath];
+        pulled++;
+        localTouched = true;
+        if (shouldRefreshSearchIndexForRel(relPath)) {
+          localNonThreadMarkdownTouched = true;
+        }
+        continue;
+      }
+
+      if (localChanged && !remoteChanged) {
+        const putRes = await backend.putBuffer(relPath, cleanLocalBuf, baseEntry?.remoteEtag ? { ifMatch: baseEntry.remoteEtag } : {});
+        if (!putRes.conflict) {
+          await writeBaseJsonCache(workspaceDir, relPath, cleanLocalBuf);
+          manifest.files[relPath] = {
+            localSha1: localSha,
+            remoteEtag: putRes.etag || "",
+            remoteSize: cleanLocalBuf.length,
+            syncedAt: nowMs,
+          };
+          pushed++;
+          continue;
+        }
+        // 遇 412 竞态冲突，立即转入双侧合并流程
+      }
+
+      // 双侧均变更（或遇 412 冲突）
+      const res = await mergeAndPushTwoSided({
+        workspaceDir,
+        backend,
+        relPath,
+        localBuf: rawLocalBuf,
+        remoteEntry: remoteMeta,
+        deviceName: dev.name,
+        nowFn,
+        conflicts,
+      });
+      manifest.files[relPath] = {
+        localSha1: res.localSha,
+        remoteEtag: res.remoteEtag,
+        remoteSize: res.remoteSize,
+        syncedAt: nowMs,
+      };
+      if (res.action === "merged") merged++;
+      else if (res.action === "pushed") pushed++;
+      if (res.localChangedDisk) {
+        localTouched = true;
+        if (shouldRefreshSearchIndexForRel(relPath)) localNonThreadMarkdownTouched = true;
+      }
     }
 
-    // 双侧均变更（或遇 412 冲突）
-    const res = await mergeAndPushTwoSided({
-      workspaceDir,
-      backend,
-      relPath,
-      localBuf: rawLocalBuf,
-      remoteEntry: remoteMeta,
-      baseStoreObj,
-      deviceName: dev.name,
-      nowFn,
+    await syncMergedTombstonesBack(backend, workspaceDir, tombInfo, nowMs);
+    await Promise.all([
+      writeManifestV2(workspaceDir, manifest),
+      saveLazyAttachmentsIndex(workspaceDir, { files: nextLazyFiles }),
+    ]);
+
+    if (localTouched && storeMgr?.reloadAfterSync) {
+      await storeMgr.reloadAfterSync({ reloadThreads: true });
+    }
+    if (localNonThreadMarkdownTouched) {
+      await syncWorkspaceIndex({ workspaceDir }).catch((err) => {
+        log.warn("双向同步后刷新 FTS5 索引失败", { error: err?.message });
+      });
+    }
+
+    const syncedAt = `${todayDate} ${hhmm}`;
+    const lazyCount = Object.keys(nextLazyFiles).length;
+    const totalChanges = pulled + pushed + merged + deleted;
+    const summaryParts = [];
+    if (pulled) summaryParts.push(`拉取 ${pulled}`);
+    if (pushed) summaryParts.push(`上传 ${pushed}`);
+    if (merged) summaryParts.push(`无损合并 ${merged}`);
+    if (deleted) summaryParts.push(`同步删除 ${deleted}`);
+    if (conflicts.length) summaryParts.push(`冲突副本 ${conflicts.length}`);
+    if (lazyCount) summaryParts.push(`大附件按需(${lazyCount})`);
+
+    return {
+      ok: true,
+      mode: backend.kind,
+      syncMode: "bidirectional",
+      clusterId: clusterCheck.clusterId,
+      pulled,
+      pushed,
+      merged,
+      deleted,
+      filesSynced: totalChanges,
       conflicts,
-    });
-    manifest.files[relPath] = {
-      localSha1: res.localSha,
-      remoteEtag: res.remoteEtag,
-      remoteSize: res.remoteSize,
-      syncedAt: nowMs,
+      lazyAttachmentsCount: lazyCount,
+      lazyAttachments: Object.values(nextLazyFiles),
+      syncedAt,
+      message:
+        summaryParts.length > 0
+          ? `双向同步完成：${summaryParts.join(" · ")}`
+          : `多设备已与绿联 NAS 完全一致（无需传输${lazyCount ? ` · ${lazyCount} 个大附件按需加载` : ""}）`,
     };
-    if (res.action === "merged") merged++;
-    else if (res.action === "pushed") pushed++;
-    if (res.localChangedDisk) {
-      localTouched = true;
-      if (!relPath.startsWith("state/")) localNonThreadMarkdownTouched = true;
-    }
-  }
-
-  await syncMergedTombstonesBack(backend, workspaceDir, tombInfo.localItems, tombInfo.merged, tombInfo.remoteEtag);
-  await Promise.all([
-    writeManifestV2(workspaceDir, manifest),
-    saveLazyAttachmentsIndex(workspaceDir, { files: nextLazyFiles }),
-  ]);
-
-  if (localTouched && storeMgr?.reloadAfterSync) {
-    await storeMgr.reloadAfterSync({ reloadThreads: true });
-  }
-  if (localNonThreadMarkdownTouched) {
-    await syncWorkspaceIndex({ workspaceDir }).catch((err) => {
-      log.warn("双向同步后刷新 FTS5 索引失败", { error: err?.message });
-    });
-  }
-
-  const syncedAt = `${todayDate} ${hhmm}`;
-  const lazyCount = Object.keys(nextLazyFiles).length;
-  const totalChanges = pulled + pushed + merged + deleted;
-  const summaryParts = [];
-  if (pulled) summaryParts.push(`拉取 ${pulled}`);
-  if (pushed) summaryParts.push(`上传 ${pushed}`);
-  if (merged) summaryParts.push(`无损合并 ${merged}`);
-  if (deleted) summaryParts.push(`同步删除 ${deleted}`);
-  if (conflicts.length) summaryParts.push(`冲突副本 ${conflicts.length}`);
-  if (lazyCount) summaryParts.push(`大附件按需(${lazyCount})`);
-
-  return {
-    ok: true,
-    mode: backend.kind,
-    syncMode: "bidirectional",
-    clusterId: clusterCheck.clusterId,
-    pulled,
-    pushed,
-    merged,
-    deleted,
-    filesSynced: totalChanges,
-    conflicts,
-    lazyAttachmentsCount: lazyCount,
-    lazyAttachments: Object.values(nextLazyFiles),
-    syncedAt,
-    message:
-      summaryParts.length > 0
-        ? `双向同步完成：${summaryParts.join(" · ")}`
-        : `多设备已与绿联 NAS 完全一致（无需传输${lazyCount ? ` · ${lazyCount} 个大附件按需加载` : ""}）`,
-  };
+  });
 }
 
 /**
@@ -854,77 +978,96 @@ export async function pushDirtyFiles({
   backend,
   relPaths = [],
   deviceIdentity = null,
+  localDeviceState = null,
   storeMgr = null,
+  forceJoinCluster = false,
   nowFn = Date.now,
 } = {}) {
   const uniquePaths = [...new Set((Array.isArray(relPaths) ? relPaths : []).map(normalizeSyncRelPath).filter(Boolean))];
   if (!uniquePaths.length) return { ok: true, pushed: 0, merged: 0, conflicts: [] };
+  if (!backend) throw new Error("缺少 NAS 同步后端实例");
 
-  const dev = deviceIdentity || (await loadOrCreateDeviceIdentity());
-  const [manifest, baseStoreObj] = await Promise.all([
-    readManifestV2(workspaceDir),
-    readJsonStrict(getBaseStoreCachePath(workspaceDir), { fallback: () => null }).catch(() => null),
-  ]);
-  const nowMs = nowFn();
-  let pushed = 0;
-  let merged = 0;
-  let localTouched = false;
-  const conflicts = [];
-
-  for (const relPath of uniquePaths) {
-    if (isWindowsUnsafeOrNoisePath(relPath) || isConflictRelPath(relPath)) continue;
-    const { absPath } = resolveSafeWorkspaceRel(workspaceDir, relPath);
-    if (!fsSync.existsSync(absPath)) continue;
-    const rawBuf = await fs.readFile(absPath);
-    const cleanBuf = prepareUploadPayload(relPath, rawBuf);
-    const localSha = computeNormalizedSha1(cleanBuf, relPath);
-    const baseEntry = manifest.files[relPath] || null;
-    if (baseEntry && baseEntry.localSha1 === localSha) continue;
-
-    const putRes = await backend.putBuffer(
-      relPath,
-      cleanBuf,
-      baseEntry?.remoteEtag ? { ifMatch: baseEntry.remoteEtag } : { ifNoneMatch: "*" }
-    );
-    if (!putRes.conflict) {
-      if (relPath === "state/store.json") {
-        await atomicWriteText(getBaseStoreCachePath(workspaceDir), cleanBuf.toString("utf-8")).catch(() => {});
-      }
-      manifest.files[relPath] = {
-        localSha1: localSha,
-        remoteEtag: putRes.etag || "",
-        remoteSize: cleanBuf.length,
-        syncedAt: nowMs,
-      };
-      pushed++;
-      continue;
+  return withWorkspaceSyncLock(workspaceDir, async () => {
+    const clusterCheck = await loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJoinCluster, nowFn });
+    if (!clusterCheck.ok) {
+      return clusterCheck;
     }
 
-    const res = await mergeAndPushTwoSided({
-      workspaceDir,
-      backend,
-      relPath,
-      localBuf: rawBuf,
-      remoteEntry: null,
-      baseStoreObj,
-      deviceName: dev.name,
-      nowFn,
-      conflicts,
-    });
-    manifest.files[relPath] = {
-      localSha1: res.localSha,
-      remoteEtag: res.remoteEtag,
-      remoteSize: res.remoteSize,
-      syncedAt: nowMs,
-    };
-    if (res.action === "merged") merged++;
-    else if (res.action === "pushed") pushed++;
-    if (res.localChangedDisk) localTouched = true;
-  }
+    const excludeThreads = Boolean(localDeviceState?.syncState?.excludeThreads);
+    const dev = deviceIdentity || (await loadOrCreateDeviceIdentity());
+    const manifest = await readManifestV2(workspaceDir);
+    manifest.clusterId = clusterCheck.clusterId;
+    const nowMs = nowFn();
+    let pushed = 0;
+    let merged = 0;
+    let localTouched = false;
+    let localSearchIndexTouched = false;
+    const conflicts = [];
 
-  await writeManifestV2(workspaceDir, manifest);
-  if (localTouched && storeMgr?.reloadAfterSync) {
-    await storeMgr.reloadAfterSync({ reloadThreads: true });
-  }
-  return { ok: true, pushed, merged, conflicts };
+    for (const relPath of uniquePaths) {
+      if (isWindowsUnsafeOrNoisePath(relPath) || isConflictRelPath(relPath)) continue;
+      if (!isAllowedSyncTopRel(relPath)) continue;
+      if (shouldSkipSyncPath(relPath, path.posix.basename(relPath), { excludeThreads })) continue;
+      const { absPath } = resolveSafeWorkspaceRel(workspaceDir, relPath);
+      await assertPathSafeInsideWorkspace(workspaceDir, absPath);
+      const lst = await fs.lstat(absPath).catch(() => null);
+      if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
+      const rawBuf = await fs.readFile(absPath);
+      const cleanBuf = prepareUploadPayload(relPath, rawBuf);
+      const localSha = computeNormalizedSha1(cleanBuf, relPath);
+      const baseEntry = manifest.files[relPath] || null;
+      if (baseEntry && baseEntry.localSha1 === localSha) continue;
+
+      const putRes = await backend.putBuffer(
+        relPath,
+        cleanBuf,
+        baseEntry?.remoteEtag ? { ifMatch: baseEntry.remoteEtag } : { ifNoneMatch: "*" }
+      );
+      if (!putRes.conflict) {
+        await writeBaseJsonCache(workspaceDir, relPath, cleanBuf);
+        manifest.files[relPath] = {
+          localSha1: localSha,
+          remoteEtag: putRes.etag || "",
+          remoteSize: cleanBuf.length,
+          syncedAt: nowMs,
+        };
+        pushed++;
+        continue;
+      }
+
+      const res = await mergeAndPushTwoSided({
+        workspaceDir,
+        backend,
+        relPath,
+        localBuf: rawBuf,
+        remoteEntry: null,
+        deviceName: dev.name,
+        nowFn,
+        conflicts,
+      });
+      manifest.files[relPath] = {
+        localSha1: res.localSha,
+        remoteEtag: res.remoteEtag,
+        remoteSize: res.remoteSize,
+        syncedAt: nowMs,
+      };
+      if (res.action === "merged") merged++;
+      else if (res.action === "pushed") pushed++;
+      if (res.localChangedDisk) {
+        localTouched = true;
+        if (shouldRefreshSearchIndexForRel(relPath)) localSearchIndexTouched = true;
+      }
+    }
+
+    await writeManifestV2(workspaceDir, manifest);
+    if (localTouched && storeMgr?.reloadAfterSync) {
+      await storeMgr.reloadAfterSync({ reloadThreads: true });
+    }
+    if (localSearchIndexTouched) {
+      await syncWorkspaceIndex({ workspaceDir }).catch((err) => {
+        log.warn("脏推送合并后刷新 FTS5 索引失败", { error: err?.message });
+      });
+    }
+    return { ok: true, pushed, merged, conflicts };
+  });
 }

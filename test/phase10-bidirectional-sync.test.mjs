@@ -21,6 +21,7 @@ import {
 import {
   computeNormalizedSha1,
   isWindowsUnsafeOrNoisePath,
+  mergeStructuredJsonByPath,
   mergeThreadJsonl,
   normalizeSyncRelPath,
 } from "../src/lib/sync-merge.mjs";
@@ -457,6 +458,178 @@ describe("Phase 10B · 绿联 NAS 异构双向无损同步（MountDir ↔ WebDAV
       closeIndexDb(wsB);
       await srv.close();
       await fs.rm(nasDir, { recursive: true, force: true });
+      await fs.rm(wsB, { recursive: true, force: true });
+      await wsA.cleanup();
+    }
+  });
+
+  it("4. 墓碑被更新编辑推翻后次轮同步不复删、结构化 JSON 3-way 合并与根目录末尾分隔符兼容", async () => {
+    const nasRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gb-p10-tomb-"));
+    const wsA = await createTmpWorkspace();
+    const wsB = await fs.mkdtemp(path.join(os.tmpdir(), "gb-p10-tomb-b-"));
+    try {
+      const mgrA = createStoreManager();
+      await mgrA.loadStore();
+      const devA = await loadOrCreateDeviceIdentity();
+      // 显式传入带末尾分隔符的挂载路径，模拟 Windows Z:\ 驱动器根目录语义
+      const beA = createMountDirBackend(nasRoot + path.sep);
+      const beB = createMountDirBackend(nasRoot);
+      const devB = { deviceId: "dev-mac-b", name: "MacB", aliases: [] };
+
+      let now = 1_796_600_000_000;
+      await fs.mkdir(path.join(wsA.dir, "diaries", "entries"), { recursive: true });
+      await fs.writeFile(path.join(wsA.dir, "diaries", "entries", "reborn.md"), "initial\n", "utf-8");
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA, nowFn: () => now });
+      await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB, nowFn: () => now + 100 });
+
+      // A 端先删除并推送墓碑到 NAS
+      now += 5000;
+      await recordSoftDelete({ workspaceDir: wsA.dir, relPath: "diaries/entries/reborn.md", deviceId: devA.deviceId });
+      await fs.unlink(path.join(wsA.dir, "diaries", "entries", "reborn.md"));
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA, nowFn: () => now });
+
+      // B 端在删除之后写出更新的新版本（> deletedAt + 2000）
+      now += 10_000;
+      await fs.writeFile(path.join(wsB, "diaries", "entries", "reborn.md"), "reborn v2\n", "utf-8");
+      await fs.utimes(path.join(wsB, "diaries", "entries", "reborn.md"), now / 1000, now / 1000);
+
+      // 第一轮同步：B 推翻墓碑并上传 reborn v2
+      const syncB1 = await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB, nowFn: () => now });
+      assert.equal(syncB1.ok, true);
+      assert.equal(fsSync.existsSync(path.join(wsB, "diaries", "entries", "reborn.md")), true);
+
+      // 第二轮同步（含连续同步 A 与 B）：已推翻的远端墓碑不得在下一轮再次误删文件
+      now += 2000;
+      await runBidirectionalSync({ workspaceDir: wsA.dir, backend: beA, deviceIdentity: devA, storeMgr: mgrA, nowFn: () => now });
+      const syncB2 = await runBidirectionalSync({ workspaceDir: wsB, backend: beB, deviceIdentity: devB, nowFn: () => now + 100 });
+      assert.equal(syncB2.deleted, 0);
+      assert.equal(fsSync.existsSync(path.join(wsA.dir, "diaries", "entries", "reborn.md")), true);
+      assert.equal(fsSync.existsSync(path.join(wsB, "diaries", "entries", "reborn.md")), true);
+
+      // pushDirtyFiles 拒绝白名单之外路径
+      await fs.writeFile(path.join(wsA.dir, "state", "local-device.json"), "{}", "utf-8");
+      const dirtyRes = await pushDirtyFiles({
+        workspaceDir: wsA.dir,
+        backend: beA,
+        relPaths: ["state/local-device.json"],
+        deviceIdentity: devA,
+        storeMgr: mgrA,
+      });
+      assert.equal(dirtyRes.pushed, 0);
+      assert.equal(fsSync.existsSync(path.join(nasRoot, "state", "local-device.json")), false);
+
+      // 3-way merge: topics.json、persona-atlas.json restore_deleted、canvas strings、store.json sections[].botIds
+      const mergedTopics = mergeStructuredJsonByPath(
+        "state/topics.json",
+        {
+          schema: "geminibot.topics",
+          version: 2,
+          items: [
+            { id: "top-2", title: "保持2", updatedAt: 100 },
+            { id: "top-a", title: "A新增", updatedAt: 200 },
+          ],
+        },
+        {
+          schema: "geminibot.topics",
+          version: 2,
+          items: [
+            { id: "top-1", title: "旧话题1", updatedAt: 100 },
+            { id: "top-2", title: "B改标题", updatedAt: 220 },
+          ],
+        },
+        {
+          baseObj: {
+            schema: "geminibot.topics",
+            version: 2,
+            items: [
+              { id: "top-1", title: "旧话题1", updatedAt: 100 },
+              { id: "top-2", title: "保持2", updatedAt: 100 },
+            ],
+          },
+        }
+      );
+      const topicIds = mergedTopics.merged.items.map((x) => x.id);
+      assert.equal(topicIds.includes("top-1"), false);
+      assert.equal(topicIds.includes("top-a"), true);
+      assert.equal(mergedTopics.merged.items.find((x) => x.id === "top-2")?.title, "B改标题");
+
+      const mergedAtlas = mergeStructuredJsonByPath(
+        "state/persona-atlas.json",
+        {
+          version: 1,
+          updatedAt: "2026-12-06",
+          sections: {
+            traits: [{ id: "t1", label: "恢复的特质", updatedAt: "2026-12-06" }],
+            values: [],
+            taste: [],
+            evolution: [],
+            patterns: [],
+          },
+          deletedItems: [],
+        },
+        {
+          version: 1,
+          updatedAt: "2026-12-05",
+          sections: {
+            traits: [{ id: "t2", label: "B新增特质", updatedAt: "2026-12-05" }],
+            values: [],
+            taste: [],
+            evolution: [],
+            patterns: [],
+          },
+          deletedItems: [{ id: "t1", deletedTs: 1000 }],
+        },
+        {
+          baseObj: {
+            version: 1,
+            updatedAt: "2026-12-04",
+            sections: { traits: [], values: [], taste: [], evolution: [], patterns: [] },
+            deletedItems: [{ id: "t1", deletedTs: 1000 }],
+          },
+        }
+      );
+      assert.equal(mergedAtlas.merged.deletedItems.length, 0);
+      assert.equal(mergedAtlas.merged.sections.traits.some((x) => x.id === "t1"), true);
+      assert.equal(mergedAtlas.merged.sections.traits.some((x) => x.id === "t2"), true);
+
+      const mergedCanvas = mergeStructuredJsonByPath(
+        "state/canvas/draft-1.json",
+        { id: "draft-1", body: "较新内容", updatedAt: "2026-12-06 10:30" },
+        { id: "draft-1", body: "较旧内容", updatedAt: "2026-12-06 09:00" }
+      );
+      assert.equal(mergedCanvas.merged.body, "较新内容");
+
+      const mergedStore = mergeStructuredJsonByPath(
+        "state/store.json",
+        {
+          studio: { clusterId: "c1" },
+          bots: [{ id: "bot-2" }, { id: "bot-a" }, { id: "bot-b" }],
+          groups: [],
+          sections: [{ id: "sec-1", botIds: ["bot-2", "bot-a"], updatedAt: 200 }],
+        },
+        {
+          studio: { clusterId: "c1" },
+          bots: [{ id: "bot-1" }, { id: "bot-2" }, { id: "bot-b" }],
+          groups: [],
+          sections: [{ id: "sec-1", botIds: ["bot-1", "bot-2", "bot-b"], updatedAt: 200 }],
+        },
+        {
+          baseObj: {
+            studio: { clusterId: "c1" },
+            bots: [{ id: "bot-1" }, { id: "bot-2" }],
+            groups: [],
+            sections: [{ id: "sec-1", botIds: ["bot-1", "bot-2"], updatedAt: 100 }],
+          },
+        }
+      );
+      const secBots = mergedStore.merged.sections[0].botIds;
+      assert.equal(secBots.includes("bot-1"), false);
+      assert.equal(secBots.includes("bot-2"), true);
+      assert.equal(secBots.includes("bot-a"), true);
+      assert.equal(secBots.includes("bot-b"), true);
+    } finally {
+      closeIndexDb(wsB);
+      await fs.rm(nasRoot, { recursive: true, force: true });
       await fs.rm(wsB, { recursive: true, force: true });
       await wsA.cleanup();
     }

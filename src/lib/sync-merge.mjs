@@ -70,7 +70,7 @@ export function buildConflictRelPath(relPath, deviceName = "device", nowMs = Dat
   const parsed = path.posix.parse(norm);
   const dt = new Date(nowMs);
   const pad = (n) => String(n).padStart(2, "0");
-  const stamp = `${dt.getFullYear()}${pad(dt.getMonth() + 1)}${pad(dt.getDate())}-${pad(dt.getHours())}${pad(dt.getMinutes())}`;
+  const stamp = `${dt.getFullYear()}${pad(dt.getMonth() + 1)}${pad(dt.getDate())}-${pad(dt.getHours())}${pad(dt.getMinutes())}${pad(dt.getSeconds())}-${crypto.randomBytes(2).toString("hex")}`;
   const safeDev =
     String(deviceName || "device")
       .trim()
@@ -159,9 +159,46 @@ function jsonEq(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function parseComparableTs(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+  const s = String(val || "").trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return Number(s);
+  const isoCand = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$/.test(s)
+    ? s.replace(" ", "T") + (s.length === 16 ? ":00" : "")
+    : s;
+  const parsed = Date.parse(isoCand);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function getEntityTs(item, timeField = "updatedAt") {
   if (!item || typeof item !== "object") return 0;
-  return Number(item[timeField] || item.ts || 0);
+  return Math.max(parseComparableTs(item[timeField]), parseComparableTs(item.ts));
+}
+
+function mergeOrderedStringSet(baseList = null, localList = [], remoteList = [], { validSet = null } = {}) {
+  const clean = (arr) => (Array.isArray(arr) ? arr.filter((id) => id && (!validSet || validSet.has(id))) : []);
+  const lArr = clean(localList);
+  const rArr = clean(remoteList);
+  if (!Array.isArray(baseList)) {
+    return [...new Set([...lArr, ...rArr])];
+  }
+  const bSet = new Set(clean(baseList));
+  const lSet = new Set(lArr);
+  const rSet = new Set(rArr);
+  const out = [];
+  const seen = new Set();
+  for (const id of [...lArr, ...rArr]) {
+    if (seen.has(id)) continue;
+    const inB = bSet.has(id);
+    const inL = lSet.has(id);
+    const inR = rSet.has(id);
+    // 单侧显式移出且另一侧未变化 -> 尊重移出；其余情况（任一侧新增或双侧均保留）-> 保留
+    if (inB && (!inL || !inR)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 
 /**
@@ -245,7 +282,8 @@ export function mergeEntityArray({
     }
     if (rTs > lTs) out.push(r);
     else if (lTs > rTs) out.push(l);
-    else out.push(r);
+    else if (b) out.push(mergeThreeWayPlainObject(b, l, r, "remote"));
+    else out.push({ ...l, ...r });
   }
   return out;
 }
@@ -336,10 +374,25 @@ export function mergeStoreJson(baseRaw, localRaw, remoteRaw, { nowMs = Date.now(
     nowMs,
   });
 
-  // 合并 section.botIds 防止孤儿引用，同时不丢失任一端新增绑定
+  // 合并 section.botIds：基于 base.botIds 做 3-way 集合合并，保留双端各自新绑定的角色并清理孤儿引用
   const validBotIds = new Set(mergedBots.map((x) => x.id));
+  const baseSecMap = new Map((b?.sections || []).map((s) => [s?.id, s]));
+  const localSecMap = new Map((l.sections || []).map((s) => [s?.id, s]));
+  const remoteSecMap = new Map((r.sections || []).map((s) => [s?.id, s]));
   for (const sec of mergedSections) {
-    sec.botIds = [...new Set((sec.botIds || []).filter((id) => validBotIds.has(id)))];
+    const bSec = baseSecMap.get(sec.id);
+    const lSec = localSecMap.get(sec.id);
+    const rSec = remoteSecMap.get(sec.id);
+    if (lSec && rSec) {
+      sec.botIds = mergeOrderedStringSet(
+        bSec ? bSec.botIds || [] : null,
+        lSec.botIds || [],
+        rSec.botIds || [],
+        { validSet: validBotIds }
+      );
+    } else {
+      sec.botIds = [...new Set((sec.botIds || []).filter((id) => validBotIds.has(id)))];
+    }
   }
 
   const lStudioTs = Math.max(0, ...((l.bots || []).map((x) => Number(x.updatedAt || 0))));
@@ -387,17 +440,20 @@ function mergePersonaAtlasJson(baseObj, localObj, remoteObj, nowMs = Date.now())
   const l = localObj && typeof localObj === "object" ? localObj : {};
   const r = remoteObj && typeof remoteObj === "object" ? remoteObj : {};
 
-  const delMap = new Map();
-  for (const item of [...(l.deletedItems || []), ...(r.deletedItems || [])]) {
-    if (!item?.id) continue;
-    const delTs = Number(item.deletedTs || 0);
-    if (delTs > 0 && nowMs - delTs > TOMBSTONE_RETENTION_MS) continue;
-    const prev = delMap.get(item.id);
-    if (!prev || delTs >= Number(prev.deletedTs || 0)) {
-      delMap.set(item.id, item);
-    }
-  }
-  const tombstones = [...delMap.values()].map((d) => ({
+  // 使用 3-way 合并 deletedItems：若某侧执行了 restore_deleted（从 deletedItems 移除），且另一侧未生成更新的 deletedTs，则不复活墓碑
+  const mergedDeletedItems = mergeEntityArray({
+    baseArr: b?.deletedItems || null,
+    localArr: l.deletedItems || [],
+    remoteArr: r.deletedItems || [],
+    keyField: "id",
+    timeField: "deletedTs",
+    nowMs,
+  }).filter((item) => {
+    const delTs = Number(item?.deletedTs || 0);
+    return !delTs || nowMs - delTs <= TOMBSTONE_RETENTION_MS;
+  });
+
+  const tombstones = mergedDeletedItems.map((d) => ({
     id: d.id,
     deletedAt: Number(d.deletedTs || 0),
   }));
@@ -428,7 +484,7 @@ function mergePersonaAtlasJson(baseObj, localObj, remoteObj, nowMs = Date.now())
         ? l.onboardingPending && r.onboardingPending
         : Boolean(primary.onboardingPending ?? secondary.onboardingPending),
     sections,
-    deletedItems: [...delMap.values()],
+    deletedItems: mergedDeletedItems,
     pendingProposal: primary.pendingProposal ?? secondary.pendingProposal ?? null,
     ...(primary.lastAutoProposeDate || secondary.lastAutoProposeDate
       ? { lastAutoProposeDate: primary.lastAutoProposeDate || secondary.lastAutoProposeDate }
@@ -504,9 +560,14 @@ export function mergeStructuredJsonByPath(relPath, localObj, remoteObj, { baseOb
     return { mergeable: true, merged: merged.slice(0, 25) };
   }
   if (/^state\/canvas\/[^/]+\.json$/.test(norm)) {
-    const lTs = Number(localObj?.updatedAt || 0);
-    const rTs = Number(remoteObj?.updatedAt || 0);
-    return { mergeable: true, merged: rTs >= lTs ? remoteObj : localObj };
+    const lTs = getEntityTs(localObj, "updatedAt");
+    const rTs = getEntityTs(remoteObj, "updatedAt");
+    if (lTs !== rTs) {
+      return { mergeable: true, merged: lTs > rTs ? localObj : remoteObj };
+    }
+    const lStr = String(localObj?.updatedAt || "");
+    const rStr = String(remoteObj?.updatedAt || "");
+    return { mergeable: true, merged: lStr > rStr ? localObj : remoteObj };
   }
   return { mergeable: false, merged: null };
 }

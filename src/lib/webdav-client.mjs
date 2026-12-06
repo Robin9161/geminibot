@@ -338,6 +338,7 @@ export function createWebDavBackend(cfg = {}) {
     const out = [];
     for (const ent of raw) {
       if (ent.relPath === cleanDir) continue;
+      if (cleanDir && !ent.relPath.startsWith(`${cleanDir}/`)) continue;
       const under = cleanDir ? ent.relPath.slice(cleanDir.length + 1) : ent.relPath;
       if (!under || under.includes("/")) continue;
       if (SKIP_FILE_NAMES.has(ent.name) || ent.name.endsWith(".tmp") || ent.name.endsWith(".lock")) continue;
@@ -500,6 +501,9 @@ export function createWebDavBackend(cfg = {}) {
           body: bodyBuf,
           ...auth,
         });
+        if (putRes.statusCode === 401 || putRes.statusCode === 403) {
+          throw new Error(`WebDAV 上传鉴权失败（HTTP ${putRes.statusCode}）：${clean}`);
+        }
         if (putRes.statusCode === 412) {
           supportsConditionalHeaders = true;
           return { ok: false, conflict: true, statusCode: 412 };
@@ -520,6 +524,9 @@ export function createWebDavBackend(cfg = {}) {
             body: bodyBuf,
             ...auth,
           });
+          if (retryPlain.statusCode === 401 || retryPlain.statusCode === 403) {
+            throw new Error(`WebDAV 上传鉴权失败（HTTP ${retryPlain.statusCode}）：${clean}`);
+          }
           if (retryPlain.statusCode >= 200 && retryPlain.statusCode < 300) {
             let etag = normalizeEtagHeader(retryPlain.headers?.etag);
             if (!etag) {
@@ -540,6 +547,7 @@ export function createWebDavBackend(cfg = {}) {
           lastErr = new Error(`WebDAV 上传 ${clean} 失败（HTTP ${putRes.statusCode}）`);
         }
       } catch (err) {
+        if (/鉴权失败/.test(String(err?.message || ""))) throw err;
         lastErr = err;
       }
       if (attempt < maxRetries) {
@@ -602,17 +610,61 @@ async function computeMountEtag(absPath, st) {
   return `"sz-${st.size}-${Math.floor(st.mtimeMs)}"`;
 }
 
+function isWithinMountRoot(candidate, root) {
+  if (!candidate || !root) return false;
+  const normRoot = process.platform === "win32" ? root.toLowerCase() : root;
+  const normCand = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normCand === normRoot || normCand.startsWith(prefix);
+}
+
 function resolveWithinMount(mountRoot, relPath) {
   const clean = sanitizeSyncRelPath(relPath);
   const rootAbs = path.resolve(mountRoot);
   if (!clean) return { absPath: rootAbs, cleanRel: "" };
   const absPath = path.resolve(rootAbs, ...clean.split("/"));
-  const normRoot = process.platform === "win32" ? rootAbs.toLowerCase() : rootAbs;
-  const normAbs = process.platform === "win32" ? absPath.toLowerCase() : absPath;
-  if (normAbs !== normRoot && !normAbs.startsWith(normRoot + path.sep)) {
+  if (!isWithinMountRoot(absPath, rootAbs)) {
     throw new Error(`挂载目录越界访问被拦截: ${relPath}`);
   }
   return { absPath, cleanRel: clean };
+}
+
+async function resolveWithinMountReal(mountRoot, relPath) {
+  const { absPath, cleanRel } = resolveWithinMount(mountRoot, relPath);
+  const rootAbs = path.resolve(mountRoot);
+  if (!cleanRel) return { absPath, cleanRel };
+
+  let rootLst = null;
+  try {
+    rootLst = await fs.lstat(rootAbs);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (!rootLst) {
+    return { absPath, cleanRel };
+  }
+
+  const realRoot = await fs.realpath(rootAbs).catch(() => rootAbs);
+  const parts = cleanRel.split("/").filter(Boolean);
+  let cur = rootAbs;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    let lst = null;
+    try {
+      lst = await fs.lstat(cur);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    if (!lst) break;
+    if (lst.isSymbolicLink()) {
+      throw new Error(`挂载目录禁止访问符号链接: ${cleanRel}`);
+    }
+    const realCur = await fs.realpath(cur).catch(() => null);
+    if (!isWithinMountRoot(realCur, realRoot)) {
+      throw new Error(`挂载目录符号链接越界被拦截: ${cleanRel}`);
+    }
+  }
+  return { absPath, cleanRel };
 }
 
 /**
@@ -625,12 +677,12 @@ export function createMountDirBackend(mountPath) {
   const rootAbs = path.resolve(mp);
 
   async function ensureDir(relDir = "") {
-    const { absPath } = resolveWithinMount(rootAbs, relDir);
+    const { absPath } = await resolveWithinMountReal(rootAbs, relDir);
     await fs.mkdir(absPath, { recursive: true });
   }
 
   async function listDir(relDir = "") {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relDir);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relDir);
     const ents = await fs.readdir(absPath, { withFileTypes: true }).catch(() => []);
     const out = [];
     for (const ent of ents) {
@@ -665,7 +717,7 @@ export function createMountDirBackend(mountPath) {
   }
 
   async function listTree(relRoot = "", { excludePrefixes = [".versions/", ".snapshots/", "sync/"] } = {}) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relRoot);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relRoot);
     const out = [];
     const visitedReal = new Set();
     const realRoot = await fs.realpath(rootAbs).catch(() => rootAbs);
@@ -678,11 +730,10 @@ export function createMountDirBackend(mountPath) {
         if (shouldFilterListedEntry(childRel, excludePrefixes)) continue;
         const full = path.join(curAbs, ent.name);
         const real = await fs.realpath(full).catch(() => null);
-        const normReal = process.platform === "win32" ? String(real || "").toLowerCase() : String(real || "");
-        const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
-        if (!normReal || (normReal !== normRoot && !normReal.startsWith(normRoot + path.sep))) continue;
+        if (!isWithinMountRoot(real, realRoot)) continue;
 
         if (ent.isDirectory()) {
+          const normReal = process.platform === "win32" ? String(real).toLowerCase() : String(real);
           if (visitedReal.has(normReal)) continue;
           visitedReal.add(normReal);
           await walk(full, childRel);
@@ -709,10 +760,10 @@ export function createMountDirBackend(mountPath) {
   }
 
   async function statFile(relPath) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relPath);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relPath);
     if (!cleanRel) return { exists: false, size: 0, etag: "", lastModifiedMs: 0 };
-    const st = await fs.stat(absPath).catch(() => null);
-    if (!st || !st.isFile()) return { exists: false, size: 0, etag: "", lastModifiedMs: 0 };
+    const st = await fs.lstat(absPath).catch(() => null);
+    if (!st || st.isSymbolicLink() || !st.isFile()) return { exists: false, size: 0, etag: "", lastModifiedMs: 0 };
     return {
       exists: true,
       size: st.size,
@@ -722,37 +773,45 @@ export function createMountDirBackend(mountPath) {
   }
 
   async function getBuffer(relPath) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relPath);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relPath);
     if (!cleanRel) return { ok: false, notFound: true, statusCode: 404 };
-    try {
-      const [st, buffer] = await Promise.all([fs.stat(absPath), fs.readFile(absPath)]);
-      const sha1 = crypto.createHash("sha1").update(buffer).digest("hex");
-      const etag = st.size <= 2 * 1024 * 1024 ? `"${sha1}"` : `"sz-${st.size}-${Math.floor(st.mtimeMs)}"`;
-      return {
-        ok: true,
-        statusCode: 200,
-        buffer,
-        etag,
-        lastModifiedMs: st.mtimeMs,
-      };
-    } catch (err) {
-      if (err?.code === "ENOENT") return { ok: false, notFound: true, statusCode: 404 };
-      throw err;
-    }
+    return withFileLock(absPath, async () => {
+      try {
+        const lst = await fs.lstat(absPath);
+        if (lst.isSymbolicLink() || !lst.isFile()) return { ok: false, notFound: true, statusCode: 404 };
+        const [st, buffer] = await Promise.all([fs.stat(absPath), fs.readFile(absPath)]);
+        const sha1 = crypto.createHash("sha1").update(buffer).digest("hex");
+        const etag = st.size <= 2 * 1024 * 1024 ? `"${sha1}"` : `"sz-${st.size}-${Math.floor(st.mtimeMs)}"`;
+        return {
+          ok: true,
+          statusCode: 200,
+          buffer,
+          etag,
+          lastModifiedMs: st.mtimeMs,
+        };
+      } catch (err) {
+        if (err?.code === "ENOENT") return { ok: false, notFound: true, statusCode: 404 };
+        throw err;
+      }
+    });
   }
 
   async function putBuffer(relPath, buf, { ifMatch = null, ifNoneMatch = null } = {}) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relPath);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relPath);
     if (!cleanRel) throw new Error("putBuffer 缺少有效路径");
     const bodyBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""), "utf-8");
 
     return withFileLock(absPath, async () => {
-      const st = await fs.stat(absPath).catch(() => null);
-      if (ifNoneMatch === "*" && st && st.isFile()) {
+      const lst = await fs.lstat(absPath).catch(() => null);
+      if (lst?.isSymbolicLink()) {
+        throw new Error(`禁止向符号链接写入: ${cleanRel}`);
+      }
+      const st = lst && lst.isFile() ? lst : null;
+      if (ifNoneMatch === "*" && st) {
         return { ok: false, conflict: true, statusCode: 412 };
       }
       if (ifMatch) {
-        if (!st || !st.isFile()) return { ok: false, conflict: true, statusCode: 412 };
+        if (!st) return { ok: false, conflict: true, statusCode: 412 };
         const curEtag = await computeMountEtag(absPath, st).catch(() => "");
         if (curEtag !== normalizeEtagHeader(ifMatch)) {
           return { ok: false, conflict: true, statusCode: 412, currentEtag: curEtag };
@@ -769,36 +828,41 @@ export function createMountDirBackend(mountPath) {
   }
 
   async function deleteFile(relPath) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relPath);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relPath);
     if (!cleanRel) return { ok: true };
-    await fs.unlink(absPath).catch((err) => {
-      if (err?.code !== "ENOENT") throw err;
+    return withFileLock(absPath, async () => {
+      await fs.unlink(absPath).catch((err) => {
+        if (err?.code !== "ENOENT") throw err;
+      });
+      return { ok: true, statusCode: 200 };
     });
-    return { ok: true, statusCode: 200 };
   }
 
   async function moveToVersionBackup(relPath, todayDate) {
-    const { absPath, cleanRel } = resolveWithinMount(rootAbs, relPath);
+    const { absPath, cleanRel } = await resolveWithinMountReal(rootAbs, relPath);
     if (!cleanRel || !fsSync.existsSync(absPath)) {
       return { ok: true, backedUp: false };
     }
     const verRel = `.versions/${todayDate}/${cleanRel}`;
-    const verAbsBase = resolveWithinMount(rootAbs, verRel).absPath;
-    await fs.mkdir(path.dirname(verAbsBase), { recursive: true });
-    let dest = verAbsBase;
-    if (fsSync.existsSync(dest)) {
-      dest = `${verAbsBase}.${Date.now()}`;
-    }
-    try {
-      await renameWithRetry(absPath, dest);
-    } catch (err) {
-      if (err?.code === "EXDEV") {
-        await fs.copyFile(absPath, dest);
-        await fs.unlink(absPath).catch(() => {});
-      } else {
-        throw err;
+    const verAbsBase = (await resolveWithinMountReal(rootAbs, verRel)).absPath;
+    await withFileLock(absPath, async () => {
+      if (!fsSync.existsSync(absPath)) return;
+      await fs.mkdir(path.dirname(verAbsBase), { recursive: true });
+      let dest = verAbsBase;
+      if (fsSync.existsSync(dest)) {
+        dest = `${verAbsBase}.${Date.now()}`;
       }
-    }
+      try {
+        await renameWithRetry(absPath, dest);
+      } catch (err) {
+        if (err?.code === "EXDEV") {
+          await fs.copyFile(absPath, dest);
+          await fs.unlink(absPath).catch(() => {});
+        } else {
+          throw err;
+        }
+      }
+    });
     return { ok: true, backedUp: true, versionRelPath: verRel };
   }
 

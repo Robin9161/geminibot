@@ -121,19 +121,21 @@ export async function revokeClusterDevice(backend, targetDeviceId, { revokedBy =
   await backend.putBuffer(devPath, Buffer.from(JSON.stringify(next, null, 2), "utf-8"));
 
   const leasePath = "sync/leases/feishu-host.json";
-  const gotLease = await backend.getBuffer(leasePath);
-  const curLease = readJsonFromGot(gotLease);
-  if (curLease && curLease.hostDeviceId === targetDeviceId) {
-    await backend
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gotLease = await backend.getBuffer(leasePath).catch(() => null);
+    const curLease = readJsonFromGot(gotLease);
+    if (!curLease || curLease.hostDeviceId !== targetDeviceId) break;
+    const putRes = await backend
       .putBuffer(
         leasePath,
         Buffer.from(
           JSON.stringify({ ...curLease, expiresAt: 0, releasedAt: now, releaseReason: "REVOKED" }, null, 2),
           "utf-8"
         ),
-        gotLease.etag ? { ifMatch: gotLease.etag } : {}
+        gotLease?.etag ? { ifMatch: gotLease.etag } : {}
       )
-      .catch(() => {});
+      .catch(() => ({ conflict: false }));
+    if (!putRes?.conflict) break;
   }
 
   return { ok: true, device: next };
@@ -172,15 +174,20 @@ export async function acquireOrRenewFeishuHostLease(
   if (revokedDeviceIds instanceof Set && revokedDeviceIds.has(deviceId)) {
     return { holding: false, lease: null, reason: "DEVICE_REVOKED" };
   }
+  const selfGot = await backend.getBuffer(`sync/devices/${deviceId}.json`).catch(() => null);
+  const selfDoc = readJsonFromGot(selfGot);
+  if (selfDoc?.revoked) {
+    return { holding: false, lease: null, reason: "DEVICE_REVOKED" };
+  }
 
   const leasePath = "sync/leases/feishu-host.json";
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const now = nowFn();
     const got = await backend.getBuffer(leasePath).catch(() => null);
     const cur = readJsonFromGot(got);
     const curEtag = got?.etag || "";
 
-    if (!cur || !cur.hostDeviceId) {
+    if (!cur) {
       if (role === "worker" && !forceTakeover && !setAsPrimary) {
         return { holding: false, lease: null, reason: "WORKER_ROLE" };
       }
@@ -196,6 +203,30 @@ export async function acquireOrRenewFeishuHostLease(
       const putRes = await backend.putBuffer(leasePath, Buffer.from(JSON.stringify(next, null, 2), "utf-8"), {
         ifNoneMatch: "*",
       });
+      if (putRes.conflict) continue;
+      return { holding: true, lease: next, tookOverFrom: null, newlyAcquired: true };
+    }
+
+    if (!cur.hostDeviceId) {
+      const designatedMe = Boolean(reclaimIfPrimary && cur.primaryDeviceId === deviceId);
+      if (role === "worker" && !forceTakeover && !setAsPrimary && !designatedMe) {
+        return { holding: false, lease: cur, reason: "WORKER_ROLE" };
+      }
+      const next = {
+        ...cur,
+        hostDeviceId: deviceId,
+        hostName: deviceName || deviceId,
+        primaryDeviceId: setAsPrimary ? deviceId : cur.primaryDeviceId || (role === "primary" ? deviceId : ""),
+        epoch: Number(cur.epoch || 0) + 1,
+        acquiredAt: now,
+        expiresAt: now + ttlMs,
+        updatedAt: now,
+      };
+      const putRes = await backend.putBuffer(
+        leasePath,
+        Buffer.from(JSON.stringify(next, null, 2), "utf-8"),
+        curEtag ? { ifMatch: curEtag } : {}
+      );
       if (putRes.conflict) continue;
       return { holding: true, lease: next, tookOverFrom: null, newlyAcquired: true };
     }
@@ -225,9 +256,14 @@ export async function acquireOrRenewFeishuHostLease(
       return { holding: true, lease: next, tookOverFrom: null, newlyAcquired: Number(cur.expiresAt || 0) <= 0 };
     }
 
-    // 情况 B: 当前由另一台设备持有，检查是否可接管
+    // 情况 B: 当前由另一台设备持有，检查是否可接管（含实时核对持有者是否已被吊销）
     const isExpired = Number(cur.expiresAt || 0) <= now;
-    const holderRevoked = revokedDeviceIds instanceof Set && revokedDeviceIds.has(cur.hostDeviceId);
+    let holderRevoked = revokedDeviceIds instanceof Set && revokedDeviceIds.has(cur.hostDeviceId);
+    if (!holderRevoked) {
+      const holderGot = await backend.getBuffer(`sync/devices/${cur.hostDeviceId}.json`).catch(() => null);
+      const holderDoc = readJsonFromGot(holderGot);
+      if (holderDoc?.revoked) holderRevoked = true;
+    }
     const isDesignatedPrimary = Boolean(
       setAsPrimary || (reclaimIfPrimary && (cur.primaryDeviceId === deviceId || (!cur.primaryDeviceId && role === "primary")))
     );
@@ -285,30 +321,37 @@ export async function acquireOrRenewFeishuHostLease(
 export async function setClusterPrimaryFeishuHost(backend, { primaryDeviceId, primaryDeviceName = "", nowFn = Date.now } = {}) {
   if (!backend || !primaryDeviceId) return { ok: false, error: "INVALID_ARGS" };
   const leasePath = "sync/leases/feishu-host.json";
-  const got = await backend.getBuffer(leasePath).catch(() => null);
-  const cur = readJsonFromGot(got);
-  const now = nowFn();
-  const next = cur
-    ? {
-        ...cur,
-        primaryDeviceId,
-        updatedAt: now,
-      }
-    : {
-        hostDeviceId: "",
-        hostName: primaryDeviceName || "",
-        primaryDeviceId,
-        epoch: 0,
-        acquiredAt: 0,
-        expiresAt: 0,
-        updatedAt: now,
-      };
-  await backend.putBuffer(
-    leasePath,
-    Buffer.from(JSON.stringify(next, null, 2), "utf-8"),
-    got?.etag ? { ifMatch: got.etag } : {}
-  );
-  return { ok: true, lease: next };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const got = await backend.getBuffer(leasePath).catch(() => null);
+    const cur = readJsonFromGot(got);
+    const now = nowFn();
+    const next = cur
+      ? {
+          ...cur,
+          primaryDeviceId,
+          updatedAt: now,
+        }
+      : {
+          hostDeviceId: "",
+          hostName: primaryDeviceName || "",
+          primaryDeviceId,
+          epoch: 0,
+          acquiredAt: 0,
+          expiresAt: 0,
+          updatedAt: now,
+        };
+    const putRes = await backend
+      .putBuffer(
+        leasePath,
+        Buffer.from(JSON.stringify(next, null, 2), "utf-8"),
+        cur ? (got?.etag ? { ifMatch: got.etag } : {}) : { ifNoneMatch: "*" }
+      )
+      .catch(() => ({ ok: false, conflict: false }));
+    if (putRes?.conflict) continue;
+    if (putRes?.ok === false) return { ok: false, error: "WRITE_FAILED" };
+    return { ok: true, lease: next };
+  }
+  return { ok: false, error: "CONTENTION" };
 }
 
 export async function releaseFeishuHostLease(backend, { deviceId, nowFn = Date.now } = {}) {
@@ -392,21 +435,38 @@ export async function completeDailyRun(
 ) {
   if (!backend || !kind || !date) return;
   const runPath = `sync/runs/${safeLockKey(kind)}-${safeLockKey(date)}-${safeLockKey(key)}.json`;
-  const now = nowFn();
-  const got = await backend.getBuffer(runPath).catch(() => null);
-  const cur = readJsonFromGot(got) || {};
-  const next = {
-    ...cur,
-    kind,
-    key,
-    date,
-    deviceId: deviceId || cur.deviceId || "",
-    status: status === "done" ? "done" : "failed",
-    finishedAt: now,
-    updatedAt: now,
-    ...(error ? { error: String(error).slice(0, 300) } : {}),
-  };
-  await backend.putBuffer(runPath, Buffer.from(JSON.stringify(next, null, 2), "utf-8")).catch(() => {});
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const now = nowFn();
+    const got = await backend.getBuffer(runPath).catch(() => null);
+    const cur = readJsonFromGot(got);
+    if (cur && cur.deviceId && deviceId && cur.deviceId !== deviceId) {
+      // 锁已被其它设备合法接管，不再覆盖对方状态
+      return;
+    }
+    if (cur && cur.status === "done" && status !== "done") {
+      return;
+    }
+    const base = cur || {};
+    const next = {
+      ...base,
+      kind,
+      key,
+      date,
+      deviceId: deviceId || base.deviceId || "",
+      status: status === "done" ? "done" : "failed",
+      finishedAt: now,
+      updatedAt: now,
+      ...(error ? { error: String(error).slice(0, 300) } : {}),
+    };
+    const putRes = await backend
+      .putBuffer(
+        runPath,
+        Buffer.from(JSON.stringify(next, null, 2), "utf-8"),
+        cur ? (got?.etag ? { ifMatch: got.etag } : {}) : { ifNoneMatch: "*" }
+      )
+      .catch(() => ({ conflict: false }));
+    if (!putRes?.conflict) return;
+  }
 }
 
 /**

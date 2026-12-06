@@ -367,13 +367,73 @@ export function createStoreManager({
           store.studio.nasBackup = { ...defaultNasConfig, ...prevNas, ...disk.studio.nasBackup };
           delete store.studio.nasBackup.webdavPass;
         }
-        if (Array.isArray(disk?.bots)) {
-          for (const db of disk.bots) {
-            const local = store.bots.find((b) => b.id === db.id);
-            if (local && Number(db.updatedAt || 0) > Number(local.updatedAt || 0)) {
-              local.updatedAt = db.updatedAt;
-              if (db.lastPreview !== undefined) local.lastPreview = db.lastPreview;
+        const mergedDel = normalizeDeletedEntities(
+          {
+            bots: [...(store.deletedEntities?.bots || []), ...(disk?.deletedEntities?.bots || [])],
+            groups: [...(store.deletedEntities?.groups || []), ...(disk?.deletedEntities?.groups || [])],
+            sections: [...(store.deletedEntities?.sections || []), ...(disk?.deletedEntities?.sections || [])],
+          },
+          Date.now()
+        );
+        store.deletedEntities = mergedDel;
+
+        const mergeEntityListByTs = (kind, diskArr) => {
+          if (!Array.isArray(diskArr)) return;
+          const delMap = new Map((mergedDel[kind] || []).map((x) => [x.id, Number(x.deletedAt || 0)]));
+          const curArr = Array.isArray(store[kind]) ? [...store[kind]] : [];
+          const curMap = new Map(curArr.map((x, idx) => [x?.id, idx]));
+          for (const dItem of diskArr) {
+            if (!dItem?.id) continue;
+            const dTs = Number(dItem.updatedAt || 0);
+            const delAt = delMap.get(dItem.id) || 0;
+            if (delAt && delAt >= dTs) continue;
+            if (curMap.has(dItem.id)) {
+              const idx = curMap.get(dItem.id);
+              const lItem = curArr[idx];
+              if (dTs > Number(lItem?.updatedAt || 0)) {
+                curArr[idx] = { ...dItem };
+              }
+            } else {
+              curArr.push({ ...dItem });
             }
+          }
+          store[kind] = curArr.filter((x) => {
+            if (!x?.id) return false;
+            const delAt = delMap.get(x.id) || 0;
+            return !delAt || Number(x.updatedAt || 0) > delAt;
+          });
+        };
+
+        mergeEntityListByTs("bots", disk?.bots);
+        mergeEntityListByTs("groups", disk?.groups);
+        mergeEntityListByTs("sections", disk?.sections);
+        for (const s of store.sections) {
+          if (s && typeof s === "object") s.botIds ||= [];
+        }
+        for (const b of store.bots) {
+          b.styleSamples ||= [];
+          b.kbDirs ||= [];
+          b.mountedDirs ||= [];
+        }
+        for (const g of store.groups) {
+          g.pauseAfterBotIds ||= [];
+        }
+        if (disk?.studio?.modelRouting && typeof disk.studio.modelRouting === "object") {
+          store.studio.modelRouting ||= {};
+          const lDaily = store.studio.modelRouting.dailyUsage || {};
+          const dDaily = disk.studio.modelRouting.dailyUsage || {};
+          const nextDaily = { ...lDaily };
+          for (const [dt, dRow] of Object.entries(dDaily)) {
+            const lRow = nextDaily[dt];
+            if (!lRow || Number(dRow?.totalCalls || 0) > Number(lRow?.totalCalls || 0)) {
+              nextDaily[dt] = { ...dRow };
+            }
+          }
+          store.studio.modelRouting.dailyUsage = nextDaily;
+          if (disk.studio.modelRouting.pausedByBudget !== undefined) {
+            store.studio.modelRouting.pausedByBudget = Boolean(disk.studio.modelRouting.pausedByBudget);
+            store.studio.modelRouting.budgetPauseDate = String(disk.studio.modelRouting.budgetPauseDate || "");
+            store.studio.modelRouting.budgetPauseReason = String(disk.studio.modelRouting.budgetPauseReason || "");
           }
         }
       }
@@ -649,54 +709,60 @@ export function createStoreManager({
   }
 
   /**
-   * 双向同步从 NAS 拉取/合并完磁盘文件后，安全重加载 store 与 threads 并重新叠加本机 local-device.json。
+   * 双向同步从 NAS 拉取/合并完磁盘文件后，串行排入 writeChain 安全重加载 store 与 threads 并重新叠加本机 local-device.json。
    */
-  async function reloadAfterSync({ reloadThreads = true } = {}) {
-    if (recoveryMode) return { ok: false, recoveryMode: true };
-    const wsDir = getWorkspaceDirFn();
-    const storePath = getStorePath();
-    const bridgePath = getBridgeConfigPathFn();
-    return withFileLock(storePath, async () => {
-      let disk = null;
-      try {
-        disk = await readJsonStrictFn(storePath, {
-          validate: isStoreShape,
-          fallback: () => null,
-        });
-      } catch (err) {
-        if (err instanceof CorruptFileError) {
-          await enterRecoveryMode(err, storePath);
-          return { ok: false, recoveryMode: true };
+  function reloadAfterSync({ reloadThreads = true } = {}) {
+    if (recoveryMode) return Promise.resolve({ ok: false, recoveryMode: true });
+    const op = async () => {
+      if (recoveryMode) return { ok: false, recoveryMode: true };
+      const wsDir = getWorkspaceDirFn();
+      const storePath = getStorePath();
+      const bridgePath = getBridgeConfigPathFn();
+      return withFileLock(storePath, async () => {
+        let disk = null;
+        try {
+          disk = await readJsonStrictFn(storePath, {
+            validate: isStoreShape,
+            fallback: () => null,
+          });
+        } catch (err) {
+          if (err instanceof CorruptFileError) {
+            await enterRecoveryMode(err, storePath);
+            return { ok: false, recoveryMode: true };
+          }
+          throw err;
         }
-        throw err;
-      }
 
-      if (disk) {
-        normalizeLoadedStore(disk);
-      }
-      secrets = await loadSecretsFn().catch(() => secrets);
-      localDeviceState = await loadLocalDeviceStateFn(wsDir).catch(() => localDeviceState);
-      const { bridgeCfg, bst } = await safeLoadBridgeOverlay(bridgePath);
-      applyBridgeOverlay(store, bridgeCfg);
-      if (localDeviceState) applyLocalDeviceOverlayFn(store, localDeviceState);
+        if (disk) {
+          normalizeLoadedStore(disk);
+        }
+        secrets = await loadSecretsFn().catch(() => secrets);
+        localDeviceState = await loadLocalDeviceStateFn(wsDir).catch(() => localDeviceState);
+        const { bridgeCfg, bst } = await safeLoadBridgeOverlay(bridgePath);
+        applyBridgeOverlay(store, bridgeCfg);
+        if (localDeviceState) applyLocalDeviceOverlayFn(store, localDeviceState);
 
-      const st = await fs.stat(storePath).catch(() => null);
-      if (st) {
-        lastStoreMtime = st.mtimeMs;
-        lastStoreSize = st.size;
-      }
-      if (bst) {
-        lastBridgeConfigMtime = bst.mtimeMs;
-        lastBridgeConfigSize = bst.size;
-      }
-      if (reloadThreads) {
-        threadWarnings = [];
-        threads = await loadAllThreadsFn(null, {
-          onCorruptThread: (w) => threadWarnings.push(w),
-        });
-      }
-      return { ok: true, recoveryMode: false };
-    });
+        const st = await fs.stat(storePath).catch(() => null);
+        if (st) {
+          lastStoreMtime = st.mtimeMs;
+          lastStoreSize = st.size;
+        }
+        if (bst) {
+          lastBridgeConfigMtime = bst.mtimeMs;
+          lastBridgeConfigSize = bst.size;
+        }
+        if (reloadThreads) {
+          threadWarnings = [];
+          threads = await loadAllThreadsFn(null, {
+            onCorruptThread: (w) => threadWarnings.push(w),
+          });
+        }
+        return { ok: true, recoveryMode: false };
+      });
+    };
+    const run = writeChain.then(op, op);
+    writeChain = run.catch(() => {});
+    return run;
   }
 
   function markEntityDeleted(kind, entityId, deletedAt = Date.now()) {

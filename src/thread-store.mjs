@@ -11,20 +11,33 @@ const log = createLogger("thread-store");
 const COMPACT_LINE_THRESHOLD = 500;
 const THREAD_TOMBSTONE_RETENTION_MS = 30 * 86_400_000;
 
-let cachedDevIdPath = "";
-let cachedDevIdVal = "";
+let cachedDevMeta = { path: "", mtimeMs: -1, size: -1, deviceId: "" };
 
 function resolveFastDeviceId() {
   try {
     const devPath = getDeviceIdentityPath();
-    if (devPath === cachedDevIdPath && cachedDevIdVal) return cachedDevIdVal;
-    if (fsSync.existsSync(devPath)) {
-      const parsed = JSON.parse(fsSync.readFileSync(devPath, "utf-8"));
-      if (parsed?.deviceId) {
-        cachedDevIdPath = devPath;
-        cachedDevIdVal = String(parsed.deviceId);
-        return cachedDevIdVal;
-      }
+    if (!fsSync.existsSync(devPath)) {
+      cachedDevMeta = { path: "", mtimeMs: -1, size: -1, deviceId: "" };
+      return "";
+    }
+    const st = fsSync.statSync(devPath);
+    if (
+      cachedDevMeta.path === devPath &&
+      cachedDevMeta.mtimeMs === st.mtimeMs &&
+      cachedDevMeta.size === st.size &&
+      cachedDevMeta.deviceId
+    ) {
+      return cachedDevMeta.deviceId;
+    }
+    const parsed = JSON.parse(fsSync.readFileSync(devPath, "utf-8"));
+    if (parsed?.deviceId) {
+      cachedDevMeta = {
+        path: devPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        deviceId: String(parsed.deviceId),
+      };
+      return cachedDevMeta.deviceId;
     }
   } catch {}
   return "";
@@ -77,7 +90,7 @@ export function foldJsonlText(rawText, filePath = "thread.jsonl", { nowMs = Date
       if (!mid) continue;
       const tomb = tombstones.get(mid);
       const msgUpdated = Number(m.updatedAt || m.ts || 0);
-      if (tomb && tomb.deletedAt > msgUpdated && msgUpdated > 0) {
+      if (tomb && (!msgUpdated || tomb.deletedAt > msgUpdated)) {
         continue;
       }
       if (tomb) tombstones.delete(mid);

@@ -145,10 +145,23 @@ function pruneDailyUsage(dailyUsage, maxDays = 30) {
 export function resolveEffectiveDailyRow(routing = {}, dateStr = "", clusterDailyUsage = null) {
   const localRow = routing?.dailyUsage?.[dateStr] || {};
   const clusterRow = clusterDailyUsage?.[dateStr] || null;
-  if (clusterRow && Number(clusterRow.totalCalls || 0) > 0) {
-    return clusterRow;
+  if (!clusterRow) return localRow;
+  const clusterTotal = Number(clusterRow.totalCalls || 0);
+  const clusterBg = Number(clusterRow.backgroundCalls || 0);
+  const localTotal = Number(localRow.totalCalls || 0);
+  const localBg = Number(localRow.backgroundCalls || 0);
+  if (clusterTotal === 0) return localRow;
+  const byDevice = clusterRow.byDevice && typeof clusterRow.byDevice === "object" ? clusterRow.byDevice : null;
+  const deviceCount = byDevice ? Object.keys(byDevice).length : 0;
+  // 同日从旧版单机计数升级到按设备分桶时，避免遗漏当日升版前已消耗次数
+  if (deviceCount <= 1 && (localTotal > clusterTotal || localBg > clusterBg)) {
+    return {
+      ...clusterRow,
+      totalCalls: Math.max(clusterTotal, localTotal),
+      backgroundCalls: Math.max(clusterBg, localBg),
+    };
   }
-  return localRow;
+  return clusterRow;
 }
 
 /**

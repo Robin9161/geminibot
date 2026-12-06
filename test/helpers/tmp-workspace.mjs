@@ -17,6 +17,8 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
   const prevDeviceFile = process.env.GEMINIBOT_DEVICE_FILE;
   const hadPrevLocalDevEnv = Object.hasOwn(process.env, "GEMINIBOT_LOCAL_DEVICE_FILE");
   const prevLocalDevFile = process.env.GEMINIBOT_LOCAL_DEVICE_FILE;
+  const hadPrevSecretsEnv = Object.hasOwn(process.env, "GEMINIBOT_SECRETS_FILE");
+  const prevSecretsFile = process.env.GEMINIBOT_SECRETS_FILE;
 
   await fs.mkdir(path.join(dir, "state", "logs"), { recursive: true });
 
@@ -27,6 +29,9 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
     }
     if (!hadPrevLocalDevEnv) {
       process.env.GEMINIBOT_LOCAL_DEVICE_FILE = path.join(cfgDir, "local-device.json");
+    }
+    if (!hadPrevSecretsEnv) {
+      process.env.GEMINIBOT_SECRETS_FILE = path.join(cfgDir, "secrets.json");
     }
   }
 
@@ -54,6 +59,11 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
         process.env.GEMINIBOT_LOCAL_DEVICE_FILE = prevLocalDevFile;
       } else {
         delete process.env.GEMINIBOT_LOCAL_DEVICE_FILE;
+      }
+      if (hadPrevSecretsEnv) {
+        process.env.GEMINIBOT_SECRETS_FILE = prevSecretsFile;
+      } else {
+        delete process.env.GEMINIBOT_SECRETS_FILE;
       }
     }
 

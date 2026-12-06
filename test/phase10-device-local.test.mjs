@@ -240,4 +240,29 @@ describe("Phase 10A · 设备身份、配置分层与 AES-GCM 加密配对包", 
       await fs.rm(dirB, { recursive: true, force: true });
     }
   });
+
+  it("4. 传统单向 backup 模式在 store.json 保留本机字段，支持无缝回退", async () => {
+    const ws = await createTmpWorkspace();
+    try {
+      const mgr = createStoreManager();
+      await mgr.loadStore();
+      const s = mgr.getStore();
+      s.bots[0].agySessionId = "legacy-sess-win";
+      s.bots[0].kbDirs = ["D:\\LegacyVault"];
+      s.bots[0].mountedDirs = ["Z:\\LegacyAssets"];
+      s.studio.nasBackup.mode = "mount";
+      s.studio.nasBackup.mountPath = "Z:\\LegacyBackup";
+      s.studio.nasBackup.syncMode = "backup";
+      await mgr.persistStore();
+
+      const rawDisk = JSON.parse(await fs.readFile(path.join(ws.stateDir, "store.json"), "utf-8"));
+      assert.equal(rawDisk.studio.nasBackup.syncMode, "backup");
+      assert.equal(rawDisk.studio.nasBackup.mountPath, "Z:\\LegacyBackup");
+      assert.equal(rawDisk.bots[0].agySessionId, "legacy-sess-win");
+      assert.deepEqual(rawDisk.bots[0].kbDirs, ["D:\\LegacyVault"]);
+      assert.deepEqual(rawDisk.bots[0].mountedDirs, ["Z:\\LegacyAssets"]);
+    } finally {
+      await ws.cleanup();
+    }
+  });
 });

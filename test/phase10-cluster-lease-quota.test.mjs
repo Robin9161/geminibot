@@ -15,12 +15,14 @@ import {
   releaseFeishuHostLease,
   releaseRemoteJobLock,
   revokeClusterDevice,
+  setClusterPrimaryFeishuHost,
   tryClaimDailyRun,
 } from "../src/lib/cluster-lease.mjs";
 import {
   checkDailyBudgetLimit,
   loadClusterDailyUsage,
   recordDeviceDailyUsage,
+  resolveEffectiveDailyRow,
   summarizeQuotaBreakdown,
   syncBudgetPauseState,
 } from "../src/lib/quota.mjs";
@@ -291,6 +293,123 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
       assert.equal(breakdown.todayUsage.byDevice["dev-win"].calls, 8);
       assert.equal(breakdown.todayUsage.byDevice["dev-mac"].calls, 7);
     } finally {
+      await ws.cleanup();
+    }
+  });
+
+  it("4. setClusterPrimaryFeishuHost 预先指定主控后可平滑接管、同日升版额度保留及 tickAutoRoutines 预算熔断", async () => {
+    const nasDir = await fs.mkdtemp(path.join(os.tmpdir(), "gb-preprimary-"));
+    const ws = await createTmpWorkspace();
+    try {
+      const be = createMountDirBackend(nasDir);
+      let now = 1_796_700_000_000;
+
+      // 在无租约时预先设置首选主控为 dev-win
+      const pre = await setClusterPrimaryFeishuHost(be, {
+        primaryDeviceId: "dev-win",
+        primaryDeviceName: "家里Win",
+        nowFn: () => now,
+      });
+      assert.equal(pre.ok, true);
+      assert.equal(pre.lease.primaryDeviceId, "dev-win");
+
+      // standby Mac 先上线接管（不应因 hostDeviceId=="" 而遭遇 If-None-Match 412 死循环）
+      const macAcquire = await acquireOrRenewFeishuHostLease(be, {
+        deviceId: "dev-mac",
+        deviceName: "MacBook",
+        role: "standby",
+        allowFailoverTakeover: true,
+        nowFn: () => now + 1000,
+      });
+      assert.equal(macAcquire.holding, true);
+      assert.equal(macAcquire.lease.primaryDeviceId, "dev-win");
+
+      // Win 随后上线凭借 primaryDeviceId 平滑回切
+      const winReclaim = await acquireOrRenewFeishuHostLease(be, {
+        deviceId: "dev-win",
+        deviceName: "家里Win",
+        role: "primary",
+        reclaimIfPrimary: true,
+        nowFn: () => now + 2000,
+      });
+      assert.equal(winReclaim.holding, true);
+      assert.equal(winReclaim.lease.hostDeviceId, "dev-win");
+
+      // 同日升版额度过渡：单机已有 12 次计数 + 新分桶仅 3 次 -> 取更高水位不漏算
+      const eff = resolveEffectiveDailyRow(
+        {
+          dailyUsage: {
+            "2026-12-06": { totalCalls: 12, backgroundCalls: 4 },
+          },
+        },
+        "2026-12-06",
+        {
+          "2026-12-06": {
+            totalCalls: 3,
+            backgroundCalls: 1,
+            byDevice: { "dev-win": { calls: 3, backgroundCalls: 1 } },
+          },
+        }
+      );
+      assert.equal(eff.totalCalls, 12);
+      assert.equal(eff.backgroundCalls, 4);
+
+      // tickAutoRoutines 遵循全账号 clusterDailyUsage 上限触发并保持 pausedByBudget
+      const today = "2026-12-06";
+      for (let i = 0; i < 5; i++) {
+        await recordDeviceDailyUsage({
+          workspaceDir: ws.dir,
+          deviceId: "dev-mac",
+          deviceName: "MacBook",
+          botId: "bot-topic",
+          modelId: "gemini-4-neon-low",
+          taskType: "routine",
+          nowDate: today,
+        });
+      }
+      const fixedNow = Date.parse("2026-12-06T09:00:00+08:00");
+      const store = {
+        studio: {
+          briefFocus: "AI",
+          modelRouting: { dailyBudgetCap: 20, dailyBackgroundCap: 5, pausedByBudget: false, usageStats: {}, dailyUsage: {} },
+        },
+        bots: [
+          {
+            id: "bot-topic",
+            name: "选题师",
+            drawerKind: "topic",
+            modelId: "gemini-4-neon-low",
+            routine: { enabled: true, kind: "morning_brief", time: "08:00", lastRunDate: "" },
+          },
+        ],
+      };
+      let ran = 0;
+      const sched = createRoutineScheduler({
+        getStore: () => store,
+        getThreads: () => ({}),
+        persistStore: async () => {},
+        persistThread: async () => {},
+        activeJobs: new Map(),
+        getViewingThreadId: () => null,
+        getWorkspaceDirFn: () => ws.dir,
+        nowFn: () => fixedNow,
+        startupNow: { date: today, hhmm: "07:00" },
+        getClusterDailyUsageFn: () => loadClusterDailyUsage({ workspaceDir: ws.dir, days: 7, today }),
+        runBotDmTurnFn: async () => {
+          ran++;
+          return { id: "r", text: "x" };
+        },
+      });
+      await sched.refreshClusterDailyUsage();
+      const tasks = sched.tickAutoRoutines();
+      assert.equal(tasks.length, 0);
+      assert.equal(ran, 0);
+      assert.equal(store.studio.modelRouting.pausedByBudget, true);
+      // 再次 tick 不会误清空 pausedByBudget
+      sched.tickAutoRoutines();
+      assert.equal(store.studio.modelRouting.pausedByBudget, true);
+    } finally {
+      await fs.rm(nasDir, { recursive: true, force: true });
       await ws.cleanup();
     }
   });

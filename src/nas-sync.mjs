@@ -42,6 +42,11 @@ const SKIP_BASENAMES = new Set([
   "Thumbs.db",
   "desktop.ini",
   "bridge-config.json",
+  "local-device.json",
+  "device.json",
+  "secrets.json",
+  ".writer.lock.json",
+  ".feishu-pair.json",
   ".nas-sync-manifest.json",
   ".nas-sync-manifest-v2.json",
   ".remote-attachments.json",
@@ -503,9 +508,11 @@ function isWithinRealRoot(candidateReal, rootReal) {
   if (process.platform === "win32") {
     const c = candidateReal.toLowerCase();
     const r = rootReal.toLowerCase();
-    return c === r || c.startsWith(r + path.sep);
+    const rPrefix = r.endsWith(path.sep) ? r : r + path.sep;
+    return c === r || c.startsWith(rPrefix);
   }
-  return candidateReal === rootReal || candidateReal.startsWith(rootReal + path.sep);
+  const rPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+  return candidateReal === rootReal || candidateReal.startsWith(rPrefix);
 }
 
 export async function collectSyncFiles({ excludeThreads = false, workspaceDir = getWorkspaceDir() } = {}) {
