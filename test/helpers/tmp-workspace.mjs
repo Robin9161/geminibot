@@ -2,6 +2,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { closeIndexDb } from "../../src/lib/index-db.mjs";
 
 /**
  * 创建隔离的临时 GeminiBot 工作区目录，并自动管理 GEMINIBOT_WORKSPACE 环境变量与跨平台清理。
@@ -22,6 +23,10 @@ export async function createTmpWorkspace({ prefix = "geminibot-test-", setEnv = 
   async function cleanup() {
     if (cleaned) return;
     cleaned = true;
+
+    try {
+      closeIndexDb(dir);
+    } catch {}
 
     if (setEnv) {
       if (hadPrevEnv) {

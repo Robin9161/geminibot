@@ -319,7 +319,7 @@ describe("Phase 3 · 自我认知内容真实性", () => {
         const mcpDig = (
           await mcp.callTool("app_calendar", {
             action: "catchup_digest",
-            items: [{ date: "2026-12-05", roleName: "日记师", domain: "records", headline: "测试记录" }],
+            items: [{ date: "2026-12-05", roleName: "日记师", domain: "records", headline: "测试记录", unread: true }],
           })
         ).result.structuredContent;
         assert.equal(mcpDig.ok, false);

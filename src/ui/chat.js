@@ -1,6 +1,6 @@
 import { renderAvatarHtml } from "../avatars-data.js";
 import { icon } from "../icons.js";
-import { callTool } from "./api.js";
+import { callTool, mergeMessagesById } from "./api.js";
 import {
   botById,
   fmtDateKey,
@@ -21,6 +21,8 @@ function buildCommittedSig(state) {
     state.activeIsGroup ? "1" : "0",
     state.privacyMode ? "P1" : "P0",
     state.studio?.userProfile?.nickname || "",
+    state.threadHasMore ? "M1" : "M0",
+    state.loadingOlderMessages ? "L1" : "L0",
     String(msgs.length),
   ];
   for (let i = 0; i < msgs.length; i++) {
@@ -376,6 +378,47 @@ export function renderPipeRailDOM(ctx) {
   });
 }
 
+export async function loadOlderMessages(ctx) {
+  const { app, state } = ctx;
+  if (state.loadingOlderMessages || !state.threadHasMore || !state.activeThreadId) return false;
+  const oldestMsg = (state.messages || [])[0];
+  if (!oldestMsg?.id) return false;
+
+  const tid = state.activeThreadId;
+  const msgBox = document.getElementById("gb-messages");
+  const prevDistFromBottom = msgBox ? Math.max(0, msgBox.scrollHeight - msgBox.scrollTop) : null;
+
+  state.loadingOlderMessages = true;
+  renderMessagesDOM(ctx);
+
+  try {
+    const res = await callTool(
+      app,
+      "app_get_thread",
+      { threadId: tid, beforeId: oldestMsg.id, limit: 80, markRead: false },
+      { actionLabel: "加载更早消息", showToast }
+    );
+    if (state.activeThreadId !== tid) return false;
+    if (!res.ok) return false;
+
+    const d = res.data || {};
+    const older = Array.isArray(d.messages) ? d.messages : [];
+    state.messages = mergeMessagesById(older, state.messages || []);
+    state.threadHasMore = Boolean(d.hasMore);
+    if (typeof d.totalCount === "number") state.threadTotalCount = d.totalCount;
+    return true;
+  } finally {
+    if (state.activeThreadId === tid) {
+      state.loadingOlderMessages = false;
+      renderMessagesDOM(ctx);
+      const latestBox = document.getElementById("gb-messages");
+      if (latestBox && prevDistFromBottom !== null) {
+        latestBox.scrollTop = Math.max(0, latestBox.scrollHeight - prevDistFromBottom);
+      }
+    }
+  }
+}
+
 export function renderMessagesDOM(ctx) {
   const { app, state, renderModalHost, refreshBootstrap, refreshDrawerIndex, openDrawerFor, openCanvasDoc, sendText, schedulePoll } = ctx;
   const inner = document.getElementById("gb-messages-inner");
@@ -592,6 +635,16 @@ export function renderMessagesDOM(ctx) {
         }),
       ];
 
+  if (state.threadHasMore && msgs.length) {
+    htmlParts.unshift(`
+      <div style="display:flex;justify-content:center;padding:4px 0 12px;">
+        <button type="button" id="btn-load-older" class="gb-btn" ${state.loadingOlderMessages ? "disabled" : ""}>
+          ${icon("clock", 13)}<span>${state.loadingOlderMessages ? "正在加载更早消息…" : "⬆️ 加载更早消息"}</span>
+        </button>
+      </div>
+    `);
+  }
+
   if (state.activeJob) {
     const j = state.activeJob;
     htmlParts.push(`
@@ -605,6 +658,9 @@ export function renderMessagesDOM(ctx) {
   inner.dataset.renderedThread = String(state.activeThreadId || "");
   inner.dataset.committedSig = committedSig;
 
+  inner.querySelector("#btn-load-older")?.addEventListener("click", () => {
+    void loadOlderMessages(ctx);
+  });
   bindStopButton(inner.querySelector("[data-streaming-bubble]"), ctx);
   inner.querySelectorAll("[data-mag-read]").forEach((b) =>
     b.addEventListener("click", () => {

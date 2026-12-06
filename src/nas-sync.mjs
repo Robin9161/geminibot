@@ -445,7 +445,18 @@ export function shouldSkipSyncPath(relPath, baseName, { excludeThreads = false }
   if (baseName.includes(".corrupt-")) return true;
   if (baseName.startsWith(".backup-v5-")) return true;
   if (baseName.startsWith(".writer.lock")) return true;
-  if (baseName.startsWith("index.db")) return true;
+  const lowerBase = baseName.toLowerCase();
+  if (
+    lowerBase.startsWith("index.db") ||
+    lowerBase === ".index.sqlite" ||
+    lowerBase === ".index.sqlite-wal" ||
+    lowerBase === ".index.sqlite-shm" ||
+    lowerBase.endsWith(".sqlite") ||
+    lowerBase.endsWith(".sqlite-wal") ||
+    lowerBase.endsWith(".sqlite-shm")
+  ) {
+    return true;
+  }
 
   const normRel = String(relPath || "").replace(/\\/g, "/");
   if (
@@ -541,6 +552,12 @@ export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false,
     "--exclude=.writer.lock*",
     "--exclude=.server-status.json",
     "--exclude=index.db*",
+    "--exclude=.index.sqlite",
+    "--exclude=.index.sqlite-wal",
+    "--exclude=.index.sqlite-shm",
+    "--exclude=*.sqlite",
+    "--exclude=*.sqlite-wal",
+    "--exclude=*.sqlite-shm",
     "--exclude=/state/inbox",
     "--exclude=/state/inbox/**",
     "--exclude=/state/logs",

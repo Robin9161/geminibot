@@ -81,6 +81,103 @@ export async function loadCalendarData({ app, state, renderMain }) {
   }
 }
 
+export async function loadCalendarYearData({ app, state, renderMain }) {
+  const startView = state.view;
+  const seq = (state.calYearLoadSeq = (state.calYearLoadSeq || 0) + 1);
+  const targetYear = String(state.calYear || state.calMonth?.slice(0, 4) || "2026");
+  state.calYear = targetYear;
+  state.calYearLoading = true;
+  state.calYearError = "";
+  renderMain();
+  try {
+    const res = await callTool(
+      app,
+      "app_calendar",
+      { action: "year", year: targetYear, domain: state.calFilter || "all" },
+      { silent: true }
+    );
+    if (seq !== state.calYearLoadSeq) return;
+    if (!res.ok) {
+      state.calYearError = res.error || "加载年度总览失败";
+      state.calYearData = null;
+    } else {
+      state.calYearData = res.data || null;
+      state.calYearError = "";
+    }
+  } finally {
+    if (seq === state.calYearLoadSeq) {
+      state.calYearLoading = false;
+      if (state.view === startView) renderMain();
+    }
+  }
+}
+
+export async function loadCalendarCompareData({ app, state, renderMain }) {
+  const startView = state.view;
+  const seq = (state.calCompareLoadSeq = (state.calCompareLoadSeq || 0) + 1);
+  const avail = state.calData?.availableMonths || [state.calMonth];
+  const monthB = state.calCompareMonthB || state.calMonth || avail[0];
+  const monthA = state.calCompareMonthA || avail.find((m) => m !== monthB) || monthB;
+  state.calCompareMonthA = monthA;
+  state.calCompareMonthB = monthB;
+  state.calCompareLoading = true;
+  state.calCompareError = "";
+  renderMain();
+  try {
+    const res = await callTool(
+      app,
+      "app_calendar",
+      { action: "compare", monthA, monthB },
+      { silent: true }
+    );
+    if (seq !== state.calCompareLoadSeq) return;
+    if (!res.ok) {
+      state.calCompareError = res.error || "跨月对比加载失败";
+      state.calCompareData = null;
+    } else {
+      state.calCompareData = res.data?.comparison || null;
+      state.calCompareError = "";
+    }
+  } finally {
+    if (seq === state.calCompareLoadSeq) {
+      state.calCompareLoading = false;
+      if (state.view === startView) renderMain();
+    }
+  }
+}
+
+export async function loadCalendarDigests({ app, state, renderMain }) {
+  const startView = state.view;
+  const seq = (state.calDigestsLoadSeq = (state.calDigestsLoadSeq || 0) + 1);
+  const res = await callTool(app, "app_calendar", { action: "digest_list" }, { silent: true });
+  if (seq !== state.calDigestsLoadSeq) return;
+  if (res.ok && Array.isArray(res.data?.digests)) {
+    state.calDigests = res.data.digests;
+    if (state.view === startView) renderMain?.();
+  }
+}
+
+function getIsoWeekForDateStr(dateStr) {
+  const parts = String(dateStr || "").split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return `${String(new Date().getUTCFullYear())}-W01`;
+  const [y, m, d] = parts;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const isoYear = dt.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNo = Math.ceil(((dt - yearStart) / 86_400_000 + 1) / 7);
+  return `${isoYear}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function getDefaultDigestPeriodForUi(level, state) {
+  const refDate = state.selectedCalDate || `${state.calMonth}-01`;
+  if (level === "daily") return refDate;
+  if (level === "weekly") return getIsoWeekForDateStr(refDate);
+  if (level === "yearly") return String(state.calYear || state.calMonth?.slice(0, 4) || "2026");
+  return state.calMonth || refDate.slice(0, 7);
+}
+
 function buildMoodSvg(curve = []) {
   const rated = curve.filter((p) => p.hasMood && Number.isInteger(Number(p.score)) && p.score >= 1 && p.score <= 5);
   if (!rated.length) {
@@ -257,6 +354,184 @@ function renderInsightsPanel(state) {
             : `<div style="font-size:12px;color:var(--fg-3);">点右上角按钮，把本月的日记、简报和复盘串起来做个小结。</div>`
         }
       </div>
+
+      ${renderPeriodDigestCard(state)}
+    </div>
+  `;
+}
+
+function renderPeriodDigestCard(state) {
+  const lvl = state.calPeriodDigestLevel || "monthly";
+  const periodVal = state.calPeriodDigestPeriod || getDefaultDigestPeriodForUi(lvl, state);
+  const digests = Array.isArray(state.calDigests) ? state.calDigests : [];
+  const err = state.calPeriodDigestError || "";
+  const emptyMsg = state.calPeriodDigestEmptyMsg || "";
+
+  return `
+    <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("bookOpen", 15)}<span>多级摘要沉淀（日 / 周 / 月 / 年）</span></div>
+          <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">从真实日记、简报与决策沉淀可追溯 Markdown 摘要，绝不编造空周期</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <select id="cal-digest-level" class="gb-input" style="width:104px;padding:4px 8px;" aria-label="选择摘要级别">
+            <option value="daily" ${lvl === "daily" ? "selected" : ""}>每日摘要</option>
+            <option value="weekly" ${lvl === "weekly" ? "selected" : ""}>每周摘要</option>
+            <option value="monthly" ${lvl === "monthly" ? "selected" : ""}>每月摘要</option>
+            <option value="yearly" ${lvl === "yearly" ? "selected" : ""}>年度摘要</option>
+          </select>
+          <input id="cal-digest-period" class="gb-input" style="width:128px;padding:4px 8px;" value="${escapeHtml(periodVal)}" placeholder="如 2026-12" aria-label="输入摘要周期" />
+          <button type="button" id="cal-period-digest-gen" class="gb-btn gb-btn-primary" ${state.calPeriodDigestLoading ? "disabled" : ""}>
+            ${icon("sparkles", 13)}<span>${state.calPeriodDigestLoading ? "生成中…" : "生成摘要"}</span>
+          </button>
+        </div>
+      </div>
+      ${
+        err
+          ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.35);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;" role="alert">
+              <span style="font-size:12px;color:#F87171;">摘要生成失败（未落盘假文件）：${escapeHtml(err)}</span>
+              <button type="button" id="cal-period-digest-retry" class="gb-mini-btn" style="color:#F87171;border-color:rgba(239,68,68,0.45);">重试</button>
+            </div>`
+          : emptyMsg
+          ? `<div style="padding:10px 12px;border-radius:10px;background:var(--bg-1);border:1px dashed var(--bd);font-size:12px;color:var(--fg-2);">${escapeHtml(emptyMsg)}</div>`
+          : ""
+      }
+      ${
+        digests.length
+          ? `<div style="display:flex;flex-direction:column;gap:8px;">
+              ${digests
+                .slice(0, 8)
+                .map(
+                  (d) => `<div style="padding:9px 12px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="gb-badge-sm" style="color:var(--accent);">${escapeHtml(d.level)}</span>
+                        <span style="font-weight:600;font-size:12.5px;">${escapeHtml(d.title || d.period)}</span>
+                        <span style="font-size:11px;color:var(--fg-3);">溯源 ${Array.isArray(d.sources) ? d.sources.length : 0} 份</span>
+                      </div>
+                      ${d.preview ? `<div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;">${escapeHtml(d.preview)}</div>` : ""}
+                    </div>
+                    <button type="button" class="gb-mini-btn" data-cal-open="${escapeHtml(d.relPath)}">${icon("bookOpen", 12)}<span>查看全文</span></button>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+          : `<div style="font-size:12px;color:var(--fg-3);">暂无已沉淀摘要，选择周期后点击「生成摘要」即可自动归纳真实记录。</div>`
+      }
+    </div>
+  `;
+}
+
+function renderYearPanel(state) {
+  if (state.calYearLoading && !state.calYearData) {
+    return renderViewFeedback({ loading: true, loadingText: "正在统计年度总览…" });
+  }
+  if (state.calYearError && !state.calYearData) {
+    return renderViewFeedback({
+      error: state.calYearError,
+      errorTitle: "加载年度总览失败",
+      retryId: "cal-year-retry",
+    });
+  }
+  const yd = state.calYearData;
+  if (!yd) {
+    return renderViewFeedback({ loading: true, loadingText: "正在加载年度总览…" });
+  }
+  const months = Array.isArray(yd.months) ? yd.months : [];
+  const maxCnt = Math.max(1, ...months.map((m) => Number(m.recordCount || 0) + Number(m.diaryCount || 0)));
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div class="gb-row-inline" style="font-weight:700;font-size:14px;">${icon("calendar", 16)}<span>${escapeHtml(yd.year)} 年度总览与活跃热力矩阵</span></div>
+        <select id="cal-year-sel" class="gb-input" style="width:110px;padding:4px 8px;" aria-label="选择年份">
+          ${(yd.availableYears || [yd.year]).map((y) => `<option value="${escapeHtml(y)}" ${y === yd.year ? "selected" : ""}>${escapeHtml(y)} 年</option>`).join("")}
+        </select>
+      </div>
+
+      <div class="gb-insight-kpis">
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">全年记录数</div><div style="font-size:22px;font-weight:800;margin-top:4px;">${yd.totalRecords || 0}</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">全年日记篇数</div><div style="font-size:22px;font-weight:800;margin-top:4px;color:#EC4899;">${yd.totalDiaries || 0}</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">活跃天数</div><div style="font-size:22px;font-weight:800;margin-top:4px;color:#10B981;">${yd.activeDaysTotal || 0}</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">全年平均情绪</div><div style="font-size:22px;font-weight:800;margin-top:4px;color:var(--accent);">${yd.avgMoodYear !== null && yd.avgMoodYear !== undefined ? `${yd.avgMoodYear}/5` : "未自评"}</div></div>
+      </div>
+
+      <div class="gb-year-grid">
+        ${months
+          .map((m) => {
+            const total = Number(m.recordCount || 0) + Number(m.diaryCount || 0);
+            const ratio = total > 0 ? Math.max(0.18, total / maxCnt) : 0;
+            const bgStyle = total > 0 ? `background:color-mix(in srgb, var(--accent) ${Math.round(ratio * 26)}%, var(--bg-2));border-color:color-mix(in srgb, var(--accent) ${Math.round(ratio * 55)}%, var(--bd));` : "";
+            return `<button type="button" class="gb-card" data-year-jump-ym="${escapeHtml(m.yearMonth)}" style="text-align:left;cursor:pointer;padding:12px;display:flex;flex-direction:column;gap:6px;${bgStyle}">
+              <div style="display:flex;justify-content:space-between;align-items:center;width:100%;">
+                <strong style="font-size:13px;">${escapeHtml(m.month)} 月</strong>
+                ${m.avgMood !== null && m.avgMood !== undefined ? `<span class="gb-badge-sm" style="color:var(--accent);">${m.avgMood}分</span>` : `<span style="font-size:11px;color:var(--fg-3);">无自评</span>`}
+              </div>
+              <div style="font-size:11.5px;color:var(--fg-1);">记录 ${m.recordCount || 0} · 日记 ${m.diaryCount || 0} · 活跃 ${m.activeDaysCount || 0} 天</div>
+              <div style="font-size:11px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;">${escapeHtml(m.themeSummary || "暂无主题记录")}</div>
+            </button>`;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function formatDeltaBadge(val, unit = "") {
+  if (val === null || val === undefined) return `<span class="gb-badge-sm">无对照</span>`;
+  const sign = val > 0 ? "+" : "";
+  const col = val > 0 ? "#10B981" : val < 0 ? "#F59E0B" : "var(--fg-2)";
+  return `<span class="gb-badge-sm" style="color:${col};">${sign}${val}${unit}</span>`;
+}
+
+function renderComparePanel(state) {
+  const avail = state.calData?.availableMonths || [state.calMonth];
+  const monthB = state.calCompareMonthB || state.calMonth || avail[0];
+  const monthA = state.calCompareMonthA || avail.find((m) => m !== monthB) || monthB;
+  const cmp = state.calCompareData;
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="gb-card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("barChart", 15)}<span>跨月对比分析</span></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="cal-cmp-a" class="gb-input" style="width:115px;padding:4px 8px;" value="${escapeHtml(monthA)}" placeholder="YYYY-MM" aria-label="基准月份 A" />
+          <span style="font-size:12px;color:var(--fg-3);">对比</span>
+          <input id="cal-cmp-b" class="gb-input" style="width:115px;padding:4px 8px;" value="${escapeHtml(monthB)}" placeholder="YYYY-MM" aria-label="目标月份 B" />
+          <button type="button" id="cal-cmp-run" class="gb-btn gb-btn-primary" ${state.calCompareLoading ? "disabled" : ""}>${state.calCompareLoading ? "对比中…" : "开始对比"}</button>
+        </div>
+      </div>
+
+      ${
+        state.calCompareLoading && !cmp
+          ? renderViewFeedback({ loading: true, loadingText: "正在生成跨月对比…" })
+          : state.calCompareError
+          ? renderViewFeedback({ error: state.calCompareError, errorTitle: "跨月对比失败", retryId: "cal-cmp-retry" })
+          : !cmp
+          ? renderViewFeedback({ empty: true, emptyTitle: "选择两个月份开始对比", emptyDesc: "支持查看记录量变化、真实自评情绪差值、关键词升降与选题转化对照。" })
+          : `<div class="gb-insight-kpis">
+              <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">记录数变化 (${escapeHtml(cmp.monthA)} → ${escapeHtml(cmp.monthB)})</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:20px;">${cmp.summaryA?.totalRecords ?? 0} → ${cmp.summaryB?.totalRecords ?? 0}</strong>${formatDeltaBadge(cmp.recordDelta)}</div></div>
+              <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">日记篇数变化</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:20px;">${cmp.summaryA?.diaryCount ?? 0} → ${cmp.summaryB?.diaryCount ?? 0}</strong>${formatDeltaBadge(cmp.diaryDelta)}</div></div>
+              <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">成品沉淀变化</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:20px;">${cmp.summaryA?.artifactCount ?? 0} → ${cmp.summaryB?.artifactCount ?? 0}</strong>${formatDeltaBadge(cmp.artifactDelta)}</div></div>
+              <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">平均自评情绪</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:18px;">${cmp.avgMoodA ?? "无"} → ${cmp.avgMoodB ?? "无"}</strong>${formatDeltaBadge(cmp.moodDelta, "分")}</div></div>
+            </div>
+            <div class="gb-cal-split">
+              <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;">
+                <div style="font-weight:700;font-size:13px;">关键词增减</div>
+                <div style="font-size:12px;color:#10B981;">新增焦点：${(cmp.keywordsDiff?.addedInB || []).map((k) => `#${escapeHtml(k.word)}(${k.count})`).join("、") || "无"}</div>
+                <div style="font-size:12px;color:var(--fg-3);">淡出焦点：${(cmp.keywordsDiff?.removedFromA || []).map((k) => `#${escapeHtml(k.word)}(${k.count})`).join("、") || "无"}</div>
+                <div style="font-size:12px;color:var(--fg-1);">热度上升：${(cmp.keywordsDiff?.rising || []).map((k) => `#${escapeHtml(k.word)}(+${k.delta})`).join("、") || "无"}</div>
+              </div>
+              <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;">
+                <div style="font-weight:700;font-size:13px;">选题漏斗对照 (${escapeHtml(cmp.monthA)} vs ${escapeHtml(cmp.monthB)})</div>
+                <div style="font-size:12px;color:var(--fg-2);">待写：${cmp.funnelCompare?.monthA?.todo ?? 0} → ${cmp.funnelCompare?.monthB?.todo ?? 0}</div>
+                <div style="font-size:12px;color:var(--fg-2);">进行中：${cmp.funnelCompare?.monthA?.drafting ?? 0} → ${cmp.funnelCompare?.monthB?.drafting ?? 0}</div>
+                <div style="font-size:12px;color:var(--fg-2);">已发布：${cmp.funnelCompare?.monthA?.published ?? 0} → ${cmp.funnelCompare?.monthB?.published ?? 0}</div>
+                <div style="font-size:12px;color:var(--fg-2);">成品库：${cmp.funnelCompare?.monthA?.artifacts ?? 0} → ${cmp.funnelCompare?.monthB?.artifacts ?? 0}</div>
+              </div>
+            </div>`
+      }
     </div>
   `;
 }
@@ -333,6 +608,8 @@ export function renderCalendarView(state) {
           <div class="gb-seg">
             <button type="button" class="gb-seg-btn ${subTab === "calendar" ? "active" : ""}" data-cal-sub="calendar">${icon("calendar", 13)}<span>按天翻看</span></button>
             <button type="button" class="gb-seg-btn ${subTab === "insights" ? "active" : ""}" data-cal-sub="insights">${icon("barChart", 13)}<span>月度总结</span></button>
+            <button type="button" class="gb-seg-btn ${subTab === "year" ? "active" : ""}" data-cal-sub="year">${icon("sparkles", 13)}<span>年度总览</span></button>
+            <button type="button" class="gb-seg-btn ${subTab === "compare" ? "active" : ""}" data-cal-sub="compare">${icon("compass", 13)}<span>双月对比</span></button>
           </div>
           <select id="cal-month-sel" class="gb-input" style="width:120px;max-width:100%;padding:5px 8px;" aria-label="选择月份">
             ${(cd.availableMonths || [cd.yearMonth]).map((ym) => `<option value="${escapeHtml(ym)}" ${ym === cd.yearMonth ? "selected" : ""}>${escapeHtml(ym)}</option>`).join("")}
@@ -341,7 +618,7 @@ export function renderCalendarView(state) {
         </div>
       </div>
 
-      ${subTab === "insights" ? renderInsightsPanel(state) : `
+      ${subTab === "insights" ? renderInsightsPanel(state) : subTab === "year" ? renderYearPanel(state) : subTab === "compare" ? renderComparePanel(state) : `
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -376,6 +653,8 @@ export function renderCalendarView(state) {
                 <div style="font-size:12.5px;color:#F87171;">总结未能生成（未展示虚假兜底卡片）：${escapeHtml(digestErr)}</div>
                 <button type="button" id="cal-digest-retry" class="gb-mini-btn" style="color:#F87171;border-color:rgba(239,68,68,0.45);">重试</button>
               </div>`
+            : digest?.empty
+            ? `<div style="padding:12px 15px;border-top:1px solid var(--bd);font-size:12.5px;color:var(--fg-2);">${escapeHtml(digest.message || "当前没有未读条目，无需生成补课总结")}</div>`
             : digest
             ? `<div style="padding:14px 15px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:12px;">
                 <div class="gb-grid-3">
@@ -397,6 +676,13 @@ export function renderCalendarView(state) {
                   <div class="gb-row-inline" style="font-size:12px;color:var(--fg-1);line-height:1.6;">${icon("compass", 14)}<strong>近期节奏：</strong><span>${escapeHtml(digest.pulse || "")}</span></div>
                   <div style="display:flex;gap:5px;flex-wrap:wrap;">${(digest.keywords || []).map((k) => `<span class="gb-badge-sm">#${escapeHtml(k)}</span>`).join("")}</div>
                 </div>
+                ${
+                  Array.isArray(digest.coveredIds) && digest.coveredIds.length
+                    ? `<div style="display:flex;justify-content:flex-end;">
+                        <button type="button" id="cal-digest-mark-read" class="gb-btn gb-btn-primary">${icon("check", 13)}<span>✓ 一键将这些条目全部标为已读 (${digest.coveredIds.length})</span></button>
+                      </div>`
+                    : ""
+                }
               </div>`
             : ""
         }
@@ -526,10 +812,87 @@ export function bindCalendarView(ctx) {
 
   host.querySelectorAll("[data-cal-sub]").forEach((b) =>
     b.addEventListener("click", () => {
-      state.calSubView = b.dataset.calSub;
+      const nextSub = b.dataset.calSub;
+      state.calSubView = nextSub;
       renderMain();
+      if (nextSub === "year") void loadCalendarYearData(ctx);
+      else if (nextSub === "compare") void loadCalendarCompareData(ctx);
+      else if (nextSub === "insights") void loadCalendarDigests(ctx);
     })
   );
+
+  host.querySelector("#cal-year-sel")?.addEventListener("change", (e) => {
+    state.calYear = e.target.value;
+    void loadCalendarYearData(ctx);
+  });
+  host.querySelector("#cal-year-retry")?.addEventListener("click", () => {
+    void loadCalendarYearData(ctx);
+  });
+  host.querySelectorAll("[data-year-jump-ym]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.calMonth = b.dataset.yearJumpYm;
+      state.calSubView = "calendar";
+      void loadCalendarData(ctx);
+    })
+  );
+
+  const triggerCompare = () => {
+    const a = host.querySelector("#cal-cmp-a")?.value.trim();
+    const b = host.querySelector("#cal-cmp-b")?.value.trim();
+    if (a) state.calCompareMonthA = a;
+    if (b) state.calCompareMonthB = b;
+    void loadCalendarCompareData(ctx);
+  };
+  host.querySelector("#cal-cmp-run")?.addEventListener("click", triggerCompare);
+  host.querySelector("#cal-cmp-retry")?.addEventListener("click", () => void loadCalendarCompareData(ctx));
+
+  host.querySelector("#cal-digest-level")?.addEventListener("change", (e) => {
+    state.calPeriodDigestLevel = e.target.value;
+    state.calPeriodDigestPeriod = getDefaultDigestPeriodForUi(state.calPeriodDigestLevel, state);
+    state.calPeriodDigestEmptyMsg = "";
+    state.calPeriodDigestError = "";
+    renderMain();
+  });
+  host.querySelector("#cal-digest-period")?.addEventListener("input", (e) => {
+    state.calPeriodDigestPeriod = e.target.value;
+  });
+
+  const runPeriodDigest = async () => {
+    const startView = state.view;
+    const lvl = host.querySelector("#cal-digest-level")?.value || state.calPeriodDigestLevel || "monthly";
+    const per = host.querySelector("#cal-digest-period")?.value.trim() || state.calPeriodDigestPeriod || getDefaultDigestPeriodForUi(lvl, state);
+    state.calPeriodDigestLevel = lvl;
+    state.calPeriodDigestPeriod = per;
+    state.calPeriodDigestLoading = true;
+    state.calPeriodDigestError = "";
+    state.calPeriodDigestEmptyMsg = "";
+    renderMain();
+    try {
+      const res = await callTool(
+        app,
+        "app_calendar",
+        { action: "digest_generate", level: lvl, period: per },
+        { silent: true }
+      );
+      const sc = res.data || {};
+      if (!res.ok || sc.degraded) {
+        state.calPeriodDigestError = res.error || sc.error || "生成摘要失败";
+        showToast("⚠️ " + state.calPeriodDigestError);
+      } else if (sc.empty) {
+        state.calPeriodDigestEmptyMsg = sc.message || "该周期暂无可用记录，未生成摘要";
+        showToast(state.calPeriodDigestEmptyMsg);
+      } else {
+        state.calPeriodDigestResult = sc;
+        showToast("✨ 已生成并保存摘要");
+        await loadCalendarDigests(ctx);
+      }
+    } finally {
+      state.calPeriodDigestLoading = false;
+      if (state.view === startView) renderMain();
+    }
+  };
+  host.querySelector("#cal-period-digest-gen")?.addEventListener("click", runPeriodDigest);
+  host.querySelector("#cal-period-digest-retry")?.addEventListener("click", runPeriodDigest);
 
   const runNarrative = async () => {
     state.insNarrLoading = true;
@@ -599,16 +962,25 @@ export function bindCalendarView(ctx) {
     state.calDigestError = "";
     renderMain();
     try {
-      const items = Object.values(state.calData?.days || {}).flat().slice(0, 20);
-      const res = await callTool(
-        app,
-        "app_calendar",
-        { action: "catchup_digest", items, rangeLabel: `${state.calMonth} 近期总结` },
-        { silent: true }
-      );
+      const monthUnread = Object.values(state.calData?.days || {})
+        .flat()
+        .filter((x) => x && x.unread === true)
+        .slice(0, 20);
+      const reqArgs = monthUnread.length
+        ? { action: "catchup_digest", items: monthUnread, rangeLabel: `${state.calMonth} 未读总结` }
+        : { action: "catchup_digest", rangeLabel: "全维未读汇总" };
+      const res = await callTool(app, "app_calendar", reqArgs, { silent: true });
       const sc = res.data || {};
-      if (!res.ok || sc.degraded || !sc.digest) {
+      if (!res.ok || sc.degraded) {
         state.calDigestError = res.error || sc.error || "跨天总结生成失败";
+        state.calDigest = null;
+        showToast("⚠️ " + state.calDigestError);
+      } else if (sc.empty) {
+        state.calDigestError = "";
+        state.calDigest = { empty: true, message: sc.message || "当前没有未读条目，无需生成补课总结" };
+        showToast(state.calDigest.message);
+      } else if (!sc.digest) {
+        state.calDigestError = "跨天总结生成失败";
         state.calDigest = null;
         showToast("⚠️ " + state.calDigestError);
       } else {
@@ -623,6 +995,21 @@ export function bindCalendarView(ctx) {
   };
   host.querySelector("#cal-gen-digest")?.addEventListener("click", runDigest);
   host.querySelector("#cal-digest-retry")?.addEventListener("click", runDigest);
+  host.querySelector("#cal-digest-mark-read")?.addEventListener("click", async () => {
+    const ids = Array.isArray(state.calDigest?.coveredIds) ? state.calDigest.coveredIds : [];
+    if (!ids.length) return;
+    const res = await callTool(
+      app,
+      "app_calendar",
+      { action: "mark_read", ids },
+      { actionLabel: "标为已读", showToast }
+    );
+    if (!res.ok) return;
+    if (state.calDigest) state.calDigest.coveredIds = [];
+    await refreshBootstrap?.();
+    await loadCalendarData(ctx);
+    showToast("✓ 已将本次总结涵盖的条目全部标为已读");
+  });
 
   host.querySelectorAll("[data-cal-mood]").forEach((b) => {
     b.addEventListener("click", async () => {

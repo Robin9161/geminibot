@@ -854,6 +854,8 @@ html, body {
 /* Today Hub & Calendar & DIY Grids */
 .gb-grid-6 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 14px; }
 .gb-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px; }
+.gb-otd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 10px; }
+.gb-year-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .gb-cast-card {
   background: var(--bg-2);
   border: 1px solid var(--bd);
@@ -1308,6 +1310,7 @@ html, body {
   .gb-card { padding: 14px 12px; }
   .gb-msg-content, .gb-msg.user .gb-msg-content { max-width: 100%; }
   .gb-atlas-grid { grid-template-columns: 1fr; }
+  .gb-year-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .gb-insight-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .gb-form-row { flex-direction: column; }
   .gb-form-2col,
