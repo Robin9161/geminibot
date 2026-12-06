@@ -373,3 +373,83 @@ export function renderViewFeedback({
   }
   return "";
 }
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export function getFocusableElements(container) {
+  if (!container) return [];
+  return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((el) => {
+    if (el.disabled) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    return true;
+  });
+}
+
+export function attachFocusTrap(dialogEl, onEscape) {
+  if (!dialogEl) return;
+  dialogEl.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onEscape?.();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusables = getFocusableElements(dialogEl);
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = dialogEl.ownerDocument?.activeElement;
+    if (e.shiftKey) {
+      if (!dialogEl.contains(active) || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!dialogEl.contains(active) || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+const hostFocusTracker = new WeakMap();
+
+/**
+ * 统一追踪浮层宿主开启前的焦点、更新初焦并在关闭后自动归还焦点。
+ */
+export function manageDialogFocus(host, isOpen, sig, resolveInitialFocus) {
+  if (!host) return null;
+  let tracker = hostFocusTracker.get(host);
+  if (!tracker) {
+    tracker = { returnEl: null, lastDialogSig: "" };
+    hostFocusTracker.set(host, tracker);
+  }
+  const doc = host.ownerDocument || document;
+  if (!isOpen) {
+    const ret = tracker.returnEl;
+    tracker.returnEl = null;
+    tracker.lastDialogSig = "";
+    if (ret && ret.isConnected && typeof ret.focus === "function") {
+      try {
+        ret.focus();
+      } catch {}
+    }
+    return tracker;
+  }
+  if (!tracker.returnEl) {
+    const active = doc.activeElement;
+    if (active && !host.contains(active)) {
+      tracker.returnEl = active;
+    }
+  }
+  if (sig && tracker.lastDialogSig !== sig) {
+    tracker.lastDialogSig = sig;
+    const target = typeof resolveInitialFocus === "function" ? resolveInitialFocus(host) : null;
+    target?.focus?.();
+  }
+  return tracker;
+}

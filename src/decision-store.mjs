@@ -954,10 +954,12 @@ export async function computeWordsVsActions({
 
   const recentDiaries = [];
   for (const d of diaryList) {
+    if (d.private) continue;
     if (d.date && d.date < cutoffDate) continue;
     const raw = await fs.readFile(d.absPath, "utf-8").catch(() => "");
     if (!raw.trim()) continue;
     const { frontmatter, body } = parseDiaryFrontmatter(raw);
+    if (frontmatter.private) continue;
     recentDiaries.push({
       relPath: d.relPath,
       date: d.date || frontmatter.date || "",

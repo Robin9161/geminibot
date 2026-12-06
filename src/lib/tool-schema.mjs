@@ -203,6 +203,7 @@ export const TOOL_SCHEMAS = {
         "read",
         "save",
         "set_diary_mood",
+        "set_diary_private",
         "search",
         "ref_search",
         "topic_add",
@@ -216,6 +217,7 @@ export const TOOL_SCHEMAS = {
       relPath: z.string().nullish(),
       date: z.string().nullish(),
       mood: z.number().int().min(1).max(5).nullish(),
+      private: z.boolean().nullish(),
       content: z.string().nullish(),
       query: z.string().nullish(),
       kinds: z.array(z.string()).nullish(),
@@ -242,6 +244,22 @@ export const TOOL_SCHEMAS = {
           path: ["relPath"],
           message: "set_diary_mood 需要 relPath 或 date",
         });
+      }
+      if (val.action === "set_diary_private") {
+        if (!String(val.relPath || "").trim() && !String(val.date || "").trim()) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["relPath"],
+            message: "set_diary_private 需要 relPath 或 date",
+          });
+        }
+        if (typeof val.private !== "boolean") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["private"],
+            message: "set_diary_private 需要布尔值 private",
+          });
+        }
       }
       if (["topic_status", "topic_delete", "topic_update"].includes(val.action) && !String(val.topicId || "").trim()) {
         ctx.addIssue({
@@ -305,18 +323,39 @@ export const TOOL_SCHEMAS = {
 
   app_studio_config: z
     .object({
-      action: z.enum(["update_studio", "apply_industry_pack", "export_pack", "import_pack", "get_usage"]),
+      action: z.enum([
+        "update_studio",
+        "apply_industry_pack",
+        "install_role_pack",
+        "import_markdown",
+        "export_pack",
+        "import_pack",
+        "get_usage",
+      ]),
       data: openObject.optional(),
       packId: z.string().nullish(),
       packJson: z.string().nullish(),
+      applyModules: z.boolean().nullish(),
+      sourceDir: z.string().nullish(),
+      botId: z.string().nullish(),
+      maxFiles: z.number().int().min(1).max(1000).nullish(),
+      force: z.boolean().nullish(),
+      days: z.number().int().min(1).max(30).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
-      if (val.action === "apply_industry_pack" && !String(val.packId || "").trim()) {
+      if ((val.action === "apply_industry_pack" || val.action === "install_role_pack") && !String(val.packId || "").trim()) {
         ctx.addIssue({
           code: "custom",
           path: ["packId"],
-          message: "apply_industry_pack 需要 packId",
+          message: `${val.action} 需要 packId`,
+        });
+      }
+      if (val.action === "import_markdown" && !String(val.sourceDir || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourceDir"],
+          message: "import_markdown 需要非空 sourceDir",
         });
       }
       if (val.action === "import_pack" && !String(val.packJson || "").trim()) {
@@ -382,6 +421,7 @@ export const TOOL_SCHEMAS = {
         "snapshot",
         "snapshots",
         "detect_patterns",
+        "onboarding_interview",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -393,6 +433,7 @@ export const TOOL_SCHEMAS = {
       rejectIds: z.array(z.string()).nullish(),
       yearMonth: z.string().nullish(),
       minCount: z.number().int().min(2).max(20).nullish(),
+      answers: z.union([z.array(z.unknown()), openObject]).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -404,6 +445,13 @@ export const TOOL_SCHEMAS = {
           code: "custom",
           path: ["itemId"],
           message: `action=${val.action} 需要 itemId`,
+        });
+      }
+      if (val.action === "onboarding_interview" && !val.answers) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["answers"],
+          message: "onboarding_interview 需要 answers",
         });
       }
     }),

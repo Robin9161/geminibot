@@ -1,5 +1,7 @@
 import { icon } from "./icons.js";
-import { getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
+import { summarizeQuotaBreakdown } from "./lib/quota-core.mjs";
+import { ROLE_PACKS } from "./lib/role-packs.mjs";
+import { getLocalDate, getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
 import { callTool } from "./ui/api.js";
 import { openConfirmDialog, renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
@@ -29,6 +31,8 @@ export function renderDiyView(state) {
   const profile = studio.userProfile || {};
   const mods = studio.modules || {};
   const packs = Object.values(state.industryPacks || {});
+  const rolePacks = Array.isArray(state.rolePacks) && state.rolePacks.length ? state.rolePacks : ROLE_PACKS;
+  const existingBotIds = new Set((state.bots || []).map((b) => b.id));
   const routines = (state.bots || []).filter((b) => !b.archived && b.routine);
   const usage = state.quotaUsage;
   const tab = state.diyTab || "appearance";
@@ -42,10 +46,11 @@ export function renderDiyView(state) {
           <button type="button" id="btn-mobile-sb-open" class="gb-icon-btn gb-mobile-menu-btn" title="打开侧边栏" aria-label="打开侧边栏">${icon("panelOpen", 16)}</button>
           <div style="min-width:0;">
             <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("sliders", 20)}<span>DIY 设置</span></h1>
-            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">改外观、填资料、设定时任务、选模型、连飞书和 NAS 备份</div>
+            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">改外观、填资料、装角色包、额度预算与隐私数据边界</div>
           </div>
         </div>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="diy-reopen-onboarding" class="gb-btn">${icon("sparkles", 14)}<span>重新打开新手引导</span></button>
           <button type="button" id="diy-export-json" class="gb-btn">${icon("download", 14)}<span>导出配置模板</span></button>
         </div>
       </div>
@@ -54,9 +59,10 @@ export function renderDiyView(state) {
         <button type="button" role="tab" aria-selected="${tab === "appearance" ? "true" : "false"}" class="gb-seg-btn ${tab === "appearance" ? "active" : ""}" data-diy-tab="appearance">${icon("palette", 13)}<span>外观</span></button>
         <button type="button" role="tab" aria-selected="${tab === "profile" ? "true" : "false"}" class="gb-seg-btn ${tab === "profile" ? "active" : ""}" data-diy-tab="profile">${icon("user", 13)}<span>我的资料</span></button>
         <button type="button" role="tab" aria-selected="${tab === "routines" ? "true" : "false"}" class="gb-seg-btn ${tab === "routines" ? "active" : ""}" data-diy-tab="routines">${icon("clock", 13)}<span>定时任务</span></button>
-        <button type="button" role="tab" aria-selected="${tab === "models" ? "true" : "false"}" class="gb-seg-btn ${tab === "models" ? "active" : ""}" data-diy-tab="models">${icon("cpu", 13)}<span>模型设置</span></button>
+        <button type="button" role="tab" aria-selected="${tab === "models" ? "true" : "false"}" class="gb-seg-btn ${tab === "models" ? "active" : ""}" data-diy-tab="models">${icon("cpu", 13)}<span>额度与模型</span></button>
         <button type="button" role="tab" aria-selected="${tab === "feishu" ? "true" : "false"}" class="gb-seg-btn ${tab === "feishu" ? "active" : ""}" data-diy-tab="feishu">${icon("smartphone", 13)}<span>连飞书</span></button>
         <button type="button" role="tab" aria-selected="${tab === "nas" ? "true" : "false"}" class="gb-seg-btn ${tab === "nas" ? "active" : ""}" data-diy-tab="nas">${icon("hardDrive", 13)}<span>NAS 备份</span></button>
+        <button type="button" role="tab" aria-selected="${tab === "privacy" ? "true" : "false"}" class="gb-seg-btn ${tab === "privacy" ? "active" : ""}" data-diy-tab="privacy">${icon("shield", 13)}<span>隐私与数据边界</span></button>
       </div>
 
       ${
@@ -123,6 +129,27 @@ export function renderDiyView(state) {
               </div>
 
               <div style="border-top:1px solid var(--bd);padding-top:12px;">
+                <div class="gb-field-label">场景角色包（幂等增量安装，绝不覆盖你已有定制角色）</div>
+                <div class="gb-preset-grid">
+                  ${rolePacks
+                    .map((pk) => {
+                      const installed = (pk.bots || []).every((b) => existingBotIds.has(b.id));
+                      return `<button type="button" class="gb-preset-card" data-install-role-pack="${escapeHtml(pk.id)}" style="${installed ? "border-color:rgba(16,185,129,0.45);" : ""}">
+                        <span class="gb-cmd-ico">${escapeHtml(pk.icon)}</span>
+                        <div style="min-width:0;flex:1;">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                            <strong style="font-size:12.5px;">${escapeHtml(pk.name)}</strong>
+                            <span class="gb-badge-sm" style="color:${installed ? "#10B981" : "var(--accent)"};">${installed ? "已装入" : "+ 安装"}</span>
+                          </div>
+                          <div style="font-size:11px;color:var(--fg-2);margin-top:2px;">${escapeHtml(pk.desc)}</div>
+                        </div>
+                      </button>`;
+                    })
+                    .join("")}
+                </div>
+              </div>
+
+              <div style="border-top:1px solid var(--bd);padding-top:12px;">
                 <div class="gb-field-label">自定义 4 个模块名称</div>
                 <div class="gb-form-4col">
                   ${["records", "board", "briefs", "reflect"]
@@ -150,6 +177,10 @@ export function renderDiyView(state) {
                 <div><span class="gb-field-label">你的职业 / 在做的事</span><input id="prof-role" class="gb-input" value="${escapeHtml(profile.role || "")}" /></div>
               </div>
               <div><span class="gb-field-label">最近在忙什么（目标、重点）</span><input id="prof-focus" class="gb-input" value="${escapeHtml(profile.currentFocus || "")}" /></div>
+              <div>
+                <span class="gb-field-label">早报关注主题（可选；留空即不自动推送早报）</span>
+                <input id="prof-brief-focus" class="gb-input" value="${escapeHtml(studio.briefFocus || "")}" placeholder="例如：宏观经济与产品设计、新能源产业链" />
+              </div>
               <div><span class="gb-field-label">通用沟通要求</span><textarea id="prof-rules" class="gb-input" rows="3">${escapeHtml(profile.globalRules || "")}</textarea></div>
               <div><button type="button" id="diy-save-prof" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存资料</span></button></div>
             </div>`
@@ -165,6 +196,14 @@ export function renderDiyView(state) {
                   <div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">开启后暂停所有每日定时任务，回来再关掉就行。</div>
                 </div>
                 <button type="button" id="diy-tog-vac" class="gb-btn ${studio.vacationMode ? "gb-btn-primary" : ""}">${studio.vacationMode ? "休假开启中（点此恢复）" : "当前正常（点此休假）"}</button>
+              </div>
+              <div style="padding:10px 12px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:8px;">
+                <div style="font-weight:700;font-size:13px;">📰 早报关注主题（<code>studio.briefFocus</code>）</div>
+                <div style="font-size:11.5px;color:var(--fg-2);">只有填写了关注主题（或角色单独写明指令）时，<code>morning_brief</code> 早报才会触发；留空则彻底禁用默认早报。</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <input id="diy-brief-focus" class="gb-input" style="flex:1 1 220px;min-width:0;" value="${escapeHtml(studio.briefFocus || "")}" placeholder="留空不推送；输入如：宏观经济与产品设计" />
+                  <button type="button" id="diy-save-brief-focus" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存早报主题</span></button>
+                </div>
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;">
                 ${
@@ -202,14 +241,44 @@ export function renderDiyView(state) {
                 autoFallback: true,
                 geminiThreshold: 20,
                 fallbackModel: "claude-sonnet-5-5-medium",
+                backgroundModel: "gemini-4-neon-low",
+                dailyBudgetCap: null,
+                dailyBackgroundCap: 20,
                 usageStats: {},
+                dailyUsage: {},
               };
-              const stats = Object.values(routing.usageStats || {}).sort((a, b) => (b.calls || 0) - (a.calls || 0));
+              const breakdown =
+                usage?.breakdown ||
+                state.quotaSummary ||
+                summarizeQuotaBreakdown({ studio, bots: state.bots || [] }, { days: 14, today: getLocalDate() });
+              const budget = breakdown.budget || {};
+              const customModels = Array.isArray(studio.customModels) ? studio.customModels : [];
+              const lowTierOptions = (state.models || []).filter(
+                (m) => m && !/-(?:high|xhigh|medium)$/i.test(m.id) && (m.tier === "low" || /-low$/i.test(m.id))
+              );
+              const taskLabels = [
+                ["chat", "对话"],
+                ["routine", "例行"],
+                ["digest", "摘要"],
+                ["atlas", "画像"],
+                ["rewrite", "改写"],
+                ["compare", "对比"],
+                ["other", "其他"],
+              ];
+              const trendMax = Math.max(1, ...(breakdown.trend || []).map((t) => Number(t.totalCalls || 0)));
               return `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+                ${
+                  budget.pausedByBudget
+                    ? `<div role="alert" style="padding:11px 13px;border-radius:10px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.55);color:#F59E0B;font-size:12.5px;line-height:1.5;">
+                        ⏸️ <strong>预算熔断已生效：</strong>${escapeHtml(budget.pausedReason || "达到每日预算上限后自动暂停后台例行与自动提案（手动对话将展示提醒）")}。次日日期变更将自动恢复，或调整下方预算上限立即解除。
+                      </div>`
+                    : ""
+                }
+
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
                   <div style="min-width:0;flex:1 1 240px;">
-                    <div style="font-weight:700;font-size:13px;">默认模型</div>
-                    <div style="font-size:11.5px;color:var(--fg-2);">每个角色可以在自己的「设定」里单独选模型；没单独选的会用这里的默认模型。</div>
+                    <div style="font-weight:700;font-size:13px;">默认对话模型</div>
+                    <div style="font-size:11.5px;color:var(--fg-2);">每个角色可以在自己的「设定」里单独选模型；后台自动任务已强制收敛到低档模型以省额度。</div>
                   </div>
                   <select id="diy-def-model" class="gb-input gb-select-fit-sm" aria-label="选择全局默认模型">
                     ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${studio.defaultModel === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`).join("")}
@@ -218,7 +287,7 @@ export function renderDiyView(state) {
 
                 <div style="border-top:1px solid var(--bd);padding-top:12px;">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
-                    <span class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>模型额度余量</span></span>
+                    <span class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>模型额度余量与今日预算水位</span></span>
                     <button type="button" id="diy-refresh-usage" class="gb-mini-btn" ${diyLoad.models ? "disabled" : ""}>${icon("refresh", 12)}<span>${diyLoad.models ? "刷新中…" : "刷新额度"}</span></button>
                   </div>
                   ${
@@ -228,30 +297,45 @@ export function renderDiyView(state) {
                       ? renderViewFeedback({ error: diyErr.models, errorTitle: "配额查询失败", retryId: "diy-usage-retry" })
                       : usage?.ok && usage.mode === "local_counter" && !usage.quotaKnown
                       ? `<div style="padding:12px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);color:var(--fg-2);font-size:12px;">
-                          <strong>本地计数模式：</strong>${escapeHtml(usage.note || "当前 CLI 未返回远端配额明细，以下仅展示本地调用统计。")}
+                          <strong>本地计数模式：</strong>${escapeHtml(usage.note || "当前 CLI 未返回远端配额明细，以下展示本地真实调用透视。")}
                         </div>`
                       : usage?.ok
                       ? `<div class="gb-form-2col">
                           <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
                             <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Gemini 4 额度</strong><span>本周剩余 ${usage.geminiWeekly ?? "--"}%</span></div>
                             <div style="height:6px;border-radius:99px;background:var(--bg-3);overflow:hidden;"><div style="height:100%;width:${usage.geminiWeekly ?? 0}%;background:#3B82F6;"></div></div>
-                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.geminiFiveHour ?? "--"}%（适合搜资料、做调研）</div>
+                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.geminiFiveHour ?? "--"}%</div>
                           </div>
                           <div style="padding:11px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);">
                             <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;"><strong>Claude 5.5 额度</strong><span style="color:#10B981;">本周剩余 ${usage.claudeWeekly ?? "--"}%</span></div>
                             <div style="height:6px;border-radius:99px;background:var(--bg-3);overflow:hidden;"><div style="height:100%;width:${usage.claudeWeekly ?? 0}%;background:#10B981;"></div></div>
-                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.claudeFiveHour ?? "--"}%（适合写日记、改文章）</div>
+                            <div style="font-size:11px;color:var(--fg-3);margin-top:5px;">5 小时窗口剩余：${usage.claudeFiveHour ?? "--"}%</div>
                           </div>
                         </div>`
                       : `<div style="padding:12px;border-radius:10px;background:var(--bg-1);color:var(--fg-2);font-size:12px;">${usage?.error ? `读取配额失败：${escapeHtml(usage.error)}` : "点右上角「刷新额度」查看当前可用余量。"}</div>`
                   }
+
+                  <div class="gb-form-3col" style="margin-top:10px;">
+                    <div style="padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                      <div style="font-size:11px;color:var(--fg-3);">今日总调用 / 总上限</div>
+                      <div style="font-size:18px;font-weight:800;margin-top:3px;">${breakdown.todayUsage?.totalCalls || 0} <span style="font-size:12px;font-weight:500;color:var(--fg-2);">/ ${budget.dailyBudgetCap ?? "不限"}</span></div>
+                    </div>
+                    <div style="padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                      <div style="font-size:11px;color:var(--fg-3);">今日后台自动任务 / 上限</div>
+                      <div style="font-size:18px;font-weight:800;margin-top:3px;color:${budget.pausedByBudget ? "#F59E0B" : "var(--fg-0)"};">${breakdown.todayUsage?.backgroundCalls || 0} <span style="font-size:12px;font-weight:500;color:var(--fg-2);">/ ${budget.dailyBackgroundCap ?? "不限"}</span></div>
+                    </div>
+                    <div style="padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                      <div style="font-size:11px;color:var(--fg-3);">累计记录调用</div>
+                      <div style="font-size:18px;font-weight:800;margin-top:3px;">${breakdown.totals?.calls || 0}</div>
+                    </div>
+                  </div>
                 </div>
 
                 <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:9px;">
-                  <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("zap", 15)}<span>额度不足时自动切换</span></div>
+                  <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("zap", 15)}<span>路由策略、后台低档强制与每日预算上限</span></div>
                   <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;">
                     <input type="checkbox" id="diy-auto-fb" ${routing.autoFallback !== false ? "checked" : ""} />
-                    当 Gemini 池周余量低于阈值时，自动平移新对话至 Claude 独立池（手动在输入框选中的模型不覆盖）
+                    当 Gemini 池周余量低于阈值时，自动平移新对话至 Claude 独立池（手动选中的模型不覆盖）
                   </label>
                   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
                     <label style="font-size:12px;">触发阈值：<strong id="diy-fb-th-lbl">${routing.geminiThreshold ?? 20}%</strong>
@@ -260,18 +344,119 @@ export function renderDiyView(state) {
                     <select id="diy-fb-mod" class="gb-input gb-select-fit-sm" aria-label="选择兜底模型">
                       ${(state.models || []).filter((m) => m.pool === "claude").map((m) => `<option value="${escapeHtml(m.id)}" ${routing.fallbackModel === m.id ? "selected" : ""}>兜底：${escapeHtml(m.label)}</option>`).join("")}
                     </select>
-                    <button type="button" id="diy-save-routing" class="gb-btn gb-btn-primary">保存路由规则</button>
                   </div>
+                  <div class="gb-form-3col">
+                    <div>
+                      <label class="gb-field-label" for="diy-cap-total">每日总调用上限（0/空=不限）</label>
+                      <input id="diy-cap-total" type="number" min="0" class="gb-input" value="${routing.dailyBudgetCap ?? ""}" placeholder="例如 50" />
+                    </div>
+                    <div>
+                      <label class="gb-field-label" for="diy-cap-bg">每日后台任务上限（0/空=不限）</label>
+                      <input id="diy-cap-bg" type="number" min="0" class="gb-input" value="${routing.dailyBackgroundCap ?? ""}" placeholder="默认 20" />
+                    </div>
+                    <div>
+                      <label class="gb-field-label" for="diy-bg-model">后台自动任务低档模型</label>
+                      <select id="diy-bg-model" class="gb-input">
+                        ${(lowTierOptions.length ? lowTierOptions : [{ id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" }]).map((m) => `<option value="${escapeHtml(m.id)}" ${(routing.backgroundModel || "gemini-4-neon-low") === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`).join("")}
+                      </select>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <button type="button" id="diy-save-routing" class="gb-btn gb-btn-primary">保存路由与预算策略</button>
+                    <span style="font-size:11.5px;color:var(--fg-2);">达到每日预算上限后自动暂停后台例行与自动提案（手动对话将展示提醒）</span>
+                  </div>
+                </div>
+
+                <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:10px;">
+                  <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>角色 × 任务类型 × 近 14 天趋势透视</span></div>
                   ${
-                    stats.length
-                      ? `<div style="padding-top:8px;border-top:1px dashed var(--bd);">
-                          <div class="gb-row-inline" style="font-size:11.5px;font-weight:600;color:var(--fg-2);margin-bottom:6px;">${icon("barChart", 13)}<span>各角色模型调用统计</span></div>
-                          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                            ${stats.slice(0, 6).map((st) => `<span class="gb-badge-sm">${escapeHtml(st.botName)} · 共${st.calls || 0}次 (G:${st.geminiCalls || 0}/C:${st.claudeCalls || 0}${st.gptCalls ? `/GPT:${st.gptCalls}` : ""}${st.otherCalls ? `/他:${st.otherCalls}` : ""})</span>`).join("")}
-                          </div>
+                    (breakdown.bots || []).length
+                      ? `<div style="overflow-x:auto;">
+                          <table class="gb-quota-table">
+                            <thead>
+                              <tr>
+                                <th>角色</th>
+                                ${taskLabels.map(([, lbl]) => `<th>${lbl}</th>`).join("")}
+                                <th>模型池 (G/C/GPT/他)</th>
+                                <th>合计</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              ${(breakdown.bots || [])
+                                .map(
+                                  (b) => `<tr>
+                                    <td><strong>${escapeHtml(b.botName)}</strong></td>
+                                    ${taskLabels.map(([k]) => `<td>${b.byTask?.[k] || 0}</td>`).join("")}
+                                    <td style="font-size:11px;color:var(--fg-2);">${b.byPool.gemini}/${b.byPool.claude}/${b.byPool.gpt}/${b.byPool.other}</td>
+                                    <td><strong>${b.calls}</strong></td>
+                                  </tr>`
+                                )
+                                .join("")}
+                            </tbody>
+                            <tfoot>
+                              <tr>
+                                <td><strong>总计</strong></td>
+                                ${taskLabels.map(([k]) => `<td><strong>${breakdown.totals?.byTask?.[k] || 0}</strong></td>`).join("")}
+                                <td style="font-size:11px;">${breakdown.totals.geminiCalls}/${breakdown.totals.claudeCalls}/${breakdown.totals.gptCalls}/${breakdown.totals.otherCalls}</td>
+                                <td><strong>${breakdown.totals.calls}</strong></td>
+                              </tr>
+                            </tfoot>
+                          </table>
                         </div>`
-                      : ""
+                      : `<div style="font-size:12px;color:var(--fg-3);">暂无调用流水，开始对话或执行任务后这里将展示多维用量矩阵。</div>`
                   }
+
+                  <div>
+                    <div style="font-size:11.5px;font-weight:600;color:var(--fg-2);margin-bottom:6px;">近 14 天每日调用趋势（橙柱：总调用，紫底标注：后台自动任务）</div>
+                    <div class="gb-trend-bars">
+                      ${(breakdown.trend || [])
+                        .map((day) => {
+                          const hPct = day.totalCalls > 0 ? Math.max(14, Math.round((day.totalCalls / trendMax) * 100)) : 4;
+                          return `<div class="gb-trend-col" title="${escapeHtml(day.date)}：总 ${day.totalCalls} 次 / 后台 ${day.backgroundCalls} 次">
+                            <span style="font-size:10px;color:var(--fg-2);">${day.totalCalls || ""}</span>
+                            <div class="gb-trend-bar-track">
+                              <div class="gb-trend-bar-fill" style="height:${hPct}%;"></div>
+                            </div>
+                            <span style="font-size:9.5px;color:var(--fg-3);">${escapeHtml(day.date.slice(5))}</span>
+                          </div>`;
+                        })
+                        .join("")}
+                    </div>
+                  </div>
+                </div>
+
+                <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:700;font-size:13px;">自定义可用模型列表（不再受内置清单限制）</div>
+                  ${
+                    customModels.length
+                      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          ${customModels
+                            .map(
+                              (m) => `<span class="gb-ref-chip">${escapeHtml(m.label || m.id)} (${escapeHtml(m.id)} · ${escapeHtml(m.tier || "medium")}) <button type="button" data-del-custom-model="${escapeHtml(m.id)}" aria-label="移除自定义模型" style="border:none;background:none;color:inherit;cursor:pointer;">×</button></span>`
+                            )
+                            .join("")}
+                        </div>`
+                      : `<div style="font-size:11.5px;color:var(--fg-3);">尚未添加自定义模型。如你的 CLI 已开通新模型，可在下方添加。</div>`
+                  }
+                  <div class="gb-form-4col">
+                    <input id="diy-cm-id" class="gb-input" placeholder="模型 ID（如 gemini-4-pro-high）" />
+                    <input id="diy-cm-label" class="gb-input" placeholder="显示名称（如 Pro High）" />
+                    <select id="diy-cm-pool" class="gb-input" aria-label="自定义模型族">
+                      <option value="gemini">gemini</option>
+                      <option value="claude">claude</option>
+                      <option value="gpt">gpt</option>
+                      <option value="other">other</option>
+                    </select>
+                    <div style="display:flex;gap:6px;">
+                      <select id="diy-cm-tier" class="gb-input" aria-label="自定义模型档位">
+                        <option value="low">low</option>
+                        <option value="medium" selected>medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                      </select>
+                      <button type="button" id="diy-cm-add" class="gb-mini-btn" style="flex-shrink:0;">+ 添加</button>
+                    </div>
+                  </div>
                 </div>
               </div>`;
             })()
@@ -511,6 +696,58 @@ export function renderDiyView(state) {
             })()
           : ""
       }
+
+      ${
+        tab === "privacy"
+          ? (() => {
+              const privCount = (state.drawerIndex?.diaries || []).filter((d) => d.private).length;
+              return `<div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                  <div>
+                    <div class="gb-row-inline" style="font-weight:700;font-size:14.5px;">${icon("shield", 16)}<span>隐私与数据边界透明说明</span></div>
+                    <div style="font-size:12px;color:var(--fg-2);margin-top:3px;">明确区分「仅存本机」「发给本机 CLI 模型上下文」与「显式触发外发」三条边界。</div>
+                  </div>
+                  <span class="gb-badge-sm" style="color:#F59E0B;">🔒 当前已保护 ${privCount} 篇私密日记</span>
+                </div>
+
+                <div class="gb-privacy-section">
+                  <div style="font-weight:700;font-size:13px;margin-bottom:6px;">① 仅存本机工作区与系统密钥区的数据（绝不主动外传）</div>
+                  <table class="gb-quota-table">
+                    <thead><tr><th>数据类型</th><th>存储位置</th><th>安全与隔离说明</th></tr></thead>
+                    <tbody>
+                      <tr><td><strong>私密日记（<code>private: true</code>）</strong></td><td><code>diaries/entries/*.md</code></td><td>全链路硬排除出对话引用、周期摘要、人物志提案、月度洞察、言行对照与飞书推送。</td></tr>
+                      <tr><td><strong>全文检索库</strong></td><td><code>state/.index.sqlite</code></td><td>仅在本地进行 SQLite FTS5 分词检索；启用 <code>excludePrivate</code> 时 SQL 层直接过滤私密日记。</td></tr>
+                      <tr><td><strong>密钥与凭据</strong></td><td>系统密钥目录 <code>secrets.json</code></td><td>Windows 使用 <code>icacls</code> 仅当前用户可读，macOS/Linux 使用 <code>0600</code>，绝不写入工作区 JSON。</td></tr>
+                      <tr><td><strong>对话与画像原档</strong></td><td><code>threads/*.jsonl</code>、<code>state/persona-atlas.json</code></td><td>完整落盘在本地工作区目录，采用文件锁 + 原子写防损坏。</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="gb-privacy-section">
+                  <div style="font-weight:700;font-size:13px;margin-bottom:6px;">② 发送给本机 <code>agy</code> CLI 的上下文范围与不可信隔离</div>
+                  <table class="gb-quota-table">
+                    <thead><tr><th>触发场景</th><th>发送范围</th><th>隔离边界</th></tr></thead>
+                    <tbody>
+                      <tr><td><strong>角色私聊 / 群聊</strong></td><td>当前角色人设、近期对话窗口、<strong>已确认</strong>人物志条目、授权知识库检索命中片段</td><td>外部文档/网页/知识库内容严格包裹于 <code>&lt;untrusted&gt;</code> 标签内防提示词注入；绝不携带 <code>private: true</code> 日记及未确认 <code>suggested</code> 画像。</td></tr>
+                      <tr><td><strong>自动摘要 / 周日提案 / 叙事</strong></td><td>强制收敛到低档模型，仅读取公开日记、公开时间线与复盘记录</td><td>跳过所有 <code>private: true</code> 日记，且受每日总预算 / 后台预算上限护栏保护。</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="gb-privacy-section">
+                  <div style="font-weight:700;font-size:13px;margin-bottom:6px;">③ 外部服务外发边界（必须由主人显式配置或授权触发）</div>
+                  <table class="gb-quota-table">
+                    <thead><tr><th>外发通道</th><th>触发与鉴权条件</th><th>传输约束</th></tr></thead>
+                    <tbody>
+                      <tr><td><strong>飞书连接</strong></td><td>需开启配置、使用长连接并由主人在「连飞书」生成 <strong>6 位单次配对码</strong> 私聊发送 <code>/绑定</code> 完成认主</td><td>未绑定主人前默认拒绝全部外部消息与回调；今日简报卡片始终过滤 <code>private: true</code> 日记。</td></tr>
+                      <tr><td><strong>绿联 NAS 镜像备份</strong></td><td>仅当用户在「NAS 备份」手动触发或开启定时任务后执行</td><td>纯文件增量复制 / WebDAV 断点续传，严禁任何 <code>--delete</code> 删除参数；支持勾选排除 <code>threads/</code> 对话流水。</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
     </div>
   `;
 }
@@ -651,6 +888,29 @@ export function bindDiyView(ctx) {
     }
   };
 
+  host.querySelector("#diy-reopen-onboarding")?.addEventListener("click", () => {
+    state.onboardingStep = 1;
+    state.onboardingForceOpen = true;
+    renderAll?.();
+  });
+
+  host.querySelectorAll("[data-install-role-pack]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const packId = b.dataset.installRolePack;
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "install_role_pack", packId },
+        { actionLabel: "安装场景角色包", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      renderAll();
+      const added = (res.data?.addedBots || []).length;
+      showToast(added > 0 ? `✨ 已安装「${res.data?.pack?.name || packId}」，新增 ${added} 位伙伴！` : `✓「${res.data?.pack?.name || packId}」中的角色均已存在，未覆盖你的定制设定`);
+    });
+  });
+
   host.querySelectorAll("[data-diy-tab]").forEach((b) => {
     b.addEventListener("click", () => {
       if (state.diyTab === "feishu") saveFeishuDraftFromDom();
@@ -762,15 +1022,34 @@ export function bindDiyView(ctx) {
       currentFocus: host.querySelector("#prof-focus")?.value.trim() || "",
       globalRules: host.querySelector("#prof-rules")?.value.trim() || "",
     };
+    const briefEl = host.querySelector("#prof-brief-focus");
+    const payloadData = {
+      userProfile,
+      ...(briefEl ? { briefFocus: briefEl.value.trim() } : {}),
+    };
     const res = await callTool(
       app,
       "app_studio_config",
-      { action: "update_studio", data: { userProfile } },
+      { action: "update_studio", data: payloadData },
       { actionLabel: "保存个人资料", showToast }
     );
     if (!res.ok) return;
     await refreshBootstrap();
     showToast("✓ 已更新全角色共享个人底账");
+  });
+
+  host.querySelector("#diy-save-brief-focus")?.addEventListener("click", async () => {
+    const briefFocus = host.querySelector("#diy-brief-focus")?.value.trim() || "";
+    const res = await callTool(
+      app,
+      "app_studio_config",
+      { action: "update_studio", data: { briefFocus } },
+      { actionLabel: "保存早报关注主题", showToast }
+    );
+    if (!res.ok) return;
+    await refreshBootstrap();
+    renderMain();
+    showToast(briefFocus ? `✓ 已更新早报关注主题为「${briefFocus}」` : "✓ 已清空早报关注主题（将不再自动推送默认早报）");
   });
 
   host.querySelector("#diy-tog-vac")?.addEventListener("click", async () => {
@@ -826,21 +1105,82 @@ export function bindDiyView(ctx) {
     if (lbl) lbl.textContent = `${e.target.value}%`;
   });
   host.querySelector("#diy-save-routing")?.addEventListener("click", async () => {
+    const parseCap = (id) => {
+      const el = host.querySelector(id);
+      if (!el) return undefined;
+      const v = String(el.value || "").trim();
+      if (!v || Number(v) <= 0) return null;
+      return Math.floor(Number(v));
+    };
+    const capTotal = parseCap("#diy-cap-total");
+    const capBg = parseCap("#diy-cap-bg");
+    const bgModel = host.querySelector("#diy-bg-model")?.value;
     const modelRouting = {
       autoFallback: Boolean(host.querySelector("#diy-auto-fb")?.checked),
       geminiThreshold: Number(host.querySelector("#diy-fb-th")?.value || 20),
       fallbackModel: host.querySelector("#diy-fb-mod")?.value || "claude-sonnet-5-5-medium",
+      ...(bgModel ? { backgroundModel: bgModel } : {}),
+      ...(capTotal !== undefined ? { dailyBudgetCap: capTotal } : {}),
+      ...(capBg !== undefined ? { dailyBackgroundCap: capBg } : {}),
     };
     const res = await callTool(
       app,
       "app_studio_config",
       { action: "update_studio", data: { modelRouting } },
-      { actionLabel: "保存路由规则", showToast }
+      { actionLabel: "保存路由与预算规则", showToast }
+    );
+    if (!res.ok) return;
+    if (res.data?.quotaSummary) state.quotaSummary = res.data.quotaSummary;
+    if (state.quotaUsage && res.data?.quotaSummary) {
+      state.quotaUsage.breakdown = res.data.quotaSummary;
+      state.quotaUsage.budget = res.data.quotaSummary.budget;
+    }
+    await refreshBootstrap();
+    renderMain();
+    showToast("✓ 已保存路由与每日预算策略");
+  });
+
+  host.querySelector("#diy-cm-add")?.addEventListener("click", async () => {
+    const id = host.querySelector("#diy-cm-id")?.value.trim();
+    if (!id) {
+      showToast("⚠️ 请填写自定义模型 ID");
+      return;
+    }
+    const label = host.querySelector("#diy-cm-label")?.value.trim() || id;
+    const pool = host.querySelector("#diy-cm-pool")?.value || "other";
+    const tier = host.querySelector("#diy-cm-tier")?.value || "medium";
+    const prev = Array.isArray(state.studio?.customModels) ? [...state.studio.customModels] : [];
+    const next = [...prev.filter((m) => m.id !== id), { id, label, shortLabel: label, pool, tier, desc: "用户自定义模型" }];
+    const res = await callTool(
+      app,
+      "app_studio_config",
+      { action: "update_studio", data: { customModels: next } },
+      { actionLabel: "添加自定义模型", showToast }
     );
     if (!res.ok) return;
     await refreshBootstrap();
-    showToast("✓ 已保存双池智能路由策略");
+    renderMain();
+    showToast(`✓ 已添加自定义模型 ${label}`);
   });
+
+  host.querySelectorAll("[data-del-custom-model]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const targetId = b.dataset.delCustomModel;
+      const next = (Array.isArray(state.studio?.customModels) ? state.studio.customModels : []).filter(
+        (m) => m.id !== targetId
+      );
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_studio", data: { customModels: next } },
+        { actionLabel: "删除自定义模型", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      renderMain();
+      showToast("✓ 已移除自定义模型");
+    })
+  );
 
   // Feishu bridge bindings (with draft preservation across re-renders)
   const collectFeishu = () => {

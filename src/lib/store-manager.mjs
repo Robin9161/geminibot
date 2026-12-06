@@ -9,7 +9,6 @@ import {
   safeResolve,
 } from "../drawer-store.mjs";
 import { loadPersonaAtlas } from "../persona-store.mjs";
-import { INDUSTRY_PACKS } from "../presets.mjs";
 import { loadSecrets, saveSecrets } from "../secrets-store.mjs";
 import { loadAllThreads, saveThread } from "../thread-store.mjs";
 import { createLogger } from "./log.mjs";
@@ -72,13 +71,22 @@ export function createStarterStore({
     studio: {
       userProfile: {
         nickname: "你",
-        role: "个人工作室主理人",
-        currentFocus: "建立每日记录、思考与创作复盘节奏",
+        role: "个人成长与思考用户",
+        currentFocus: "建立每日记录、思考与复盘节奏",
         globalRules: "中文干练沟通，少空话废话，多一手事实、清晰判断与可执行动作。",
       },
       defaultModel: "gemini-4-neon-medium",
-      activeIndustryPack: "creator",
-      modules: structuredClone(INDUSTRY_PACKS.creator.modules),
+      activeIndustryPack: null,
+      modules: {
+        records: { icon: "📓", name: "记录与日记" },
+        board: { icon: "🗂️", name: "卡片看板" },
+        briefs: { icon: "📰", name: "简报" },
+        reflect: { icon: "🧭", name: "复盘" },
+      },
+      briefFocus: "",
+      customModels: [],
+      onboardingCompleted: false,
+      onboardingDismissed: false,
       todayCards: { briefing: true, todo: true, recent: true, insights: true },
       feishu: { ...defaultFeishuConfig },
       nasBackup: { ...defaultNasConfig },
@@ -86,12 +94,18 @@ export function createStarterStore({
         autoFallback: true,
         geminiThreshold: 20,
         fallbackModel: "claude-sonnet-5-5-medium",
+        backgroundModel: "gemini-4-neon-low",
+        dailyBudgetCap: null,
+        dailyBackgroundCap: 20,
         usageStats: {},
+        dailyUsage: {},
+        pausedByBudget: false,
+        budgetPauseDate: "",
+        budgetPauseReason: "",
       },
     },
     sections: [
       { id: "sec-life", name: "✨ 个人日常", icon: "✨", collapsed: false, botIds: ["bot-diary", "bot-reflect"] },
-      { id: "sec-work", name: "🎬 内容与产出", icon: "🎬", collapsed: false, botIds: ["bot-topic", "bot-writer"] },
     ],
     bots: [
       {
@@ -115,26 +129,6 @@ export function createStarterStore({
         lastPreview: "随时把零碎想法发给我，我会帮你原文留档并提炼要点。",
       },
       {
-        id: "bot-topic",
-        name: "选题师",
-        avatarId: "topic",
-        speciesLabel: "雷达猫头鹰策划",
-        color: "#10B981",
-        sectionId: "sec-work",
-        drawerKind: "topic",
-        modelId: "gemini-4-neon-high",
-        permissionTier: "intel",
-        tagline: "结合你的偏好追踪一手热点与切入点，沉淀待写选题看板",
-        quickCapsules: ["📰 总结近 24 小时行业热点", "💡 把刚想到的点子拆成 3 个切入角度"],
-        systemPrompt:
-          "你是用户的专属「选题师」。擅长联网核验一手动态、结合用户审美边界提出反常识或高价值切入点，并协助录入选题看板。",
-        styleSamples: [],
-        kbDirs: [],
-        memories: [],
-        updatedAt: now,
-        lastPreview: "有新灵感或想调研的主题，随时丢给我帮你拆解。",
-      },
-      {
         id: "bot-reflect",
         name: "反思师",
         avatarId: "reflect",
@@ -154,37 +148,8 @@ export function createStarterStore({
         updatedAt: now,
         lastPreview: "遇到拿不准的决定或卡点，我们一起把变量摊开来看。",
       },
-      {
-        id: "bot-writer",
-        name: "写作助手",
-        avatarId: "zhihu",
-        speciesLabel: "水獭撰稿师",
-        color: "#3B82F6",
-        sectionId: "sec-work",
-        drawerKind: "none",
-        modelId: "claude-sonnet-5-5-medium",
-        permissionTier: "note",
-        tagline: "串联选题与手记，在协同画布上共创大纲、长文与口播脚本",
-        quickCapsules: ["✍️ 根据近期记录起一份长文大纲", "🎬 改写成节奏紧凑的 1 分钟口播稿"],
-        systemPrompt:
-          "你是用户的专属「写作助手」。擅长把散落的选题和手记组织成有钩子、有依据、去 AI 腔的成稿，并配合协同画布局部精修。",
-        styleSamples: [],
-        kbDirs: [],
-        memories: [],
-        updatedAt: now,
-        lastPreview: "定好选题后交给我，我们直接在协同画布上一起磨稿。",
-      },
     ],
-    groups: [
-      {
-        id: "group-core-studio",
-        name: "核心智囊群（日记·选题·反思）",
-        memberIds: ["bot-diary", "bot-topic", "bot-reflect"],
-        pauseAfterBotIds: [],
-        updatedAt: now,
-        lastPreview: "随时在群里抛出想法，多角色接力或流水线协作。",
-      },
-    ],
+    groups: [],
   };
 }
 
@@ -290,7 +255,9 @@ export function createStoreManager({
       autoFallback: true,
       geminiThreshold: 20,
       fallbackModel: "claude-sonnet-5-5-medium",
+      backgroundModel: "gemini-4-neon-low",
       usageStats: {},
+      dailyUsage: {},
       ...(store.studio.modelRouting || {}),
     };
     for (const s of store.sections) {

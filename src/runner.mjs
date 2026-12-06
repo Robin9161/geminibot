@@ -9,9 +9,14 @@ import {
   applyStructuredTags,
   ATTACHMENTS_DIR,
   ensureSystemWorkDir,
+  extractPrivateDiaryDates,
+  filterSafeThreadMessages,
   formatActiveCraftMemories,
   getAttachmentsDir,
+  getPrivateDiaryRelPaths,
   getWorkspaceDir,
+  isPrivateDiaryRef,
+  pickSafeRecentThreadMsg,
   WORKSPACE_DIR,
   wrapUntrusted,
 } from "./drawer-store.mjs";
@@ -25,10 +30,13 @@ import {
   runAgyStream,
 } from "./lib/agy.mjs";
 import {
+  checkDailyBudgetLimit,
   fetchAgyUsage,
   getUsageSnapshot,
   recordModelUsage,
+  resolveBackgroundModel,
   resolveEffectiveModel,
+  syncBudgetPauseState,
 } from "./lib/quota.mjs";
 import { addCalendarDays, getConfiguredTimezone, getLocalDate, getLocalNow } from "./lib/time.mjs";
 import { formatAtlasForPrompt, loadPersonaAtlas, retrieveBotStyleAndKb } from "./persona-store.mjs";
@@ -345,22 +353,29 @@ export async function runBotDmTurn({
       job.color = bot.color;
     }
 
-    const { modelId: useModel, autoSwitched, switchedFrom } = resolveEffectiveModel({
+    const modelChoice = resolveEffectiveModel({
       store,
       bot: speaker,
       modelOverride: curModelOverride,
     });
+    const useModel = curIsRoutine
+      ? resolveBackgroundModel(store, curModelOverride || speaker.modelId)
+      : modelChoice.modelId;
+    const autoSwitched = curIsRoutine ? false : modelChoice.autoSwitched;
+    const switchedFrom = curIsRoutine ? undefined : modelChoice.switchedFrom;
     job.modelId = useModel;
     const runtime = await resolveBotRuntime(speaker, Boolean(curAttachments?.length));
-    const [atlas, styleKbBlock] = await Promise.all([
+    const [atlas, styleKbBlock, privateRelSet] = await Promise.all([
       loadPersonaAtlas(store),
       retrieveBotStyleAndKb(speaker, curText),
+      getPrivateDiaryRelPaths(),
     ]);
+    const safeRefs = (curRefs || []).filter((r) => !isPrivateDiaryRef(r, privateRelSet));
     const sysCtx = buildBotSystemContext(speaker, store.studio, { atlas });
-    const refsCtx = formatRefsBlock(curRefs);
+    const refsCtx = formatRefsBlock(safeRefs);
     const attsCtx = formatAttachmentsBlock(curAttachments);
     const hasKbHits = Boolean(styleKbBlock && styleKbBlock.includes("<untrusted"));
-    const hasUntrustedSources = Boolean(curAttachments?.length || curRefs?.length || hasKbHits || curIsUntrusted);
+    const hasUntrustedSources = Boolean(curAttachments?.length || safeRefs.length || hasKbHits || curIsUntrusted);
     const promptUserText = curIsUntrusted
       ? wrapUntrusted(curUntrustedSource, `${curUntrustedSource}-message`, curText)
       : curText;
@@ -384,6 +399,7 @@ export async function runBotDmTurn({
       ) {
         historySource = list.slice(0, -1);
       }
+      historySource = filterSafeThreadMessages(bot, historySource, privateRelSet);
       const history = formatHistoryContext(historySource, 12);
       const guestNote = isGuest
         ? `\n\n[客串说明]：你正在「${bot.name}」与主人的私聊里被临时 \`@${speaker.name}\` 请来客串，请只站在「${speaker.name}」的鲜明视角补 2~4 句有增量、直击要点的话，不废话。`
@@ -452,7 +468,13 @@ export async function runBotDmTurn({
     if (!isGuest && !curIsRoutine && !result.partial && result.conversationId) {
       bot.agySessionId = result.conversationId;
     }
-    recordModelUsage({ store, bot: speaker, modelId: useModel });
+    recordModelUsage({
+      store,
+      bot: speaker,
+      modelId: useModel,
+      taskType: curIsRoutine ? "routine" : "chat",
+      isBackground: Boolean(curIsRoutine),
+    });
 
     const isUnread = getViewingThreadId?.() !== botId;
     const {
@@ -748,13 +770,16 @@ async function executeGroupQueueSteps({
     const { modelId: useModel } = resolveEffectiveModel({ store, bot, modelOverride: curModelOverride });
     job.modelId = useModel;
     const runtime = await resolveBotRuntime(bot, Boolean(curAttachments?.length));
-    const [atlas, styleKbBlock] = await Promise.all([
+    const [atlas, styleKbBlock, grpPrivateSet] = await Promise.all([
       loadPersonaAtlas(store),
       retrieveBotStyleAndKb(bot, roundText),
+      getPrivateDiaryRelPaths(),
     ]);
+    const safeGrpRefs = (curRefs || []).filter((r) => !isPrivateDiaryRef(r, grpPrivateSet));
     const sysCtx = buildBotSystemContext(bot, store.studio, { atlas });
-    const history = formatHistoryContext(threadMap[group.id] || [], 14);
-    const refsCtx = formatRefsBlock(curRefs);
+    const safeGrpHistory = filterSafeThreadMessages(bot, threadMap[group.id] || [], grpPrivateSet);
+    const history = formatHistoryContext(safeGrpHistory, 14);
+    const refsCtx = formatRefsBlock(safeGrpRefs);
     const attsCtx = formatAttachmentsBlock(curAttachments);
     const memberList = memberBots.map((m, i) => `${i + 1}. @${m.name}（${m.tagline}）`).join("；");
     const isLastPipelineStep = isPipeline && idx >= queue.length;
@@ -793,11 +818,11 @@ async function executeGroupQueueSteps({
       timeoutMs,
     });
     if (job.cancelled) break;
-    recordModelUsage({ store, bot, modelId: useModel });
+    recordModelUsage({ store, bot, modelId: useModel, taskType: "chat", isBackground: false });
 
     const isUnread = getViewingThreadId?.() !== group.id;
     const hasKbHits = Boolean(styleKbBlock && styleKbBlock.includes("<untrusted"));
-    const hasUntrustedSources = Boolean(curAttachments?.length || curRefs?.length || hasKbHits);
+    const hasUntrustedSources = Boolean(curAttachments?.length || safeGrpRefs.length || hasKbHits);
     const {
       cleanText,
       tagsStripped,
@@ -1228,19 +1253,36 @@ export async function routeQuickCapture({ store, threads = null, persistStore, p
   return { targetId: target.id, targetName: target.name, targetAvatarId: target.avatarId };
 }
 
-export async function runMasterOrchestratorTurn({ store, threads = {}, userText, attachments = [], isUntrustedInput = false, untrustedSource = "feishu" }) {
+export async function runMasterOrchestratorTurn({
+  store,
+  threads = {},
+  userText,
+  attachments = [],
+  isUntrustedInput = false,
+  untrustedSource = "feishu",
+  workspaceDir = getWorkspaceDir(),
+  runAgyStreamFn = runAgyStream,
+}) {
   const cleanText = String(userText || "").trim();
   const activeBots = (store?.bots || []).filter((b) => !b.archived);
   const { date, hhmm } = getLocalNow();
   const tzLabel = getConfiguredTimezone();
   const profile = store?.studio?.userProfile || {};
-  const atlas = await loadPersonaAtlas(store).catch(() => null);
+  const [atlas, privateSet] = await Promise.all([
+    loadPersonaAtlas(store, workspaceDir).catch(() => null),
+    getPrivateDiaryRelPaths(workspaceDir).catch(() => new Set()),
+  ]);
   const atlasText = atlas ? formatAtlasForPrompt(atlas, { drawerKind: "reflect" }) : "";
+  const privateDates = extractPrivateDiaryDates(privateSet);
 
   const rolesSummary = activeBots
     .map((b) => {
-      const last = (threads[b.id] || []).slice(-1)[0];
-      const lastHint = last?.text ? `（最近动态：${String(last.text).replace(/\s+/g, " ").slice(0, 60)}）` : "";
+      const { msg, hasHidden } = pickSafeRecentThreadMsg(b, threads[b.id] || [], privateSet, privateDates);
+      const lastHint = msg?.text
+        ? `（最近动态：${String(msg.text).replace(/\s+/g, " ").slice(0, 60)}）`
+        : hasHidden
+        ? "（最近动态：近期有未公开的私密记录）"
+        : "";
       return `- id="${b.id}" | 角色="${b.name}" | 职能=${b.role || b.tagline || b.drawerKind || "专职助手"}${lastHint}`;
     })
     .join("\n");
@@ -1250,7 +1292,8 @@ export async function runMasterOrchestratorTurn({ store, threads = {}, userText,
     ? `已开启（${nasCfg.mode === "mount" ? `镜像目录 ${nasCfg.mountPath}` : nasCfg.mode}，上次同步：${nasCfg.lastSyncAt || "待执行"}，状态：${nasCfg.lastStatus || "就绪"}）`
     : "尚未启用";
 
-  const masterHistory = formatHistoryContext(threads["feishu-master"] || [], 8);
+  const safeMasterMsgs = filterSafeThreadMessages(null, threads["feishu-master"] || [], privateSet, privateDates);
+  const masterHistory = formatHistoryContext(safeMasterMsgs, 8);
   const attLine = attachments.length
     ? `\n【附带文件/图片】\n${attachments.map((a) => wrapUntrusted("attachment", a.name || "附件", a.absPath || a.relPath || "")).join("\n")}`
     : "";
@@ -1285,16 +1328,25 @@ ${inputPayload}${attLine}
 2. 若**明确属于某一个专职角色的分内工作**（例如：记日记/情绪碎片→日记师；每日选题/新闻热榜/灵感打磨→选题师；个人复盘/心理卡点/纠偏→反思师；长文成稿/口播脚本/改写→写作助手；若有其他已配置角色则按其职能匹配）：
    {"mode":"delegate","botId":"上述列表中完全一致的 id","reason":"10字以内分派说明"}`;
 
-  const { modelId } = resolveEffectiveModel({ store, bot: { modelId: "gemini-4-neon-low" } });
+  const modelId = resolveBackgroundModel(store);
   try {
-    const sysCwd = await ensureSystemWorkDir();
+    const sysCwd = await ensureSystemWorkDir(workspaceDir);
     const attDir = getAttachmentsDir();
-    const res = await runAgyStream({
+    const res = await runAgyStreamFn({
       prompt,
       modelId,
       cwd: sysCwd,
       addDirs: attachments.length ? [attDir] : [],
     });
+    if (store) {
+      recordModelUsage({
+        store,
+        bot: { id: "feishu-master", name: "主控总管" },
+        modelId,
+        taskType: "other",
+        isBackground: false,
+      });
+    }
     const raw = String(res.response || "").trim();
     const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
     const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
@@ -1329,18 +1381,44 @@ ${inputPayload}${attLine}
   };
 }
 
-export async function generateCatchupDigest({ items, rangeLabel = "近期未读", runAgyStreamFn = runAgyStream }) {
-  if (!items || !items.length) {
+export async function generateCatchupDigest({
+  items,
+  rangeLabel = "近期未读",
+  store = null,
+  isAuto = false,
+  runAgyStreamFn = runAgyStream,
+  workspaceDir = getWorkspaceDir(),
+}) {
+  const privatePaths = await getPrivateDiaryRelPaths(workspaceDir);
+  const safeItems = (Array.isArray(items) ? items : []).filter((it) => !isPrivateDiaryRef(it, privatePaths));
+  if (!safeItems.length) {
     return {
       ok: true,
       empty: true,
       rangeLabel,
       trends: [],
-      pulse: "当前时间段暂无记录需要补课。",
+      pulse: "当前时间段暂无公开记录需要补课。",
       keywords: [],
     };
   }
-  const compact = items
+  const today = getLocalDate();
+  if (store) {
+    const budgetSync = syncBudgetPauseState(store, {
+      today,
+      isBackground: Boolean(isAuto),
+    });
+    if (!budgetSync.check.allowed) {
+      return {
+        ok: false,
+        skipped: true,
+        pausedByBudget: Boolean(budgetSync.paused),
+        reason: "BUDGET_LIMIT_REACHED",
+        error: budgetSync.check.reason,
+        rangeLabel,
+      };
+    }
+  }
+  const compact = safeItems
     .slice(0, 24)
     .map((it) => `- [${it.date} ${it.time || ""} · ${it.roleName || "工作室"} · ${it.domain}] ${it.headline}${it.bullets?.length ? `（${it.bullets.slice(0, 2).join("；")}）` : ""}`)
     .join("\n");
@@ -1349,8 +1427,19 @@ export async function generateCatchupDigest({ items, rangeLabel = "近期未读"
 
   let failureReason = "";
   try {
-    const sysCwd = await ensureSystemWorkDir();
-    const res = await runAgyStreamFn({ prompt, modelId: "gemini-4-neon-low", cwd: sysCwd });
+    const sysCwd = await ensureSystemWorkDir(workspaceDir);
+    const modelId = resolveBackgroundModel(store);
+    const res = await runAgyStreamFn({ prompt, modelId, cwd: sysCwd });
+    if (store) {
+      recordModelUsage({
+        store,
+        bot: { id: "_system", name: "跨日补课" },
+        modelId,
+        taskType: "digest",
+        isBackground: Boolean(isAuto),
+        nowDate: today,
+      });
+    }
     const rawResp = String(res?.response || "").trim();
     const cleanedResp = rawResp.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
     const jsonMatch = cleanedResp.match(/\{[\s\S]*\}/);
@@ -1404,7 +1493,7 @@ export async function runAltModelCompare({ store, threads = null, persistStore, 
 
   const useModel = altModelId || (String(targetMsg.modelUsed || "").includes("claude") ? "gemini-4-neon-medium" : "claude-sonnet-5-5-medium");
   const res = await runAgyStream({ prompt, modelId: useModel, cwd: runtime.cwd, addDirs: runtime.addDirs });
-  recordModelUsage({ store, bot, modelId: useModel });
+  recordModelUsage({ store, bot, modelId: useModel, taskType: "compare", isBackground: false });
 
   const rawResp = String(res.response || "").trim();
   const strippedAlt = stripStructuredXml(rawResp);
@@ -1420,7 +1509,14 @@ export async function runAltModelCompare({ store, threads = null, persistStore, 
 }
 
 /* ---------- #3 Canvas Selection / Partial Rewrite ---------- */
-export async function runCanvasRewrite({ docTitle = "", fullContent = "", selectedText = "", instruction = "润色得更凝练自然", modelId = "gemini-4-neon-low" }) {
+export async function runCanvasRewrite({
+  docTitle = "",
+  fullContent = "",
+  selectedText = "",
+  instruction = "润色得更凝练自然",
+  modelId = "gemini-4-neon-low",
+  store = null,
+}) {
   const target = String(selectedText || fullContent || "").trim();
   if (!target) throw new Error("画布内容为空");
 
@@ -1431,6 +1527,15 @@ export async function runCanvasRewrite({ docTitle = "", fullContent = "", select
 
   const sysCwd = await ensureSystemWorkDir();
   const res = await runAgyStream({ prompt, modelId, cwd: sysCwd });
+  if (store) {
+    recordModelUsage({
+      store,
+      bot: { id: "_system", name: "协同画布" },
+      modelId,
+      taskType: "rewrite",
+      isBackground: false,
+    });
+  }
   const rawRewritten = String(res.response || "").trim();
   const strippedRewritten = stripStructuredXml(rawRewritten);
   return { rewrittenText: strippedRewritten || (strippedRewritten !== rawRewritten ? "" : rawRewritten) };
@@ -1491,6 +1596,9 @@ export async function checkSystemHealth({ store, feishuStatus = null, nasInfo = 
   if (!store?.studio?.vacationMode) {
     for (const b of store?.bots || []) {
       if (b.archived || !b.routine?.enabled || !b.routine?.time) continue;
+      if (b.routine?.kind === "morning_brief" && !b.routine?.prompt && !String(store?.studio?.briefFocus || "").trim()) {
+        continue;
+      }
       if (b.routine.lastRunDate !== date && hhmm >= b.routine.time) {
         missedRoutines.push({ botId: b.id, name: b.name, time: b.routine.time, avatarId: b.avatarId, kind: b.routine.kind });
       }
@@ -1506,6 +1614,19 @@ export async function checkSystemHealth({ store, feishuStatus = null, nasInfo = 
       : missedRoutines.length
       ? `今日有 ${missedRoutines.length} 个例行推送尚未触发（${missedRoutines.map((m) => m.name).join("、")}）`
       : "今日定时排班全部正常",
+  });
+
+  const budgetTotal = checkDailyBudgetLimit(store, { isBackground: false, today: date });
+  const budgetBg = checkDailyBudgetLimit(store, { isBackground: true, today: date });
+  const pausedByBudget = Boolean(!budgetTotal.allowed || !budgetBg.allowed || (store?.studio?.modelRouting?.pausedByBudget && store?.studio?.modelRouting?.budgetPauseDate === date));
+  checks.push({
+    id: "budget",
+    label: "每日调用预算护栏",
+    ok: true,
+    warn: pausedByBudget,
+    detail: pausedByBudget
+      ? (!budgetTotal.allowed ? budgetTotal.reason : !budgetBg.allowed ? budgetBg.reason : store.studio.modelRouting.budgetPauseReason) || "今日已触发预算暂停，次日自动恢复"
+      : `今日总调用 ${budgetTotal.totalUsedToday}${budgetTotal.totalCap ? `/${budgetTotal.totalCap}` : "（未设总上限）"} · 后台 ${budgetBg.backgroundUsedToday}${budgetBg.backgroundCap ? `/${budgetBg.backgroundCap}` : "（未设后台上限）"}`,
   });
 
   if (feishuStatus) {
@@ -1543,5 +1664,11 @@ export async function checkSystemHealth({ store, feishuStatus = null, nasInfo = 
     checks,
     missedRoutines,
     usage,
+    agyCli: agyProbe,
+    budget: {
+      total: budgetTotal,
+      background: budgetBg,
+      pausedByBudget,
+    },
   };
 }

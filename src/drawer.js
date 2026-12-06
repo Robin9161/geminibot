@@ -128,7 +128,7 @@ export function renderDrawerInner(state, activeBot) {
         ? state.drawerSearchHits
             .map(
               (h) => `<button type="button" class="gb-hit-btn" data-hit="${escapeHtml(h.relPath)}">
-                <div style="font-weight:600;font-size:12.5px;">${escapeHtml(h.title)} <span style="color:var(--fg-2);font-weight:400;">· ${escapeHtml(h.group)}</span></div>
+                <div style="font-weight:600;font-size:12.5px;">${h.private ? `<span style="color:#F59E0B;">🔒 私密</span> · ` : ""}${escapeHtml(h.title)} <span style="color:var(--fg-2);font-weight:400;">· ${escapeHtml(h.group)}</span></div>
                 <div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;">${escapeHtml(h.snippet)}</div>
               </button>`
             )
@@ -143,13 +143,18 @@ export function renderDrawerInner(state, activeBot) {
     bodyHtml = renderViewFeedback({ loading: true, loadingText: "正在加载档案与记录…" });
   } else if (tab === "records") {
     const chips = [
-      ...(idx.diaries || []).map((d) => ({ rel: d.relPath, label: d.date ? d.date.slice(5) : d.fileName })),
+      ...(idx.diaries || []).map((d) => ({
+        rel: d.relPath,
+        label: `${d.private ? "🔒 " : ""}${d.date ? d.date.slice(5) : d.fileName}`,
+      })),
       { rel: "diaries/日记总汇编.md", label: "总汇编" },
     ];
     const isReadOnly = Boolean(state.drawerReadOnly);
     const hasDual = Boolean(state.drawerParsedDiary?.verbatim);
     const canMoodRate = !isReadOnly && Boolean(state.drawerRelPath?.startsWith("diaries/entries/"));
     const curMood = state.drawerParsedDiary?.mood ?? null;
+    const activeEntryMeta = (idx.diaries || []).find((d) => d.relPath === state.drawerRelPath);
+    const isPrivateDiary = Boolean(state.drawerParsedDiary?.private ?? activeEntryMeta?.private);
     const MOOD_TEXTS = { 1: "1 很糟", 2: "2 偏累", 3: "3 平稳", 4: "4 挺好", 5: "5 很棒" };
     subBar = `
       <div class="gb-timeline-strip">
@@ -174,6 +179,14 @@ export function renderDrawerInner(state, activeBot) {
                   )
                   .join("")}
               </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 9px;border-radius:9px;background:${isPrivateDiary ? "rgba(245,158,11,0.12)" : "var(--bg-2)"};border:1px solid ${isPrivateDiary ? "rgba(245,158,11,0.45)" : "var(--bd)"};">
+              <span style="font-size:11.5px;color:${isPrivateDiary ? "#F59E0B" : "var(--fg-2)"};font-weight:${isPrivateDiary ? "600" : "400"};">
+                ${isPrivateDiary ? "🔒 私密（仅本地可读，绝不送模型）" : "🔓 当前可参与反思与摘要"}
+              </span>
+              <button type="button" id="btn-drawer-toggle-private" class="gb-mini-btn" data-drawer-private="${isPrivateDiary ? "0" : "1"}" style="height:24px;font-size:11px;">
+                ${isPrivateDiary ? "设为可参与反思摘要" : "🔒 仅本地私密（不送模型）"}
+              </button>
             </div>`
           : ""
       }`;
@@ -188,11 +201,11 @@ export function renderDrawerInner(state, activeBot) {
       bodyHtml = `<textarea id="gb-d-editor" class="gb-input gb-drawer-editor" aria-label="编辑记录全文">${escapeHtml(state.drawerText)}</textarea>`;
     } else if (hasDual && state.diaryViewMode === "verbatim") {
       const pd = state.drawerParsedDiary;
-      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)} · 语音/文字原话</h1>${renderMdCached(`drawer:${state.drawerRelPath}:verbatim`, pd.verbatim, globalThis.window, { loadedRemoteUrls: state.loadedRemoteImages })}</div>`;
+      bodyHtml = `<div class="gb-privacy-blur"><h1>${isPrivateDiary ? `<span class="gb-badge-sm" style="color:#F59E0B;">🔒 私密</span> ` : ""}${escapeHtml(pd.title)} · 语音/文字原话</h1>${renderMdCached(`drawer:${state.drawerRelPath}:verbatim`, pd.verbatim, globalThis.window, { loadedRemoteUrls: state.loadedRemoteImages })}</div>`;
     } else if (hasDual) {
       const pd = state.drawerParsedDiary;
       const tagPills = (pd.tags || []).map((t) => `<span class="gb-badge-sm">#${escapeHtml(t)}</span>`).join(" ");
-      bodyHtml = `<div class="gb-privacy-blur"><h1>${escapeHtml(pd.title)}</h1><div style="margin-bottom:10px;">${tagPills}</div>${renderMdCached(`drawer:${state.drawerRelPath}:polished`, pd.polished, globalThis.window, { loadedRemoteUrls: state.loadedRemoteImages })}</div>`;
+      bodyHtml = `<div class="gb-privacy-blur"><h1>${isPrivateDiary ? `<span class="gb-badge-sm" style="color:#F59E0B;">🔒 私密</span> ` : ""}${escapeHtml(pd.title)}</h1><div style="margin-bottom:10px;">${tagPills}</div>${renderMdCached(`drawer:${state.drawerRelPath}:polished`, pd.polished, globalThis.window, { loadedRemoteUrls: state.loadedRemoteImages })}</div>`;
     } else if (state.drawerText) {
       bodyHtml = renderMdCached(`drawer:${state.drawerRelPath || "raw"}`, state.drawerText || "", globalThis.window, {
         loadedRemoteUrls: state.loadedRemoteImages,
@@ -523,6 +536,22 @@ export function bindDrawerDOM({
       showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
     })
   );
+  host.querySelector("#btn-drawer-toggle-private")?.addEventListener("click", async (e) => {
+    if (!state.drawerRelPath || state.drawerReadOnly) return;
+    const nextPriv = e.currentTarget?.dataset?.drawerPrivate === "1";
+    const res = await callTool(
+      app,
+      "app_drawer",
+      { action: "set_diary_private", relPath: state.drawerRelPath, private: nextPriv },
+      { actionLabel: "更新日记私密状态", showToast }
+    );
+    if (!res.ok) return;
+    await openDrawer(
+      { app, state, renderDrawerDOM, showToast },
+      { tab: state.drawerTab, relPath: state.drawerRelPath, forceRefreshIndex: true }
+    );
+    showToast(nextPriv ? "🔒 已设为仅本地私密（绝不送入模型/摘要/飞书）" : "🔓 已恢复参与反思与摘要");
+  });
   host.querySelector("#btn-d-save")?.addEventListener("click", async () => {
     if (state.drawerReadOnly) return showToast("只读汇总视图不允许覆盖保存");
     const val = host.querySelector("#gb-d-editor")?.value ?? "";

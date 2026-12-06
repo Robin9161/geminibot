@@ -20,7 +20,9 @@ import {
   getCalendarMonthData,
   getCalendarYearData,
   getDrawerIndex,
+  getPrivateDiaryRelPaths,
   getWorkspaceDir,
+  isPrivateDiaryRef,
   loadArtifacts,
   loadTimeline,
   loadTopicCards,
@@ -32,6 +34,7 @@ import {
   searchReferenceSnippets,
   searchWorkspaceDocs,
   setDiaryMood,
+  setDiaryPrivate,
   updateTopicCard,
 } from "./drawer-store.mjs";
 import {
@@ -80,6 +83,7 @@ import {
   loadPersonaAtlas,
   markAtlasAutoProposeDate,
   saveAtlasSnapshot,
+  saveOnboardingInterviewToAtlas,
   savePersonaAtlas,
 } from "./persona-store.mjs";
 import {
@@ -95,7 +99,18 @@ import {
 } from "./decision-store.mjs";
 import { generatePeriodDigest, listDigests, readDigest } from "./digest-store.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
-import { INDUSTRY_PACKS, MODEL_CATALOG, PRESET_TEMPLATES } from "./presets.mjs";
+import { importMarkdownFolderReadOnly } from "./lib/markdown-import.mjs";
+import {
+  DEFAULT_BACKGROUND_MODEL,
+  detectModelPool,
+  getEffectiveModelCatalog,
+  isLowTierModel,
+  resolveBackgroundModel,
+  summarizeQuotaBreakdown,
+  syncBudgetPauseState,
+} from "./lib/quota.mjs";
+import { installRolePack, ROLE_PACKS } from "./lib/role-packs.mjs";
+import { INDUSTRY_PACKS, PRESET_TEMPLATES } from "./presets.mjs";
 import {
   checkSystemHealth,
   fetchAgyUsage,
@@ -112,7 +127,7 @@ import {
 import { getBridgeConfigPath, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { createLogger, installProcessErrorHandlers } from "./lib/log.mjs";
 import { applyImportedPack, sanitizeMemories } from "./lib/pack-import.mjs";
-import { createRoutineScheduler } from "./lib/routine-scheduler.mjs";
+import { createRoutineScheduler, getRoutinePrompt } from "./lib/routine-scheduler.mjs";
 import { createStoreManager } from "./lib/store-manager.mjs";
 import { getLocalDate, getLocalDayOfWeek, getLocalNow, isValidTimezone, setConfiguredTimezone } from "./lib/time.mjs";
 import { validateToolArgs } from "./lib/tool-schema.mjs";
@@ -209,6 +224,198 @@ async function buildDecisionsOverviewPayload({ months = 2 } = {}) {
       calibration,
       commitmentStats,
     },
+  };
+}
+
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/;
+
+function isPlainSafeObject(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return false;
+  if (Object.prototype.hasOwnProperty.call(v, "__proto__")) return false;
+  for (const k of Object.getOwnPropertyNames(v)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k)) return false;
+  }
+  return true;
+}
+
+function sanitizeTextField(raw, maxLen = 120) {
+  return String(raw ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function validateAndSanitizeStudioUpdate(data, curStudio = {}, tmpStoreForRouting = null) {
+  if (!isPlainSafeObject(data)) {
+    return { ok: false, error: "INVALID_STUDIO_PAYLOAD", message: "update_studio 参数必须为普通安全对象" };
+  }
+
+  let nextTimezone;
+  if (data.timezone !== undefined) {
+    const tzRaw = data.timezone === null ? "" : String(data.timezone).trim();
+    if (tzRaw && !isValidTimezone(tzRaw)) {
+      return { ok: false, error: "INVALID_TIMEZONE", message: `无效的 IANA 时区：${tzRaw}` };
+    }
+    nextTimezone = tzRaw;
+  }
+
+  let nextDefaultModel;
+  if (Object.hasOwn(data, "defaultModel")) {
+    const defRaw = data.defaultModel === null || data.defaultModel === undefined ? "" : String(data.defaultModel).trim();
+    if (defRaw && !VALID_MODEL_ID_RE.test(defRaw)) {
+      return { ok: false, error: "INVALID_MODEL_ID", message: `非法的默认模型 ID：${defRaw.slice(0, 40)}` };
+    }
+    nextDefaultModel = defRaw;
+  }
+
+  let nextUserProfile = null;
+  if (data.userProfile !== undefined) {
+    if (!isPlainSafeObject(data.userProfile)) {
+      return { ok: false, error: "INVALID_USER_PROFILE", message: "userProfile 必须为普通对象" };
+    }
+    nextUserProfile = { ...(curStudio.userProfile || {}) };
+    const profileCaps = { nickname: 64, role: 80, currentFocus: 200, globalRules: 400 };
+    for (const [k, maxLen] of Object.entries(profileCaps)) {
+      if (Object.hasOwn(data.userProfile, k)) {
+        nextUserProfile[k] = sanitizeTextField(data.userProfile[k], maxLen);
+      }
+    }
+  }
+
+  let nextModules = null;
+  if (data.modules !== undefined) {
+    if (!isPlainSafeObject(data.modules)) {
+      return { ok: false, error: "INVALID_MODULES", message: "modules 必须为普通对象" };
+    }
+    nextModules = { ...(curStudio.modules || {}) };
+    for (const modKey of ["records", "board", "briefs", "reflect"]) {
+      if (!Object.hasOwn(data.modules, modKey)) continue;
+      const modVal = data.modules[modKey];
+      if (!isPlainSafeObject(modVal)) {
+        return { ok: false, error: "INVALID_MODULES", message: `modules.${modKey} 必须为普通对象` };
+      }
+      const prevMod = isPlainSafeObject(nextModules[modKey]) ? nextModules[modKey] : {};
+      nextModules[modKey] = {
+        ...prevMod,
+        ...(Object.hasOwn(modVal, "icon") ? { icon: sanitizeTextField(modVal.icon, 16) } : {}),
+        ...(Object.hasOwn(modVal, "name") ? { name: sanitizeTextField(modVal.name, 40) } : {}),
+      };
+    }
+  }
+
+  let nextTodayCards = null;
+  if (data.todayCards !== undefined) {
+    if (!isPlainSafeObject(data.todayCards)) {
+      return { ok: false, error: "INVALID_TODAY_CARDS", message: "todayCards 必须为普通对象" };
+    }
+    nextTodayCards = { ...(curStudio.todayCards || {}) };
+    for (const cardKey of ["briefing", "todo", "recent", "insights", "diary", "atlas", "decisions", "onThisDay"]) {
+      if (Object.hasOwn(data.todayCards, cardKey)) {
+        nextTodayCards[cardKey] = Boolean(data.todayCards[cardKey]);
+      }
+    }
+  }
+
+  let nextCustomModels = null;
+  if (data.customModels !== undefined) {
+    if (!Array.isArray(data.customModels)) {
+      return { ok: false, error: "INVALID_CUSTOM_MODELS", message: "customModels 必须为数组" };
+    }
+    if (data.customModels.length > 64) {
+      return { ok: false, error: "TOO_MANY_CUSTOM_MODELS", message: "customModels 最多允许配置 64 个模型" };
+    }
+    const cleanedModels = [];
+    const seenIds = new Set();
+    for (const m of data.customModels) {
+      if (!isPlainSafeObject(m)) {
+        return { ok: false, error: "INVALID_CUSTOM_MODEL_ITEM", message: "自定义模型项必须为合法普通对象" };
+      }
+      const id = String(m.id ?? "").trim();
+      if (!id || !VALID_MODEL_ID_RE.test(id)) {
+        return { ok: false, error: "INVALID_MODEL_ID", message: `非法的模型 ID：${id.slice(0, 40)}` };
+      }
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      const label = sanitizeTextField(m.label || id, 64) || id;
+      const shortLabel = sanitizeTextField(m.shortLabel || label, 32) || label.slice(0, 32);
+      cleanedModels.push({
+        id,
+        label,
+        shortLabel,
+        pool: ["gemini", "claude", "gpt", "other"].includes(m.pool) ? m.pool : detectModelPool(id),
+        tier: ["low", "medium", "high", "xhigh"].includes(m.tier) ? m.tier : "medium",
+        desc: sanitizeTextField(m.desc || "用户自定义模型", 120) || "用户自定义模型",
+      });
+    }
+    nextCustomModels = cleanedModels;
+  }
+
+  let nextRouting = null;
+  if (data.modelRouting !== undefined) {
+    if (!isPlainSafeObject(data.modelRouting)) {
+      return { ok: false, error: "INVALID_MODEL_ROUTING", message: "modelRouting 必须为普通对象" };
+    }
+    const prevRouting = curStudio.modelRouting || {};
+    nextRouting = { ...prevRouting };
+    if (Object.hasOwn(data.modelRouting, "autoFallback")) {
+      nextRouting.autoFallback = Boolean(data.modelRouting.autoFallback);
+    }
+    if (Object.hasOwn(data.modelRouting, "geminiThreshold")) {
+      const th = Number(data.modelRouting.geminiThreshold);
+      if (Number.isFinite(th)) {
+        nextRouting.geminiThreshold = Math.min(95, Math.max(5, Math.round(th)));
+      }
+    }
+    for (const modKey of ["fallbackModel", "claudeFallbackModel"]) {
+      if (Object.hasOwn(data.modelRouting, modKey)) {
+        const mv = String(data.modelRouting[modKey] || "").trim();
+        if (VALID_MODEL_ID_RE.test(mv)) {
+          nextRouting[modKey] = mv;
+        }
+      }
+    }
+    if (Object.hasOwn(data.modelRouting, "backgroundModel")) {
+      const bgCand = String(data.modelRouting.backgroundModel || "").trim();
+      const effectiveCustomModels =
+        nextCustomModels !== null ? nextCustomModels : Array.isArray(curStudio.customModels) ? curStudio.customModels : [];
+      const mergedStoreForBg = {
+        ...(tmpStoreForRouting || {}),
+        studio: {
+          ...curStudio,
+          customModels: effectiveCustomModels,
+        },
+      };
+      const resolvedFallback = resolveBackgroundModel(mergedStoreForBg, "");
+      const safeFallback = VALID_MODEL_ID_RE.test(resolvedFallback) ? resolvedFallback : DEFAULT_BACKGROUND_MODEL;
+      nextRouting.backgroundModel =
+        bgCand && VALID_MODEL_ID_RE.test(bgCand) && isLowTierModel(bgCand, mergedStoreForBg)
+          ? bgCand
+          : safeFallback;
+    }
+    for (const capKey of ["dailyBudgetCap", "dailyBackgroundCap"]) {
+      if (Object.hasOwn(data.modelRouting, capKey)) {
+        const rawVal = data.modelRouting[capKey];
+        const numVal = Number(rawVal);
+        nextRouting[capKey] =
+          rawVal === null || rawVal === undefined || rawVal === "" || !Number.isFinite(numVal) || numVal <= 0
+            ? null
+            : Math.floor(numVal);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    nextTimezone,
+    nextDefaultModel,
+    nextUserProfile,
+    nextModules,
+    nextTodayCards,
+    nextCustomModels,
+    nextRouting,
   };
 }
 
@@ -520,13 +727,25 @@ setInterval(async () => {
   if (!store.studio?.vacationMode && localDay === 0 && hhmm >= "20:00" && lastSundayCheckDate !== date) {
     lastSundayCheckDate = date;
     try {
-      const atlas = await loadPersonaAtlas(store);
-      if (atlas.lastAutoProposeDate !== date && !atlas.pendingProposal) {
-        const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
-        if (propRes?.ok) {
-          await markAtlasAutoProposeDate(store, date);
-        } else {
-          log.warn("周日人物志自动洞察提案生成降级，跳过更新 lastAutoProposeDate", { error: propRes?.error });
+      const budgetSync = syncBudgetPauseState(store, { today: date, isBackground: true });
+      if (budgetSync.changed) {
+        await persistStore().catch(() => {});
+      }
+      if (!budgetSync.check.allowed) {
+        log.warn("触发每日调用预算上限，已自动暂停周日人物志自动洞察提案", {
+          date,
+          reason: budgetSync.check.reason,
+        });
+      } else {
+        const atlas = await loadPersonaAtlas(store);
+        if (atlas.lastAutoProposeDate !== date && !atlas.pendingProposal) {
+          const propRes = await generateAtlasProposal({ store, threads, isAuto: true, runAgyStream });
+          if (propRes?.ok) {
+            await persistStore().catch(() => {});
+            await markAtlasAutoProposeDate(store, date);
+          } else {
+            log.warn("周日人物志自动洞察提案生成降级，跳过更新 lastAutoProposeDate", { error: propRes?.error });
+          }
         }
       }
     } catch (err) {
@@ -668,7 +887,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       sections: store.sections,
       presets: PRESET_TEMPLATES,
       industryPacks: INDUSTRY_PACKS,
-      models: MODEL_CATALOG,
+      rolePacks: ROLE_PACKS,
+      models: getEffectiveModelCatalog(store),
+      quotaSummary: summarizeQuotaBreakdown(store, { days: 14 }),
       studio: store.studio || {},
       activeJobs: serializeActiveJobs(),
       counts: { ...(idx.counts || {}), canvasDocs: canvasDocs.length },
@@ -949,7 +1170,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         name: String(data.name || "新 AI 伙伴").trim(),
         avatarId: data.avatarId || "gal_coder",
         avatarDataUrl: data.avatarDataUrl || null,
-        speciesLabel: data.speciesLabel || "潮玩新伙伴",
+        speciesLabel: data.speciesLabel || "AI 伙伴",
         statusQuote: data.statusQuote || "「随时在工位待命，把你想推进的事务丢过来吧。」",
         avatarShape: data.avatarShape || "blob",
         avatarEmoji: String(data.avatarEmoji || "").trim(),
@@ -1053,7 +1274,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, bot, memories: bot.memories, pendingMemories: bot.pendingMemories });
     }
     if (action === "update_routine") { bot.routine = data.routine; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "run_routine_now") { void routineScheduler.triggerRoutine(bot, { auto: false }); return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) }); }
+    if (action === "run_routine_now") {
+      const trigPromise = routineScheduler.triggerRoutine(bot, { auto: false });
+      const earlyRes = await Promise.race([
+        trigPromise,
+        new Promise((r) => setTimeout(() => r(null), 40)),
+      ]);
+      if (earlyRes && earlyRes.ok === false && earlyRes.skipped) {
+        return ok(earlyRes);
+      }
+      return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) });
+    }
     if (action === "delete") {
       stopThreadJob(activeJobs, botId);
       store.bots.splice(idx, 1);
@@ -1206,6 +1437,32 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         };
       }
     }
+    if (action === "set_diary_private") {
+      try {
+        const privRes = await setDiaryPrivate({ relPath, date, isPrivate: Boolean(args.private) });
+        if (privRes?.private === true) {
+          let clearedSession = false;
+          for (const b of store.bots || []) {
+            if (b?.drawerKind === "diary" && b.agySessionId) {
+              b.agySessionId = null;
+              clearedSession = true;
+            }
+          }
+          if (clearedSession) await persistStore();
+        }
+        const idx = await getDrawerIndex().catch(() => null);
+        return ok({
+          ...privRes,
+          ...(idx ? { counts: idx.counts } : {}),
+        });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "SET_PRIVATE_FAILED", message: err.message },
+          isError: true,
+        };
+      }
+    }
     if (action === "search") {
       return ok({
         results: await searchWorkspaceDocs(query, {
@@ -1286,30 +1543,50 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
     }
     if (action === "digest_generate") {
-      return ok(await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream }));
+      const dgRes = await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream });
+      if (dgRes?.ok || dgRes?.degraded || dgRes?.reason === "BUDGET_LIMIT_REACHED") await persistStore();
+      return ok(dgRes);
     }
     if (action === "mark_read") return ok(await markTimelineRead({ yearMonth, date, ids }));
     if (action === "catchup_digest") {
+      const privateSet = await getPrivateDiaryRelPaths().catch(() => new Set());
       const hasExplicitItems = Array.isArray(items) && items.length > 0;
-      const srcItems = hasExplicitItems
-        ? items.filter((x) => x && typeof x === "object" && x.unread === true).slice(0, 24)
-        : (await loadTimeline()).filter((x) => x && x.unread === true).slice(0, 20);
+      const rawCandidates = hasExplicitItems
+        ? items.filter((x) => x && typeof x === "object" && x.unread === true)
+        : (await loadTimeline()).filter((x) => x && x.unread === true);
+      const srcItems = rawCandidates
+        .filter((x) => !isPrivateDiaryRef(x, privateSet))
+        .slice(0, hasExplicitItems ? 24 : 20);
       if (!srcItems.length) {
         return ok({
           ok: true,
           empty: true,
           unreadCount: 0,
           digest: null,
-          message: "当前没有未读条目，无需生成补课总结",
+          message: "当前没有可公开汇总的未读条目",
         });
       }
-      const digestRes = await generateCatchupDigest({ items: srcItems, rangeLabel: rangeLabel || "近期未读汇总" });
+      const digestRes = await generateCatchupDigest({
+        items: srcItems,
+        rangeLabel: rangeLabel || "近期未读汇总",
+        store,
+      });
+      if (digestRes?.ok || digestRes?.degraded || digestRes?.reason === "BUDGET_LIMIT_REACHED") await persistStore();
       if (digestRes?.ok === false || digestRes?.degraded) {
         return ok({
           ok: false,
           degraded: true,
           error: digestRes.error || "跨天总结生成失败",
           digest: null,
+        });
+      }
+      if (digestRes?.empty) {
+        return ok({
+          ok: true,
+          empty: true,
+          unreadCount: 0,
+          digest: null,
+          message: "当前没有可公开汇总的未读条目",
         });
       }
       const coveredItems = srcItems.map((x) => ({ id: x.id || null, date: x.date || "" }));
@@ -1331,34 +1608,57 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action !== "export_pack" && action !== "get_usage") assertWritableMode();
     store.studio ||= {};
     if (action === "update_studio") {
-      // 先校验 timezone 合法性再写入任何字段，避免非法时区导致半修改内存状态
-      let nextTimezone;
-      if (data.timezone !== undefined) {
-        const tzRaw = data.timezone === null ? "" : String(data.timezone).trim();
-        if (tzRaw && !isValidTimezone(tzRaw)) {
-          return ok({ ok: false, error: "INVALID_TIMEZONE", message: `无效的 IANA 时区：${tzRaw}` });
-        }
-        nextTimezone = tzRaw;
+      const validated = validateAndSanitizeStudioUpdate(data, store.studio, store);
+      if (!validated.ok) {
+        return ok({ ok: false, error: validated.error, message: validated.message });
       }
 
-      for (const k of ["theme", "accent", "industryPreset", "vacationMode", "defaultModel"]) {
-        if (data[k] !== undefined) store.studio[k] = data[k];
+      for (const k of [
+        "theme",
+        "accent",
+        "industryPreset",
+        "briefFocus",
+      ]) {
+        if (Object.hasOwn(data, k)) {
+          if (data[k] === null || data[k] === undefined) {
+            if (k === "industryPreset") store.studio[k] = null;
+          } else {
+            store.studio[k] = sanitizeTextField(data[k], k === "briefFocus" ? 160 : 96);
+          }
+        }
       }
-      if (nextTimezone !== undefined) {
-        if (!nextTimezone) {
+      if (validated.nextDefaultModel !== undefined) {
+        store.studio.defaultModel = validated.nextDefaultModel;
+      }
+      for (const bk of ["vacationMode", "onboardingCompleted", "onboardingDismissed"]) {
+        if (Object.hasOwn(data, bk)) {
+          store.studio[bk] = Boolean(data[bk]);
+        }
+      }
+      if (validated.nextTimezone !== undefined) {
+        if (!validated.nextTimezone) {
           delete store.studio.timezone;
           setConfiguredTimezone("");
         } else {
-          store.studio.timezone = nextTimezone;
-          setConfiguredTimezone(nextTimezone);
+          store.studio.timezone = validated.nextTimezone;
+          setConfiguredTimezone(validated.nextTimezone);
         }
       }
-      if (data.userProfile) store.studio.userProfile = { ...(store.studio.userProfile || {}), ...data.userProfile };
-      if (data.modules) store.studio.modules = { ...(store.studio.modules || {}), ...data.modules };
-      if (data.todayCards) store.studio.todayCards = { ...(store.studio.todayCards || {}), ...data.todayCards };
-      if (data.modelRouting) store.studio.modelRouting = { ...(store.studio.modelRouting || {}), ...data.modelRouting };
+      if (validated.nextUserProfile) store.studio.userProfile = validated.nextUserProfile;
+      if (validated.nextModules) store.studio.modules = validated.nextModules;
+      if (validated.nextTodayCards) store.studio.todayCards = validated.nextTodayCards;
+      if (validated.nextCustomModels !== null) store.studio.customModels = validated.nextCustomModels;
+      if (validated.nextRouting) {
+        store.studio.modelRouting = validated.nextRouting;
+        syncBudgetPauseState(store, { today: getLocalDate(), isBackground: true });
+      }
       await persistStore();
-      return ok({ ok: true, studio: store.studio });
+      return ok({
+        ok: true,
+        studio: store.studio,
+        models: getEffectiveModelCatalog(store),
+        quotaSummary: summarizeQuotaBreakdown(store, { days: 14 }),
+      });
     }
     if (action === "apply_industry_pack") {
       const pack = INDUSTRY_PACKS[packId];
@@ -1367,6 +1667,58 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       store.studio.modules = JSON.parse(JSON.stringify(pack.modules));
       await persistStore();
       return ok({ ok: true, studio: store.studio });
+    }
+    if (action === "install_role_pack") {
+      const packRes = installRolePack(store, packId, { applyModules: Boolean(args.applyModules) });
+      if (!packRes.ok) return ok(packRes);
+      const now = Date.now();
+      for (const b of packRes.addedBots) {
+        const botObj = store.bots.find((x) => x.id === b.id);
+        if (!threads[b.id]) {
+          threads[b.id] = [{
+            id: `welcome-${b.id}`,
+            sender: "bot",
+            botId: b.id,
+            senderName: b.name,
+            text: `你好，我是「${b.name}」。${botObj?.tagline || "随时待命"}，直接跟我聊就行。`,
+            ts: now,
+          }];
+          await persistThread(b.id);
+        }
+      }
+      for (const g of packRes.addedGroups) {
+        if (!threads[g.id]) {
+          threads[g.id] = [{
+            id: `welcome-${g.id}`,
+            sender: "system",
+            text: `已创建协作群「${g.name}」，在群里说出想法或 @ 任意伙伴即可开聊。`,
+            ts: now,
+          }];
+          await persistThread(g.id);
+        }
+      }
+      await persistStore();
+      return ok({
+        ...packRes,
+        studio: store.studio,
+        bots: store.bots,
+        groups: store.groups,
+        sections: store.sections,
+      });
+    }
+    if (action === "import_markdown") {
+      const impRes = await importMarkdownFolderReadOnly({
+        sourceDir: args.sourceDir,
+        botId: args.botId || null,
+        store,
+        workspaceDir: getWorkspaceDir(),
+        maxFiles: args.maxFiles || 200,
+      });
+      if (!impRes.ok) return ok(impRes);
+      if (impRes.registeredKbDir) {
+        await persistStore();
+      }
+      return ok({ ...impRes, bots: store.bots });
     }
     if (action === "export_pack") {
       const cleanBots = store.bots
@@ -1389,7 +1741,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, studio: store.studio, bots: store.bots, groups: store.groups, sections: store.sections });
     }
     if (action === "get_usage") {
-      return ok(await fetchAgyUsage({ force: Boolean(args.force) }));
+      const usage = await fetchAgyUsage({ force: Boolean(args.force) });
+      const today = getLocalDate();
+      syncBudgetPauseState(store, { today, isBackground: true });
+      const breakdown = summarizeQuotaBreakdown(store, { days: args.days || 14, today });
+      return ok({
+        ...usage,
+        breakdown,
+        budget: breakdown.budget,
+        customModels: Array.isArray(store.studio?.customModels) ? store.studio.customModels : [],
+        models: getEffectiveModelCatalog(store),
+      });
     }
   }
 
@@ -1431,7 +1793,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "run_now") {
       const b = store.bots.find((x) => x.id === botId);
       if (!b) throw new Error("Bot not found");
-      void routineScheduler.triggerRoutine(b, { auto: false });
+      const trigPromise = routineScheduler.triggerRoutine(b, { auto: false });
+      const earlyRes = await Promise.race([
+        trigPromise,
+        new Promise((r) => setTimeout(() => r(null), 40)),
+      ]);
+      if (earlyRes && earlyRes.ok === false && earlyRes.skipped) {
+        return ok(earlyRes);
+      }
       return ok({ ok: true, activeJob: serializeJob(activeJobs.get(botId)) });
     }
   }
@@ -1474,8 +1843,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, snapshot, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
     }
     if (action === "propose") {
-      const propRes = await generateAtlasProposal({ store, threads, runAgyStream });
+      const propRes = await generateAtlasProposal({ store, threads, isAuto: false, runAgyStream });
+      await persistStore();
       return ok(propRes);
+    }
+    if (action === "onboarding_interview") {
+      const ivRes = await saveOnboardingInterviewToAtlas(store, { answers: args.answers });
+      const snapshots = await listAtlasSnapshots();
+      return ok({ ...ivRes, snapshots, evolution: computeAtlasEvolution(snapshots) });
     }
     if (action === "detect_patterns") {
       const patRes = await detectMonthlyRecurringBlockers({
@@ -1512,7 +1887,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         selectedText: args.selectedText || "",
         instruction: args.instruction || "润色得更自然凝练",
         modelId: args.modelId || "gemini-4-neon-low",
+        store,
       });
+      await persistStore();
       return ok({ ok: true, ...out });
     }
   }
@@ -1538,7 +1915,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const { action, yearMonth, year, monthA, monthB, domain, date, level, period, relPath } = args;
     if (action === "digest_generate") {
       assertWritableMode();
-      return ok(await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream }));
+      const dgRes = await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream });
+      if (dgRes?.ok || dgRes?.degraded || dgRes?.reason === "BUDGET_LIMIT_REACHED") await persistStore();
+      return ok(dgRes);
     }
     if (action === "digest_list") {
       return ok({ ok: true, digests: await listDigests({ level, period }) });
@@ -1612,7 +1991,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     const insights = await computeMonthlyInsights({ yearMonth, store });
     if (action === "narrative") {
-      const narRes = await generateMonthlyNarrative({ insights, runAgyStream });
+      const safeInsights = await computeMonthlyInsights({ yearMonth, store, excludePrivate: true });
+      const narRes = await generateMonthlyNarrative({ insights: safeInsights, store, isAuto: false, runAgyStream });
+      if (narRes?.ok || narRes?.degraded || narRes?.reason === "BUDGET_LIMIT_REACHED") await persistStore();
       if (narRes && typeof narRes === "object") {
         return ok({
           ok: Boolean(narRes.ok),
@@ -1642,6 +2023,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const started = [];
       for (const b of store.bots) {
         if (!b.archived && b.routine?.enabled && b.routine.time && b.routine.lastRunDate !== date && hhmm >= b.routine.time) {
+          if (!getRoutinePrompt(b, store.studio)) continue;
           void routineScheduler.triggerRoutine(b, { auto: false });
           started.push(b.name);
         }

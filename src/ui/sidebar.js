@@ -12,6 +12,8 @@ export function renderSidebarHtml(state) {
   const mainBots = (state.bots || []).filter((b) => !b.archived && !sectionBotIds.has(b.id)).sort(sortFn);
   const archivedBots = (state.bots || []).filter((b) => b.archived);
   const pack = state.industryPacks?.[state.studio?.industryPreset] || {};
+  const activePackMeta = (state.rolePacks || []).find((p) => p.id === state.studio?.activeIndustryPack);
+  const brandSubLabel = pack.name || activePackMeta?.name || "个人工作台";
   const healthOverall = state.health?.overall || "ok";
 
   const botItem = (b, showWake = false) => {
@@ -44,7 +46,7 @@ export function renderSidebarHtml(state) {
           ? `<button type="button" id="btn-sb-col" class="gb-icon-btn" title="展开侧栏" aria-label="展开侧栏">${icon("panelOpen", 16)}</button>
              <button type="button" id="btn-health" class="gb-icon-btn" title="运行状态与检查" aria-label="运行状态与检查"><span class="gb-health-dot ${healthOverall}"></span></button>`
           : `<div class="gb-sb-brand-row">
-               <div class="gb-brand">${brandMark(30)}<div style="min-width:0;"><div class="gb-brand-name">GeminiBot</div><div class="gb-brand-sub">${escapeHtml(pack.name || "内容创作")}</div></div></div>
+               <div class="gb-brand">${brandMark(30)}<div style="min-width:0;"><div class="gb-brand-name">GeminiBot</div><div class="gb-brand-sub">${escapeHtml(brandSubLabel)}</div></div></div>
                <div class="gb-sb-icon-row">
                  <button type="button" id="btn-health" class="gb-icon-btn" title="运行状态与检查" aria-label="运行状态与检查"><span class="gb-health-dot ${healthOverall}"></span></button>
                  <button type="button" id="btn-privacy" class="gb-icon-btn" title="隐私遮罩 (${SHORTCUT_PRIVACY})" aria-label="切换隐私遮罩" aria-pressed="${state.privacyMode ? "true" : "false"}">${icon(state.privacyMode ? "eyeOff" : "eye", 15)}</button>

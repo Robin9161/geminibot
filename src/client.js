@@ -20,7 +20,15 @@ import {
   updateJumpBtn,
 } from "./ui/common.js";
 import { sendText as composerSendText } from "./ui/composer.js";
-import { bindGlobalShortcuts, mountShell, openCanvasDocFlow, openDrawer, renderDrawerHost, renderMainView } from "./ui/shell.js";
+import {
+  bindGlobalShortcuts,
+  mountShell,
+  openCanvasDocFlow,
+  openDrawer,
+  renderDrawerHost,
+  renderMainView,
+  renderOnboardingHost,
+} from "./ui/shell.js";
 import { renderSidebarDOM } from "./ui/sidebar.js";
 import { createInitialState, setThreadDraft } from "./ui/state.js";
 import { loadAtlasData, loadAtlasDecisionsData } from "./view-atlas.js";
@@ -243,6 +251,7 @@ function renderAll() {
   renderMain();
   renderDrawerDOM();
   renderModalHost();
+  renderOnboardingHost({ app, state, renderAll, refreshBootstrap, showToast });
 }
 
 async function boot(initialThreadId) {
@@ -272,12 +281,14 @@ async function boot(initialThreadId) {
 }
 
 bindGlobalShortcuts({
+  app,
   state,
   renderAll,
   renderModalHost,
   renderDrawerDOM,
   renderHeaderDOM,
   renderSidebarDOM: renderSidebar,
+  refreshBootstrap,
   getChatCtx,
 });
 

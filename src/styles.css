@@ -1449,3 +1449,177 @@ html, body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Phase 8: 首次引导、额度透视与隐私数据边界 */
+.gb-onb-modal {
+  width: min(680px, 96vw);
+  max-height: 90%;
+}
+
+.gb-onb-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--bg-1);
+}
+
+.gb-onb-step {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: var(--bg-0);
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gb-onb-step.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.gb-onb-step.done {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #10b981;
+}
+
+.gb-onb-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  background: var(--bg-2);
+}
+
+.gb-onb-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gb-onb-lead {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--fg-1);
+}
+
+.gb-onb-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gb-onb-check-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+}
+
+.gb-onb-check-row.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.gb-onb-pack-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.gb-onb-pack-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--bd);
+  background: var(--bg-1);
+  cursor: pointer;
+}
+
+.gb-onb-pack-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.gb-quota-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.gb-quota-table th,
+.gb-quota-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--bd);
+  text-align: left;
+  vertical-align: top;
+}
+
+.gb-quota-table th {
+  color: var(--fg-2);
+  font-weight: 600;
+  background: var(--bg-1);
+}
+
+.gb-trend-bars {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 4px;
+  align-items: end;
+  padding: 10px 8px 6px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+}
+
+.gb-trend-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gb-trend-bar-track {
+  width: 100%;
+  max-width: 18px;
+  height: 54px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.gb-trend-bar-fill {
+  width: 100%;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--accent);
+}
+
+.gb-privacy-section {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+}
+
+@media (max-width: 640px) {
+  .gb-onb-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
