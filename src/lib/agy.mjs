@@ -557,8 +557,9 @@ export async function probeAgyCapabilities({
 }
 
 /**
- * 根据能力探测结果构建 agy 命令行参数（支持同时传递 --model 与 --effort）：
- * 注意：Go 版 CLI 遇到首个位置参数即停止解析后续 flag，因此所有选项必须严格排在 `-p` 与末尾提示词之前。
+ * 根据能力探测结果构建 agy 命令行参数（支持按需传递 --model 与 --effort）：
+ * - Go 版 CLI 遇到首个位置参数即停止解析后续 flag，因此所有选项必须严格排在 `-p` 与末尾提示词之前；
+ * - 若实际传递的 `--model` 已携带档位后缀（`-(low|medium|high|xhigh|max)`），仅在 `effort` 与后缀一致时传递 `--effort`，避免真实 CLI 报错档位冲突。
  */
 export function buildAgyArgs({
   prompt,
@@ -587,11 +588,15 @@ export function buildAgyArgs({
   if (caps.sandbox) {
     args.push("--sandbox");
   }
-  if (modelId && caps.model) {
-    args.push("--model", modelId);
+  const cleanModel = String(modelId || "").trim();
+  const passModel = Boolean(cleanModel && caps.model);
+  if (passModel) {
+    args.push("--model", cleanModel);
   }
-  if (effort && caps.effort) {
-    args.push("--effort", effort);
+  const modelTierMatch = passModel ? cleanModel.match(/-(low|medium|high|xhigh|max)$/i) : null;
+  const normEffort = String(effort || "").trim().toLowerCase();
+  if (normEffort && caps.effort && (!modelTierMatch || normEffort === modelTierMatch[1].toLowerCase())) {
+    args.push("--effort", normEffort);
   }
   if (caps.addDir) {
     for (const d of addDirs || []) {
