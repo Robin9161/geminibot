@@ -1179,8 +1179,12 @@ process.stdout.write(JSON.stringify({ event: "result", result: { conversation_id
         text: "帮我整理一段一分钟分镜口播脚本",
       });
       assert.equal(capRes.targetId, "bot-writer");
-      // 等待后台 dm turn 结束以免影响后续清理
-      await new Promise((r) => setTimeout(r, 120));
+      // 确定性等待后台 dm turn 完全结束，避免残留子进程吃进后续 5f 切换的 AGY_BIN
+      const capDeadline = Date.now() + 8000;
+      while (activeJobs.has("bot-writer") && Date.now() < capDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(activeJobs.has("bot-writer"), false, "routeQuickCapture 后台 DM turn 应在进入后续用例前彻底结束");
 
       // 5e. 职能记忆统一对象结构 + 40 条淘汰最旧 + 兼容读取 + sanitizeMemories XSS 防护
       const memBot = { id: "m-bot", name: "记忆测试", memories: ["历史纯文本记忆"] };
