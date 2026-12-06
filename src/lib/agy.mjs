@@ -557,7 +557,8 @@ export async function probeAgyCapabilities({
 }
 
 /**
- * 根据能力探测结果构建 agy 命令行参数（支持同时传递 --model 与 --effort）。
+ * 根据能力探测结果构建 agy 命令行参数（支持同时传递 --model 与 --effort）：
+ * 注意：Go 版 CLI 遇到首个位置参数即停止解析后续 flag，因此所有选项必须严格排在 `-p` 与末尾提示词之前。
  */
 export function buildAgyArgs({
   prompt,
@@ -580,7 +581,6 @@ export function buildAgyArgs({
   if (resumeSessionId && caps.resumeFlag) {
     args.push(caps.resumeFlag, resumeSessionId);
   }
-  args.push("-p", String(prompt ?? ""));
   if (caps.outputFormat) {
     args.push("--output-format", "stream-json");
   }
@@ -600,6 +600,9 @@ export function buildAgyArgs({
       }
     }
   }
+  const rawPrompt = String(prompt ?? "");
+  const safePrompt = /^\s*-/.test(rawPrompt) ? ` ${rawPrompt}` : rawPrompt;
+  args.push("-p", safePrompt);
   return args;
 }
 

@@ -357,16 +357,30 @@ describe("Phase 4 · 运行时与跨平台改造", () => {
         assert.equal(refreshedCaps2.model, true);
         assert.equal(refreshedCaps2.effort, true);
 
-        // 验证 runAgyStream 真实同时传递 --model 与 --effort
+        // 验证 runAgyStream 真实同时传递 --model 与 --effort，且所有选项严格置于 -p 位置参数之前
         const builtArgs = buildAgyArgs({
           prompt: "test",
           resumeSessionId: "conv-1",
           modelId: "gemini-4-neon-high",
           effort: "high",
+          addDirs: [tmpDir],
           capabilities: caps1,
         });
         assert.ok(builtArgs.includes("--model"));
         assert.ok(builtArgs.includes("--effort"));
+        const pArgIdx = builtArgs.indexOf("-p");
+        assert.equal(pArgIdx, builtArgs.length - 2, "-p 必须位于倒数第二位，紧接最终提示词");
+        assert.equal(builtArgs[builtArgs.length - 1], "test");
+        for (const opt of ["-r", "--output-format", "--sandbox", "--model", "--effort", "--add-dir"]) {
+          const idx = builtArgs.indexOf(opt);
+          assert.ok(idx !== -1 && idx < pArgIdx, `选项 ${opt} 必须严格排在 -p 位置参数之前`);
+        }
+
+        // 防护以 "-" 开头的提示词，防止被 Go flag 误判为未定义选项
+        const dashPromptArgs = buildAgyArgs({ prompt: "- 列出三点", capabilities: caps1 });
+        assert.equal(dashPromptArgs[dashPromptArgs.length - 2], "-p");
+        assert.ok(!dashPromptArgs[dashPromptArgs.length - 1].startsWith("-"), "提示词首字符不可为 '-'");
+        assert.match(dashPromptArgs[dashPromptArgs.length - 1], /^\s+- 列出三点$/);
 
         const ws = await createTmpWorkspace();
         try {

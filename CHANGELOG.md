@@ -18,7 +18,7 @@
 - **单写者租约与事件队列（`src/lib/writer-lease.mjs`）**：通过 `.writer.lock.json` 租约与 `state/inbox/` 事件协调消除主 MCP Server 与飞书后台进程并发覆写风险。
 - **JSONL 增量对话与大附件剥离**：对话历史拆分至 `state/threads/*.jsonl`（损坏时备份原件为同级 `.corrupt-*` 并自愈重整），`state/inbox/` 失败事件隔离至 `state/inbox/.deadletter/`，聊天大图 Base64 剥离存储于 `attachments/previews/`。
 - **v5 → v6 无损自动迁移（`src/lib/migrations/v5-to-v6.mjs`）**：首次升级自动备份 `state/.backup-v5-*`，将线程、时间线、画布拆分为轻量级增量文件，并在极端解析损坏时触发 `recoveryMode` 只读保护。
-- **Windows / macOS 原生全支持**：重构 `src/lib/agy.mjs` 跨平台探测 `agy` CLI（正确识别 `.cmd`/`.exe` 并防范 Windows `cmd.exe` 参数转义问题）；由 `src/feishu-bridge.mjs` 托管 Windows 任务计划程序 `schtasks` 与 macOS `LaunchAgent`，并配合 `src/lib/daemon-controller.mjs` 协调状态恢复与消息路由；全库消除对 POSIX `process.env.HOME` 的硬编码，修复工作区时区格式化与离线错过的定时任务补跑。
+- **Windows / macOS 原生全支持**：重构 `src/lib/agy.mjs` 跨平台探测 `agy` CLI（正确识别 `.cmd`/`.exe` 并防范 Windows `cmd.exe` 参数转义问题，并将全部 CLI 选项严格置于 `-p` 位置参数之前以兼容 Go 版 `agy` 参数解析，同时对以 `-` 开头的提示词做安全前导空格防护）；由 `src/feishu-bridge.mjs` 托管 Windows 任务计划程序 `schtasks` 与 macOS `LaunchAgent`，并配合 `src/lib/daemon-controller.mjs` 协调状态恢复与消息路由；全库消除对 POSIX `process.env.HOME` 的硬编码，修复工作区时区格式化与离线错过的定时任务补跑。
 
 ### 自我认知与复盘纠错闭环（Self-Understanding & Review Loop）
 - **反幻觉画像系统（`src/persona-store.mjs`）**：废除静态模板种子强行写入模型 Prompt 的做法（历史未修改种子降级为 `suggested` 建议态）；所有 AI 新增特质须经 `verifyEvidence` 原文引文逐字核对，支持「我改过」修订快照、30 天回收站、`privateOnly`（仅个人日常伙伴可见）开关、以及跨记录出现 `>= 3` 次的「重复卡点模式（Patterns）」扫描和月度画像快照演进。
