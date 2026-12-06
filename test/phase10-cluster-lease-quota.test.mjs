@@ -358,6 +358,7 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
       assert.equal(eff.backgroundCalls, 4);
 
       // tickAutoRoutines 遵循全账号 clusterDailyUsage 上限触发并保持 pausedByBudget
+      setConfiguredTimezone("Asia/Shanghai");
       const today = "2026-12-06";
       for (let i = 0; i < 5; i++) {
         await recordDeviceDailyUsage({
@@ -412,6 +413,7 @@ describe("Phase 10C · 跨设备主控租约、按日幂等防重与全设备合
       sched.tickAutoRoutines();
       assert.equal(store.studio.modelRouting.pausedByBudget, true);
     } finally {
+      setConfiguredTimezone("");
       await fs.rm(nasDir, { recursive: true, force: true });
       await ws.cleanup();
     }

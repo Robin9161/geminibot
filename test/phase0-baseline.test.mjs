@@ -13,6 +13,7 @@ import {
   getLogFilePath,
   installProcessErrorHandlers,
 } from "../src/lib/log.mjs";
+import { setConfiguredTimezone } from "../src/lib/time.mjs";
 import { TOOL_SCHEMAS, validateToolArgs } from "../src/lib/tool-schema.mjs";
 import { TOOLS_MANIFEST } from "../src/lib/tools-manifest.mjs";
 import { APP_VERSION } from "../src/lib/version.mjs";
@@ -49,6 +50,7 @@ describe("Phase 0 · 工程基线", () => {
 
   it("log.mjs 按天写入隔离工作区日志，绝不污染 stdout，且自动清理超过 14 天旧日志", async () => {
     const ws = await createTmpWorkspace();
+    setConfiguredTimezone("Asia/Shanghai");
     try {
       const nowMs = Date.UTC(2026, 11, 5, 4, 0, 0); // 北京时间 2026-12-05 12:00:00
       const todayStr = getLogDate(nowMs);
@@ -126,6 +128,7 @@ describe("Phase 0 · 工程基线", () => {
       const removed = cleanupOldLogs(ws.logsDir, nowMs, 14);
       assert.deepEqual(removed, [old15]);
     } finally {
+      setConfiguredTimezone("");
       await ws.cleanup();
     }
   });

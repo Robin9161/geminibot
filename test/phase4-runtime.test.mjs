@@ -1504,6 +1504,8 @@ setTimeout(() => {
 
       // 并发重入锁定验证
       let slowResolve;
+      let markSlowStarted;
+      const slowStarted = new Promise((res) => { markSlowStarted = res; });
       const slowScheduler = createRoutineScheduler({
         getStore: () => ({ studio: {}, bots: [{ id: "bot-slow", name: "慢任务", routine: { enabled: true, time: "10:00" } }] }),
         getThreads: () => ({}),
@@ -1513,11 +1515,15 @@ setTimeout(() => {
         getViewingThreadId: () => null,
         getWorkspaceDirFn: () => ws.dir,
         nowFn: () => Date.parse("2026-06-16T10:00:00Z"),
-        runBotDmTurnFn: () => new Promise((res) => { slowResolve = () => res(true); }),
+        runBotDmTurnFn: () =>
+          new Promise((res) => {
+            slowResolve = () => res(true);
+            markSlowStarted();
+          }),
       });
       const slowBot = { id: "bot-slow", name: "慢任务", routine: { enabled: true, time: "10:00" } };
       const firstPromise = slowScheduler.triggerRoutine(slowBot, { auto: true });
-      await new Promise((r) => setTimeout(r, 20));
+      await slowStarted;
       const secondRes = await slowScheduler.triggerRoutine(slowBot, { auto: true });
       assert.equal(secondRes.skipped, true);
       assert.equal(secondRes.reason, "ACTIVE_JOB_EXISTS");
