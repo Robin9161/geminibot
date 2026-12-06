@@ -9,8 +9,9 @@ import { bindCalendarView, loadCalendarData, renderCalendarView } from "./view-c
 import { bindCanvasPane, renderCanvasPane } from "./view-canvas.js";
 import { bindDiyView, renderDiyView } from "./view-diy.js";
 import { bindTodayView, renderTodayView } from "./view-today.js";
+import { APP_VERSION } from "./lib/version.mjs";
 
-const app = new App({ name: "GeminiBot Studio", version: "5.0.0" }, {});
+const app = new App({ name: "GeminiBot Studio", version: APP_VERSION }, {});
 const ACCENT_MAP = {
   "#E87D3E": ["rgba(232,125,62,0.14)", "rgba(232,125,62,0.36)"],
   "#10B981": ["rgba(16,185,129,0.14)", "rgba(16,185,129,0.36)"],

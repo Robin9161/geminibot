@@ -1,0 +1,426 @@
+import { z } from "zod";
+
+const nonEmptyStr = z.string().refine((s) => s.trim().length > 0, {
+  message: "字段不能为空字符串",
+});
+
+// 开放对象保留额外属性，兼容前端扩展字段与版本演进
+const openObject = z.object({}).passthrough();
+
+export const TOOL_SCHEMAS = {
+  open_geminibot: z
+    .object({
+      threadId: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_bootstrap: openObject,
+
+  app_get_thread: z
+    .object({
+      threadId: nonEmptyStr,
+      markRead: z.boolean().optional(),
+    })
+    .passthrough(),
+
+  app_chat_send: z
+    .object({
+      threadId: nonEmptyStr,
+      isGroup: z.boolean().optional(),
+      text: z.string(),
+      effort: z.string().nullish(),
+      modelOverride: z.string().nullish(),
+      refs: z.array(z.unknown()).nullish(),
+      attachments: z.array(z.unknown()).nullish(),
+      activeCanvas: openObject.nullish(),
+    })
+    .passthrough(),
+
+  app_msg_action: z
+    .object({
+      action: z.enum([
+        "pin_topic",
+        "save_artifact",
+        "insert_divider",
+        "forward",
+        "regenerate",
+        "alt_compare",
+        "adopt_alt",
+        "craft_feedback",
+      ]),
+      threadId: z.string().nullish(),
+      isGroup: z.boolean().nullish(),
+      msgId: z.string().nullish(),
+      altModelId: z.string().nullish(),
+      feedback: z.string().nullish(),
+      targetId: z.string().nullish(),
+      targetIsGroup: z.boolean().nullish(),
+      text: z.string().nullish(),
+      title: z.string().nullish(),
+      category: z.string().nullish(),
+      sourceRoleId: z.string().nullish(),
+      sourceRoleName: z.string().nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (
+        ["insert_divider", "regenerate", "alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) &&
+        !String(val.threadId || "").trim()
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["threadId"],
+          message: `action=${val.action} 需要 threadId`,
+        });
+      }
+      if (["alt_compare", "adopt_alt", "craft_feedback"].includes(val.action) && !String(val.msgId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["msgId"],
+          message: `action=${val.action} 需要 msgId`,
+        });
+      }
+      if (val.action === "forward" && !String(val.targetId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["targetId"],
+          message: "forward 需要 targetId",
+        });
+      }
+    }),
+
+  app_stop_job: z
+    .object({
+      threadId: nonEmptyStr,
+    })
+    .passthrough(),
+
+  app_manage_bot: z
+    .object({
+      action: z.enum([
+        "create",
+        "update",
+        "toggle_pin",
+        "toggle_archive",
+        "reset_session",
+        "update_memories",
+        "update_routine",
+        "run_routine_now",
+        "delete",
+      ]),
+      botId: z.string().nullish(),
+      data: openObject.optional(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action !== "create" && !String(val.botId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["botId"],
+          message: `action=${val.action} 需要 botId`,
+        });
+      }
+    }),
+
+  app_manage_group: z
+    .object({
+      action: z.enum([
+        "create",
+        "update",
+        "toggle_pause_node",
+        "toggle_mode",
+        "toggle_pin",
+        "delete",
+      ]),
+      groupId: z.string().nullish(),
+      botId: z.string().nullish(),
+      data: openObject.optional(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action !== "create" && !String(val.groupId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["groupId"],
+          message: `action=${val.action} 需要 groupId`,
+        });
+      }
+    }),
+
+  app_manage_section: z
+    .object({
+      action: z.enum(["create", "rename", "toggle_collapse", "delete"]),
+      sectionId: z.string().nullish(),
+      data: openObject.optional(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action !== "create" && !String(val.sectionId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sectionId"],
+          message: `action=${val.action} 需要 sectionId`,
+        });
+      }
+    }),
+
+  app_drawer: z
+    .object({
+      action: z.enum([
+        "index",
+        "read",
+        "save",
+        "search",
+        "ref_search",
+        "topic_add",
+        "topic_status",
+        "topic_delete",
+        "topic_update",
+        "artifacts_list",
+        "artifact_add",
+        "artifact_delete",
+      ]),
+      relPath: z.string().nullish(),
+      content: z.string().nullish(),
+      query: z.string().nullish(),
+      topicId: z.string().nullish(),
+      artifactId: z.string().nullish(),
+      status: z.string().nullish(),
+      data: openObject.optional(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if ((val.action === "read" || val.action === "save") && !String(val.relPath || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["relPath"],
+          message: `action=${val.action} 需要 relPath`,
+        });
+      }
+      if (["topic_status", "topic_delete", "topic_update"].includes(val.action) && !String(val.topicId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["topicId"],
+          message: `action=${val.action} 需要 topicId`,
+        });
+      }
+      if (val.action === "artifact_delete" && !String(val.artifactId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["artifactId"],
+          message: "artifact_delete 需要 artifactId",
+        });
+      }
+    }),
+
+  app_calendar: z
+    .object({
+      action: z.enum(["month", "mark_read", "catchup_digest"]),
+      yearMonth: z.string().nullish(),
+      domain: z.string().nullish(),
+      date: z.string().nullish(),
+      ids: z.array(z.string()).nullish(),
+      items: z.array(z.unknown()).nullish(),
+      rangeLabel: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_studio_config: z
+    .object({
+      action: z.enum(["update_studio", "apply_industry_pack", "export_pack", "import_pack", "get_usage"]),
+      data: openObject.optional(),
+      packId: z.string().nullish(),
+      packJson: z.string().nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "apply_industry_pack" && !String(val.packId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["packId"],
+          message: "apply_industry_pack 需要 packId",
+        });
+      }
+      if (val.action === "import_pack" && !String(val.packJson || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["packJson"],
+          message: "import_pack 需要 packJson",
+        });
+      }
+    }),
+
+  app_quick_capture: z
+    .object({
+      text: nonEmptyStr,
+      targetBotId: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_routine_center: z
+    .object({
+      action: z.enum(["status", "toggle_vacation", "run_now"]),
+      botId: z.string().nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (val.action === "run_now" && !String(val.botId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["botId"],
+          message: "run_now 需要 botId",
+        });
+      }
+    }),
+
+  app_upload_attachment: z
+    .object({
+      name: z.string().nullish(),
+      mime: z.string().nullish(),
+      base64: nonEmptyStr,
+    })
+    .passthrough(),
+
+  app_fetch_url: z
+    .object({
+      url: nonEmptyStr,
+    })
+    .passthrough(),
+
+  app_persona: z
+    .object({
+      action: z.enum([
+        "get",
+        "propose",
+        "apply",
+        "add",
+        "confirm",
+        "correct",
+        "archive_past",
+        "restore_active",
+        "toggle_private",
+        "delete",
+      ]),
+      section: z.string().nullish(),
+      itemId: z.string().nullish(),
+      title: z.string().nullish(),
+      detail: z.string().nullish(),
+      userNote: z.string().nullish(),
+      privateOnly: z.boolean().nullish(),
+      acceptIds: z.array(z.string()).nullish(),
+      rejectIds: z.array(z.string()).nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (
+        ["confirm", "correct", "archive_past", "restore_active", "toggle_private", "delete"].includes(val.action) &&
+        !String(val.itemId || "").trim()
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["itemId"],
+          message: `action=${val.action} 需要 itemId`,
+        });
+      }
+    }),
+
+  app_canvas: z
+    .object({
+      action: z.enum(["list", "open", "save", "restore", "delete", "rewrite"]),
+      docId: z.string().nullish(),
+      versionId: z.string().nullish(),
+      title: z.string().nullish(),
+      content: z.string().nullish(),
+      selectedText: z.string().nullish(),
+      instruction: z.string().nullish(),
+      modelId: z.string().nullish(),
+      label: z.string().nullish(),
+      sourceThreadId: z.string().nullish(),
+      sourceMsgId: z.string().nullish(),
+      sourceRoleName: z.string().nullish(),
+      topicId: z.string().nullish(),
+    })
+    .passthrough()
+    .superRefine((val, ctx) => {
+      if (["save", "restore", "delete"].includes(val.action) && !String(val.docId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["docId"],
+          message: `action=${val.action} 需要 docId`,
+        });
+      }
+      if (val.action === "restore" && !String(val.versionId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["versionId"],
+          message: "restore 需要 versionId",
+        });
+      }
+    }),
+
+  app_pipeline_control: z
+    .object({
+      groupId: nonEmptyStr,
+      action: z.enum(["approve", "cancel"]),
+      feedbackText: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_insights: z
+    .object({
+      action: z.enum(["monthly", "narrative"]),
+      yearMonth: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_health: z
+    .object({
+      action: z.enum(["check", "run_missed_routines"]),
+      forceRefresh: z.boolean().nullish(),
+    })
+    .passthrough(),
+
+  app_feishu: z
+    .object({
+      action: z.enum(["status", "test", "push_test", "daemon_start", "daemon_stop", "save", "reconnect"]),
+      data: openObject.optional(),
+      text: z.string().nullish(),
+    })
+    .passthrough(),
+
+  app_nas_backup: z
+    .object({
+      action: z.enum(["status", "save", "test", "sync_now"]),
+      data: openObject.optional(),
+    })
+    .passthrough(),
+};
+
+/**
+ * 校验指定 MCP 工具的调用入参。
+ * @param {string} toolName
+ * @param {unknown} args
+ * @returns {{ ok: true, data: Record<string, any> } | { ok: false, error: "UNKNOWN_TOOL" | "INVALID_PARAMS", details?: Array<{ path: string, code: string, message: string }> }}
+ */
+export function validateToolArgs(toolName, args = {}) {
+  const schema = Object.hasOwn(TOOL_SCHEMAS, toolName) ? TOOL_SCHEMAS[toolName] : null;
+  if (!schema) {
+    return { ok: false, error: "UNKNOWN_TOOL" };
+  }
+
+  const input = args === undefined ? {} : args;
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "INVALID_PARAMS",
+      details: parsed.error.issues.map((issue) => ({
+        path: issue.path.length ? issue.path.join(".") : "(root)",
+        code: issue.code,
+        message: issue.message,
+      })),
+    };
+  }
+
+  return { ok: true, data: parsed.data };
+}
