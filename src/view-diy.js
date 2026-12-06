@@ -910,6 +910,85 @@ export function renderDiyView(state) {
   `;
 }
 
+export async function loadDiyTabData({ app, state, renderMain, showToast = defaultShowToast, tab = state?.diyTab, force = false } = {}) {
+  if (!state) return;
+  state.diyLoading ||= { models: false, feishu: false, nas: false };
+  state.diyErrors ||= { models: "", feishu: "", nas: "" };
+
+  if (tab === "models") {
+    state.diyLoading.models = true;
+    state.diyErrors.models = "";
+    renderMain?.();
+    try {
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "get_usage", ...(force ? { force: true } : {}) },
+        { silent: true }
+      );
+      if (!res.ok) {
+        state.diyErrors.models = res.error || "配额查询失败";
+        showToast?.(`⚠️ ${state.diyErrors.models}`);
+      } else {
+        state.quotaUsage = res.data;
+        state.diyErrors.models = "";
+      }
+    } finally {
+      state.diyLoading.models = false;
+      if (state.view === "diy" && state.diyTab === "models") renderMain?.();
+    }
+    return;
+  }
+
+  if (tab === "feishu") {
+    state.diyLoading.feishu = true;
+    state.diyErrors.feishu = "";
+    renderMain?.();
+    try {
+      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true });
+      if (!res.ok) {
+        state.diyErrors.feishu = res.error || "获取飞书状态失败";
+      } else {
+        if (res.data?.status) state.feishuStatus = res.data.status;
+        if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
+        if (res.data?.config) state.feishuHasSecret = Boolean(res.data.config.appSecret);
+        state.diyErrors.feishu = "";
+      }
+    } finally {
+      state.diyLoading.feishu = false;
+      if (state.view === "diy" && state.diyTab === "feishu") renderMain?.();
+    }
+    return;
+  }
+
+  if (tab === "nas") {
+    state.diyLoading.nas = true;
+    state.diyErrors.nas = "";
+    renderMain?.();
+    try {
+      const [res, devRes] = await Promise.all([
+        callTool(app, "app_nas_backup", { action: "status" }, { silent: true }),
+        callTool(app, "app_devices", { action: "list" }, { silent: true }),
+      ]);
+      if (!res.ok) {
+        state.diyErrors.nas = res.error || "探测 NAS 状态失败";
+      } else {
+        if (res.data?.env) state.nasEnv = res.data.env;
+        if (res.data?.clusterStatus) state.clusterSummary = res.data.clusterStatus;
+        state.syncConflicts = Array.isArray(res.data?.conflicts) ? res.data.conflicts : [];
+        state.diyErrors.nas = "";
+      }
+      if (devRes.ok) {
+        state.devicesData = devRes.data;
+        if (devRes.data?.status) state.clusterSummary = devRes.data.status;
+      }
+    } finally {
+      state.diyLoading.nas = false;
+      if (state.view === "diy" && state.diyTab === "nas") renderMain?.();
+    }
+  }
+}
+
 export function bindDiyView(ctx) {
   const {
     app,
@@ -989,74 +1068,9 @@ export function bindDiyView(ctx) {
     renderSidebarDOM?.();
   });
 
-  const loadModelsTab = async (force = false) => {
-    state.diyLoading.models = true;
-    state.diyErrors.models = "";
-    renderMain();
-    try {
-      const res = await callTool(
-        app,
-        "app_studio_config",
-        { action: "get_usage", ...(force ? { force: true } : {}) },
-        { silent: true }
-      );
-      if (!res.ok) {
-        state.diyErrors.models = res.error || "配额查询失败";
-        showToast(`⚠️ ${state.diyErrors.models}`);
-      } else {
-        state.quotaUsage = res.data;
-        state.diyErrors.models = "";
-      }
-    } finally {
-      state.diyLoading.models = false;
-      if (state.view === "diy" && state.diyTab === "models") renderMain();
-    }
-  };
-
-  const loadFeishuTab = async () => {
-    state.diyLoading.feishu = true;
-    state.diyErrors.feishu = "";
-    try {
-      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true });
-      if (!res.ok) {
-        state.diyErrors.feishu = res.error || "获取飞书状态失败";
-      } else {
-        if (res.data?.status) state.feishuStatus = res.data.status;
-        if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
-        if (res.data?.config) state.feishuHasSecret = Boolean(res.data.config.appSecret);
-        state.diyErrors.feishu = "";
-      }
-    } finally {
-      state.diyLoading.feishu = false;
-      if (state.view === "diy" && state.diyTab === "feishu") renderMain();
-    }
-  };
-
-  const loadNasTab = async () => {
-    state.diyLoading.nas = true;
-    state.diyErrors.nas = "";
-    try {
-      const [res, devRes] = await Promise.all([
-        callTool(app, "app_nas_backup", { action: "status" }, { silent: true }),
-        callTool(app, "app_devices", { action: "list" }, { silent: true }),
-      ]);
-      if (!res.ok) {
-        state.diyErrors.nas = res.error || "探测 NAS 状态失败";
-      } else {
-        if (res.data?.env) state.nasEnv = res.data.env;
-        if (res.data?.clusterStatus) state.clusterSummary = res.data.clusterStatus;
-        state.syncConflicts = Array.isArray(res.data?.conflicts) ? res.data.conflicts : [];
-        state.diyErrors.nas = "";
-      }
-      if (devRes.ok) {
-        state.devicesData = devRes.data;
-        if (devRes.data?.status) state.clusterSummary = devRes.data.status;
-      }
-    } finally {
-      state.diyLoading.nas = false;
-      if (state.view === "diy" && state.diyTab === "nas") renderMain();
-    }
-  };
+  const loadModelsTab = (force = false) => loadDiyTabData({ app, state, renderMain, showToast, tab: "models", force });
+  const loadFeishuTab = () => loadDiyTabData({ app, state, renderMain, showToast, tab: "feishu" });
+  const loadNasTab = () => loadDiyTabData({ app, state, renderMain, showToast, tab: "nas" });
 
   host.querySelector("#diy-reopen-onboarding")?.addEventListener("click", () => {
     state.onboardingStep = 1;
@@ -1091,12 +1105,10 @@ export function bindDiyView(ctx) {
         return;
       }
       if (state.diyTab === "feishu") {
-        renderMain();
         void loadFeishuTab();
         return;
       }
       if (state.diyTab === "nas") {
-        renderMain();
         void loadNasTab();
         return;
       }

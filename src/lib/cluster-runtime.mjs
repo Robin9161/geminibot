@@ -11,6 +11,7 @@ import {
   readFeishuHostLease,
   releaseFeishuHostLease,
   releaseRemoteJobLock,
+  renewRemoteJobLock,
   revokeClusterDevice,
   setClusterPrimaryFeishuHost,
   tryClaimDailyRun,
@@ -32,6 +33,7 @@ import {
   listPendingOfflineTasks,
   promoteQueuedOfflineTasks,
   recoverStaleRunningTasks,
+  renewRunningTaskLease,
   updatePendingOfflineTaskStatus,
   writeDispatchOutbox,
 } from "./device-dispatch.mjs";
@@ -92,10 +94,12 @@ export function createClusterRuntime({
   nowFn = Date.now,
 } = {}) {
   let started = false;
+  let stopping = false;
   let hbTimer = null;
   let syncTimer = null;
   let dirtyTimer = null;
   let hbInFlightPromise = null;
+  let pollInFlightPromise = null;
   let syncBusy = false;
   let wasHoldingFeishuHost = false;
   let lastPersistedHolding = null;
@@ -217,13 +221,15 @@ export function createClusterRuntime({
   }
 
   async function tickHeartbeatAndLease({ forceTakeover = false, setAsPrimary = false, waitIfBusy = false } = {}) {
+    if (stopping) return { ok: false, skipped: true, reason: "STOPPING" };
     while (hbInFlightPromise) {
       if (!forceTakeover && !waitIfBusy) return { ok: false, skipped: true, reason: "BUSY" };
       await hbInFlightPromise.catch(() => {});
     }
+    if (stopping) return { ok: false, skipped: true, reason: "STOPPING" };
     const run = (async () => {
-      if (!(await Promise.resolve(canRunClusterTasksFn()).catch(() => false))) {
-        return { ok: false, skipped: true, reason: "NOT_ACTIVE_PROCESS" };
+      if (stopping || !(await Promise.resolve(canRunClusterTasksFn()).catch(() => false))) {
+        return { ok: false, skipped: true, reason: stopping ? "STOPPING" : "NOT_ACTIVE_PROCESS" };
       }
       const { wsDir, dev, local } = await ensureDeviceAndLocalState();
       const backend = await resolveBackend();
@@ -270,7 +276,7 @@ export function createClusterRuntime({
       const mountedLabels = collectMountedLabels(store);
       await publishDeviceHeartbeat(backend, {
         deviceIdentity: latestDev,
-        feishuRole,
+        feishuRole: effectiveRole,
         holdingFeishuHost: Boolean(leaseRes?.holding),
         syncMode: "bidirectional",
         mountedLabels,
@@ -279,6 +285,16 @@ export function createClusterRuntime({
       });
 
       await persistHoldingFlagIfChanged(wsDir, Boolean(leaseRes?.holding));
+
+      if (stopping) {
+        return {
+          ok: true,
+          active: true,
+          holdingFeishuHost: Boolean(leaseRes?.holding),
+          lease: leaseRes?.lease || null,
+          tookOverFrom: leaseRes?.tookOverFrom || null,
+        };
+      }
 
       if (wasHoldingFeishuHost && !leaseRes?.holding) {
         wasHoldingFeishuHost = false;
@@ -441,153 +457,187 @@ export function createClusterRuntime({
     dirtyTimer?.unref?.();
   }
 
+  async function deliverDispatchResult(task, execRes = {}, { selfDevice = null, backend = null } = {}) {
+    if (!execRes || execRes.silent || (!execRes.replyText && !execRes.card)) {
+      return { delivered: false };
+    }
+    const wsDir = getWorkspaceDirFn();
+    const dev = selfDevice || cachedDeviceIdentity || (await loadOrCreateDeviceIdentity().catch(() => null)) || { deviceId: "", name: "" };
+    const be = backend || (await resolveBackend().catch(() => null));
+    const store = getStore?.() || {};
+    const sec = await resolveSecretsSafe();
+
+    const targetTid = task?.threadId || execRes?.botId || task?.botId;
+    if (be) {
+      const dirtySet = ["state/store.json"];
+      if (targetTid) dirtySet.push(`state/threads/${targetTid}.jsonl`);
+      await pushDirtyFiles({
+        workspaceDir: wsDir,
+        backend: be,
+        relPaths: dirtySet,
+        deviceIdentity: dev,
+        localDeviceState: cachedLocalState,
+        storeMgr: getStoreMgrFn?.() || null,
+        nowFn,
+      }).catch(() => {});
+    }
+
+    const targetChat = task?.chatId || store?.studio?.feishu?.defaultChatId || "";
+    const appId = store?.studio?.feishu?.appId || "";
+    const appSecret = sec?.feishuAppSecret || "";
+    let deliveredDirect = false;
+
+    if (targetChat && appId && appSecret && sendFeishuMessageFn) {
+      const directRes = await sendFeishuMessageFn({
+        chatId: targetChat,
+        uuid: task?.taskId || "",
+        appId,
+        appSecret,
+        title: execRes.title || "",
+        text: execRes.replyText || "",
+        card: execRes.card || null,
+        roleName: execRes.roleName || `${dev.name}`,
+        headerTemplate: execRes.headerTemplate || "orange",
+        footerActions: execRes.footerActions || [],
+        sourceDeviceMeta: { deviceName: dev.name, modelId: execRes.modelId || "" },
+      }).catch(() => ({ ok: false }));
+      deliveredDirect = Boolean(directRes?.ok);
+    }
+
+    if (!deliveredDirect && targetChat && be) {
+      await writeDispatchOutbox(
+        be,
+        {
+          taskId: task?.taskId || "",
+          chatId: targetChat,
+          replyToMessageId: task?.replyToMessageId || "",
+          title: execRes.title || "",
+          roleName: execRes.roleName || `${dev.name}`,
+          headerTemplate: execRes.headerTemplate || "orange",
+          text: execRes.replyText || "",
+          card: execRes.card || null,
+          footerActions: execRes.footerActions || [],
+          botId: execRes.botId || task?.botId || "",
+          deviceId: dev.deviceId,
+          deviceName: dev.name,
+          modelId: execRes.modelId || "",
+        },
+        { nowFn }
+      );
+      return { delivered: true, via: "outbox" };
+    }
+    return { delivered: deliveredDirect, via: deliveredDirect ? "direct" : "none" };
+  }
+
   async function pollDispatchOnce() {
-    if (!(await Promise.resolve(canRunClusterTasksFn()).catch(() => false))) return { worked: false };
+    if (stopping || !(await Promise.resolve(canRunClusterTasksFn()).catch(() => false))) return { worked: false };
     if (!isBidirectionalActive()) return { worked: false };
-
-    const backend = await resolveBackend();
-    if (!backend) return { worked: false };
-
-    const { wsDir, dev } = await ensureDeviceAndLocalState();
-    let worked = false;
-    const now = nowFn();
-
-    if (now - lastRecoverMs >= 60_000) {
-      lastRecoverMs = now;
-      await recoverStaleRunningTasks(backend, { nowFn }).catch(() => {});
+    if (pollInFlightPromise) {
+      return pollInFlightPromise;
     }
 
-    const prom = await promoteQueuedOfflineTasks(backend, dev.deviceId, { nowFn }).catch(() => ({ promoted: [] }));
-    if (prom.promoted?.length) {
-      worked = true;
-    }
+    const run = (async () => {
+      const backend = await resolveBackend();
+      if (!backend) return { worked: false };
 
-    const claim = await claimNextInboxTask(backend, dev.deviceId, { nowFn }).catch(() => ({ claimed: false }));
-    if (claim?.claimed && claim.task) {
-      worked = true;
-      const task = claim.task;
-      try {
-        // 先同步一次，确保执行方读到最新上下文
-        await syncNow().catch(() => {});
-        const store = getStore?.() || {};
-        const sec = await resolveSecretsSafe();
-        const execRes = onExecuteDispatchTaskFn
-          ? await onExecuteDispatchTaskFn(task, { selfDevice: dev, backend })
-          : null;
+      const { wsDir, dev } = await ensureDeviceAndLocalState();
+      let worked = false;
+      const now = nowFn();
 
-        // 立刻将相关线程与 store 推送回共享 NAS
-        const dirtySet = ["state/store.json"];
-        const targetTid = task.threadId || execRes?.botId || task.botId;
-        if (targetTid) dirtySet.push(`state/threads/${targetTid}.jsonl`);
-        await pushDirtyFiles({
-          workspaceDir: wsDir,
-          backend,
-          relPaths: dirtySet,
-          deviceIdentity: dev,
-          localDeviceState: cachedLocalState,
-          storeMgr: getStoreMgrFn?.() || null,
-          nowFn,
-        }).catch(() => {});
+      if (now - lastRecoverMs >= 60_000) {
+        lastRecoverMs = now;
+        await recoverStaleRunningTasks(backend, { nowFn }).catch(() => {});
+      }
 
-        if (execRes && !execRes.silent && execRes.replyText) {
+      const prom = await promoteQueuedOfflineTasks(backend, dev.deviceId, { nowFn }).catch(() => ({ promoted: [] }));
+      if (prom.promoted?.length) {
+        worked = true;
+      }
+
+      const claim = await claimNextInboxTask(backend, dev.deviceId, { nowFn }).catch(() => ({ claimed: false }));
+      if (claim?.claimed && claim.task) {
+        worked = true;
+        const task = claim.task;
+        const renewTimer = setInterval(() => {
+          void renewRunningTaskLease(backend, { taskId: task.taskId, nowFn }).catch(() => {});
+        }, 60_000);
+        renewTimer?.unref?.();
+        try {
+          // 先同步一次，确保执行方读到最新上下文
+          await syncNow().catch(() => {});
+          const execRes = onExecuteDispatchTaskFn
+            ? await onExecuteDispatchTaskFn(task, {
+                selfDevice: dev,
+                backend,
+                deliverLaterFn: (lateRes) => deliverDispatchResult(task, lateRes, { selfDevice: dev, backend }),
+              })
+            : null;
+
+          await deliverDispatchResult(task, execRes, { selfDevice: dev, backend });
+        } catch (err) {
+          log.warn("执行远程派单任务异常", { taskId: task.taskId, error: err?.message });
+          const store = getStore?.() || {};
           const targetChat = task.chatId || store?.studio?.feishu?.defaultChatId || "";
-          const appId = store?.studio?.feishu?.appId || "";
-          const appSecret = sec?.feishuAppSecret || "";
-          let deliveredDirect = false;
-
-          if (targetChat && appId && appSecret && sendFeishuMessageFn) {
-            const directRes = await sendFeishuMessageFn({
-              chatId: targetChat,
-              uuid: task.taskId,
-              appId,
-              appSecret,
-              title: execRes.title || "",
-              text: execRes.replyText,
-              roleName: execRes.roleName || `${dev.name}`,
-              headerTemplate: execRes.headerTemplate || "orange",
-              footerActions: execRes.footerActions || [],
-              sourceDeviceMeta: { deviceName: dev.name, modelId: execRes.modelId || "" },
-            }).catch(() => ({ ok: false }));
-            deliveredDirect = Boolean(directRes?.ok);
-          }
-
-          if (!deliveredDirect && targetChat) {
+          if (targetChat) {
             await writeDispatchOutbox(
               backend,
               {
                 taskId: task.taskId,
                 chatId: targetChat,
-                replyToMessageId: task.replyToMessageId || "",
-                title: execRes.title || "",
-                roleName: execRes.roleName || `${dev.name}`,
-                headerTemplate: execRes.headerTemplate || "orange",
-                text: execRes.replyText,
-                footerActions: execRes.footerActions || [],
-                botId: execRes.botId || task.botId || "",
+                title: "跨设备任务执行异常",
+                roleName: `⚠️ ${dev.name}`,
+                headerTemplate: "red",
+                text: `设备「**${dev.name}**」执行任务失败：${err?.message || "未知错误"}`,
                 deviceId: dev.deviceId,
                 deviceName: dev.name,
-                modelId: execRes.modelId || "",
               },
               { nowFn }
-            );
+            ).catch(() => {});
           }
+        } finally {
+          clearInterval(renewTimer);
+          await completeRunningTask(backend, { taskId: task.taskId }).catch(() => {});
         }
-      } catch (err) {
-        log.warn("执行远程派单任务异常", { taskId: task.taskId, error: err?.message });
+      }
+
+      if (wasHoldingFeishuHost && sendFeishuMessageFn) {
         const store = getStore?.() || {};
-        const targetChat = task.chatId || store?.studio?.feishu?.defaultChatId || "";
-        if (targetChat) {
-          await writeDispatchOutbox(
+        const sec = await resolveSecretsSafe();
+        const appId = store?.studio?.feishu?.appId || "";
+        const appSecret = sec?.feishuAppSecret || "";
+        if (appId && appSecret) {
+          const outRes = await drainDispatchOutbox(
             backend,
-            {
-              taskId: task.taskId,
-              chatId: targetChat,
-              title: "跨设备任务执行异常",
-              roleName: `⚠️ ${dev.name}`,
-              headerTemplate: "red",
-              text: `设备「**${dev.name}**」执行任务失败：${err?.message || "未知错误"}`,
-              deviceId: dev.deviceId,
-              deviceName: dev.name,
+            async (rec) => {
+              const sendRes = await sendFeishuMessageFn({
+                chatId: rec.chatId,
+                uuid: rec.taskId,
+                appId,
+                appSecret,
+                title: rec.title || "",
+                text: rec.text || "",
+                roleName: rec.roleName || "GeminiBot",
+                headerTemplate: rec.headerTemplate || "orange",
+                card: rec.card || null,
+                footerActions: rec.footerActions || [],
+                sourceDeviceMeta: { deviceName: rec.deviceName, modelId: rec.modelId },
+              });
+              return sendRes?.ok === true;
             },
             { nowFn }
-          ).catch(() => {});
+          );
+          if (outRes.delivered > 0) worked = true;
         }
-      } finally {
-        await completeRunningTask(backend, { taskId: task.taskId }).catch(() => {});
       }
-    }
 
-    if (wasHoldingFeishuHost && sendFeishuMessageFn) {
-      const store = getStore?.() || {};
-      const sec = await resolveSecretsSafe();
-      const appId = store?.studio?.feishu?.appId || "";
-      const appSecret = sec?.feishuAppSecret || "";
-      if (appId && appSecret) {
-        const outRes = await drainDispatchOutbox(
-          backend,
-          async (rec) => {
-            const sendRes = await sendFeishuMessageFn({
-              chatId: rec.chatId,
-              uuid: rec.taskId,
-              appId,
-              appSecret,
-              title: rec.title || "",
-              text: rec.text || "",
-              roleName: rec.roleName || "GeminiBot",
-              headerTemplate: rec.headerTemplate || "orange",
-              card: rec.card || null,
-              footerActions: rec.footerActions || [],
-              sourceDeviceMeta: { deviceName: rec.deviceName, modelId: rec.modelId },
-            });
-            return sendRes?.ok === true;
-          },
-          { nowFn }
-        );
-        if (outRes.delivered > 0) worked = true;
-      }
+      return { worked };
+    })();
+    pollInFlightPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (pollInFlightPromise === run) pollInFlightPromise = null;
     }
-
-    return { worked };
   }
 
   const dispatchPoller = createAdaptiveDispatchPoller({
@@ -623,6 +673,7 @@ export function createClusterRuntime({
   }
 
   async function stop() {
+    stopping = true;
     started = false;
     if (hbTimer !== null) {
       clearInterval(hbTimer);
@@ -632,16 +683,26 @@ export function createClusterRuntime({
       clearInterval(syncTimer);
       syncTimer = null;
     }
+    if (dirtyTimer !== null) {
+      clearTimeout(dirtyTimer);
+      dirtyTimer = null;
+    }
     dispatchPoller.stop();
+    const inflight = [hbInFlightPromise, pollInFlightPromise].filter(Boolean);
+    if (inflight.length) {
+      await Promise.allSettled(inflight);
+    }
     await flushDirtyPaths().catch(() => {});
     if (wasHoldingFeishuHost) {
       wasHoldingFeishuHost = false;
       const backend = await resolveBackend().catch(() => null);
-      const { dev } = await ensureDeviceAndLocalState().catch(() => ({ dev: null }));
+      const { wsDir, dev } = await ensureDeviceAndLocalState().catch(() => ({ wsDir: getWorkspaceDirFn(), dev: null }));
+      await persistHoldingFlagIfChanged(wsDir, false).catch(() => {});
       if (backend && dev?.deviceId) {
         await releaseFeishuHostLease(backend, { deviceId: dev.deviceId, nowFn }).catch(() => {});
       }
     }
+    stopping = false;
   }
 
   async function listDevices() {
@@ -742,8 +803,18 @@ export function createClusterRuntime({
 
   async function takeoverFeishuHost() {
     const { wsDir } = await ensureDeviceAndLocalState();
+    const store = getStore?.() || {};
+    const sec = await resolveSecretsSafe();
+    const hasFeishuCreds = Boolean(store?.studio?.feishu?.enabled && store?.studio?.feishu?.appId && sec?.feishuAppSecret);
+    if (!hasFeishuCreds) {
+      return {
+        ok: false,
+        error: "MISSING_FEISHU_CREDENTIALS",
+        message: "本设备尚未配置飞书 AppId/AppSecret，请先导入加密配对包或在设定页填写飞书密钥后再接管主控。",
+      };
+    }
     cachedLocalState = await patchLocalDeviceState(wsDir, { feishuLocal: { role: "primary" } });
-    return tickHeartbeatAndLease({ forceTakeover: true, setAsPrimary: true });
+    return tickHeartbeatAndLease({ forceTakeover: true, setAsPrimary: true, waitIfBusy: true });
   }
 
   async function revokeDevice(targetDeviceId) {
@@ -896,19 +967,32 @@ export function createClusterRuntime({
         nowFn,
       });
     },
+    renewRemoteJobLock: async (threadId) => {
+      const backend = await resolveBackend();
+      if (!backend) return { ok: false };
+      const { dev } = await ensureDeviceAndLocalState();
+      return renewRemoteJobLock(backend, {
+        threadId,
+        deviceId: dev.deviceId,
+        nowFn,
+      });
+    },
     releaseRemoteJobLock: async (threadId) => {
       const backend = await resolveBackend();
       if (!backend) return;
       const { dev } = await ensureDeviceAndLocalState();
       return releaseRemoteJobLock(backend, { threadId, deviceId: dev.deviceId });
     },
+    deliverDispatchResult,
     dispatchOps: {
       enqueueDeviceTask: (task) => resolveBackend().then((be) => enqueueDeviceTask(be, task, { nowFn })),
       enqueuePendingOfflineTask: (task) => resolveBackend().then((be) => enqueuePendingOfflineTask(be, task, { nowFn })),
       getPendingOfflineTask: (targetDeviceId, taskId) =>
         resolveBackend().then((be) => getPendingOfflineTask(be, targetDeviceId, taskId)),
-      updatePendingOfflineTaskStatus: (targetDeviceId, taskId, status, extra) =>
-        resolveBackend().then((be) => updatePendingOfflineTaskStatus(be, targetDeviceId, taskId, status, extra, { nowFn })),
+      updatePendingOfflineTaskStatus: (targetDeviceId, taskId, status, extra, opts = {}) =>
+        resolveBackend().then((be) =>
+          updatePendingOfflineTaskStatus(be, targetDeviceId, taskId, status, extra, { ...opts, nowFn })
+        ),
       deletePendingOfflineTask: (targetDeviceId, taskId) =>
         resolveBackend().then((be) => deletePendingOfflineTask(be, targetDeviceId, taskId)),
     },

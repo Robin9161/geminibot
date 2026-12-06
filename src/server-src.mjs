@@ -597,6 +597,33 @@ async function persistBridgeConfig() {
   storeMgr.updateBridgeStat(bst);
 }
 
+async function ensureServerFeishuBridgeIfHost() {
+  if (storeMgr.isRecoveryMode()) return getFeishuStatus(store.studio?.feishu);
+  if (
+    store.studio?.feishu?.enabled &&
+    store.studio?.feishu?.appId &&
+    secrets.feishuAppSecret &&
+    !getDaemonStatus().running
+  ) {
+    return startFeishuBridge({
+      store,
+      appSecret: secrets.feishuAppSecret,
+      persistStore: persistBridgeAndStore,
+      saveAttachmentFn: saveAttachment,
+      syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
+      clusterRuntime,
+      onIncomingMessage: handleFeishuIncoming,
+      onCardAction: handleFeishuCardAction,
+      onBotMenu: handleFeishuBotMenu,
+    }).catch((err) => {
+      log.error("启动飞书长连接失败", { error: err });
+      return getFeishuStatus(store.studio?.feishu);
+    });
+  }
+  stopFeishuBridge();
+  return getFeishuStatus(store.studio?.feishu);
+}
+
 const clusterRuntime = createClusterRuntime({
   getStore: () => store,
   getThreads: () => threads,
@@ -611,35 +638,16 @@ const clusterRuntime = createClusterRuntime({
   getWorkspaceDirFn: getWorkspaceDir,
   canRunClusterTasksFn: () => !storeMgr.isRecoveryMode(),
   onBecomeFeishuHost: async () => {
-    if (storeMgr.isRecoveryMode()) return;
-    if (
-      store.studio?.feishu?.enabled &&
-      store.studio?.feishu?.appId &&
-      secrets.feishuAppSecret &&
-      !getDaemonStatus().running
-    ) {
-      await startFeishuBridge({
-        store,
-        appSecret: secrets.feishuAppSecret,
-        persistStore: persistBridgeAndStore,
-        saveAttachmentFn: saveAttachment,
-        syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
-        clusterRuntime,
-        onIncomingMessage: handleFeishuIncoming,
-        onCardAction: handleFeishuCardAction,
-        onBotMenu: handleFeishuBotMenu,
-      }).catch((err) => {
-        log.error("接管飞书主控后启动长连接失败", { error: err });
-      });
-    }
+    await ensureServerFeishuBridgeIfHost();
   },
   onLoseFeishuHost: async () => {
     stopFeishuBridge();
   },
   pushToFeishuFn: pushToFeishu,
   sendFeishuMessageFn: sendFeishuMessage,
-  onExecuteDispatchTaskFn: async (task, { selfDevice }) => {
+  onExecuteDispatchTaskFn: async (task, { selfDevice, deliverLaterFn }) => {
     if (storeMgr.isRecoveryMode()) return { silent: true };
+    let settled = false;
     let captured = null;
     const activeBots = (store.bots || []).filter((b) => !b.archived);
     const targetBot = task.botId
@@ -647,6 +655,23 @@ const clusterRuntime = createClusterRuntime({
       : task.botName
       ? activeBots.find((b) => b.name === task.botName)
       : null;
+    const wsDir = getWorkspaceDir();
+    const rawAttachments = Array.isArray(task.attachments) ? task.attachments : [];
+    for (const att of rawAttachments) {
+      if (att?.relPath && !fsSync.existsSync(path.join(wsDir, att.relPath))) {
+        await clusterRuntime.materializeAttachment(att.relPath).catch(() => {});
+      }
+    }
+    const toExecResult = (opts) => ({
+      replyText: opts.text || "",
+      card: opts.card || null,
+      modelId: opts.modelId || "",
+      botId: opts.botId || targetBot?.id || "",
+      roleName: opts.roleName || `${selfDevice?.name || "GeminiBot"}`,
+      headerTemplate: opts.headerTemplate || "orange",
+      footerActions: opts.footerActions || [],
+      title: opts.title || "",
+    });
     const dispatchText = targetBot ? `@${targetBot.name} ${task.prompt}` : task.prompt;
     await dispatchFeishuMessage({
       store,
@@ -658,24 +683,22 @@ const clusterRuntime = createClusterRuntime({
       chatId: task.chatId || store.studio?.feishu?.defaultChatId || "",
       senderOpenId: task.senderOpenId || "",
       text: dispatchText,
+      attachments: rawAttachments,
       loadSecretsFn: loadSecrets,
       secrets,
       clusterRuntime: null,
       sourceDeviceOverride: { deviceId: selfDevice?.deviceId || "", deviceName: selfDevice?.name || "" },
       replyFn: async (opts) => {
-        captured = opts;
+        if (!settled && !captured) {
+          captured = opts;
+        } else if (settled && deliverLaterFn) {
+          await deliverLaterFn(toExecResult(opts)).catch(() => {});
+        }
       },
     });
+    settled = true;
     if (!captured) return { silent: true };
-    return {
-      replyText: captured.text || "",
-      modelId: captured.modelId || "",
-      botId: captured.botId || targetBot?.id || "",
-      roleName: captured.roleName || `${selfDevice?.name || "GeminiBot"}`,
-      headerTemplate: captured.headerTemplate || "orange",
-      footerActions: captured.footerActions || [],
-      title: captured.title || "",
-    };
+    return toExecResult(captured);
   },
 });
 
@@ -1080,7 +1103,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           ok: false,
           error: "REMOTE_DEVICE_BUSY",
           busyDevice: remoteLock,
-          message: `该会话当前正在设备「${remoteLock.deviceName}」运行中，可稍候再试或点击强制接管。`,
+          message: `该会话当前正在设备「${remoteLock.deviceName}」运行中，可稍候再试或点击「强行接管」抢占发送锁（原设备当轮后台进程不会中止，回复后仍可能写回会话）。`,
         });
       }
     }
@@ -1126,12 +1149,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
 
     const runWithRemoteLock = async (fn, lockBotName = "") => {
+      let lockTimer = null;
       if (clusterRuntime.isBidirectionalActive()) {
         await clusterRuntime.acquireRemoteJobLock({ threadId, botName: lockBotName }).catch(() => {});
+        lockTimer = setInterval(() => {
+          void clusterRuntime.renewRemoteJobLock(threadId).catch(() => {});
+        }, 60_000);
+        lockTimer?.unref?.();
       }
       try {
         await fn();
       } finally {
+        if (lockTimer !== null) clearInterval(lockTimer);
         if (clusterRuntime.isBidirectionalActive()) {
           await clusterRuntime.releaseRemoteJobLock(threadId).catch(() => {});
         }
@@ -1413,10 +1442,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       await persistStore();
       return ok({ ok: true, bot });
     }
-    if (action === "toggle_pin") { bot.pinned = !bot.pinned; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "toggle_archive") { bot.archived = !bot.archived; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "reset_session") { bot.agySessionId = null; await persistStore(); return ok({ ok: true, bot }); }
-    if (action === "update_memories") { bot.memories = sanitizeMemories(data.memories, 40); await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "toggle_pin") { bot.pinned = !bot.pinned; bot.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "toggle_archive") { bot.archived = !bot.archived; bot.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "reset_session") { bot.agySessionId = null; bot.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "update_memories") { bot.memories = sanitizeMemories(data.memories, 40); bot.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, bot }); }
     if (action === "approve_memory" || action === "reject_memory") {
       bot.pendingMemories ||= [];
       bot.memories ||= [];
@@ -1438,10 +1467,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (action === "approve_memory" && memText) {
         appendCraftMemory(bot, memText, { source: "approved", limit: 40 });
       }
+      bot.updatedAt = Date.now();
       await persistStore();
       return ok({ ok: true, bot, memories: bot.memories, pendingMemories: bot.pendingMemories });
     }
-    if (action === "update_routine") { bot.routine = data.routine; await persistStore(); return ok({ ok: true, bot }); }
+    if (action === "update_routine") { bot.routine = data.routine; bot.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, bot }); }
     if (action === "run_routine_now") {
       const trigPromise = routineScheduler.triggerRoutine(bot, { auto: false });
       const earlyRes = await Promise.race([
@@ -1513,6 +1543,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       if (Array.isArray(data.memberIds)) grp.memberIds = data.memberIds;
       if (Array.isArray(data.pauseAfterBotIds)) grp.pauseAfterBotIds = data.pauseAfterBotIds;
+      grp.updatedAt = Date.now();
       await persistStore();
       return ok({ ok: true, group: grp });
     }
@@ -1525,12 +1556,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         } else {
           grp.pauseAfterBotIds.push(targetBotId);
         }
+        grp.updatedAt = Date.now();
         await persistStore();
       }
       return ok({ ok: true, group: grp });
     }
-    if (action === "toggle_mode") { grp.mode = grp.mode === "pipeline" ? "discuss" : "pipeline"; await persistStore(); return ok({ ok: true, group: grp }); }
-    if (action === "toggle_pin") { grp.pinned = !grp.pinned; await persistStore(); return ok({ ok: true, group: grp }); }
+    if (action === "toggle_mode") { grp.mode = grp.mode === "pipeline" ? "discuss" : "pipeline"; grp.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, group: grp }); }
+    if (action === "toggle_pin") { grp.pinned = !grp.pinned; grp.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, group: grp }); }
     if (action === "delete") {
       stopThreadJob(activeJobs, groupId);
       storeMgr.markEntityDeleted("groups", groupId);
@@ -1553,6 +1585,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         icon: String(data.icon || "📁").trim(),
         collapsed: false,
         botIds: data.botIds || [],
+        updatedAt: Date.now(),
       };
       store.sections.push(sec);
       await persistStore();
@@ -1563,10 +1596,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "rename") {
       if (data.name) store.sections[idx].name = String(data.name).trim();
       if (data.icon) store.sections[idx].icon = String(data.icon).trim();
+      store.sections[idx].updatedAt = Date.now();
       await persistStore();
       return ok({ ok: true, section: store.sections[idx] });
     }
-    if (action === "toggle_collapse") { store.sections[idx].collapsed = !store.sections[idx].collapsed; await persistStore(); return ok({ ok: true }); }
+    if (action === "toggle_collapse") { store.sections[idx].collapsed = !store.sections[idx].collapsed; store.sections[idx].updatedAt = Date.now(); await persistStore(); return ok({ ok: true }); }
     if (action === "delete") {
       storeMgr.markEntityDeleted("sections", sectionId);
       store.sections.splice(idx, 1);
@@ -2306,19 +2340,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const daemonStatus = await uninstallFeishuDaemon();
       if (store.studio?.feishu?.enabled && store.studio?.feishu?.appId && secrets.feishuAppSecret) {
         if (clusterRuntime.isBidirectionalActive()) {
-          await clusterRuntime.tickHeartbeatAndLease().catch(() => {});
+          const hb = await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => null);
+          if (hb?.holdingFeishuHost || clusterRuntime.isHoldingFeishuHost()) {
+            await ensureServerFeishuBridgeIfHost();
+          }
         } else {
-          await startFeishuBridge({
-            store,
-            appSecret: secrets.feishuAppSecret,
-            persistStore: persistBridgeAndStore,
-            saveAttachmentFn: saveAttachment,
-            syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
-            clusterRuntime,
-            onIncomingMessage: handleFeishuIncoming,
-            onCardAction: handleFeishuCardAction,
-            onBotMenu: handleFeishuBotMenu,
-          });
+          await ensureServerFeishuBridgeIfHost();
         }
       }
       return ok({ ok: true, daemonStatus, status: getFeishuStatus(store.studio.feishu) });
@@ -2345,25 +2372,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       if (store.studio.feishu.enabled) {
         if (clusterRuntime.isBidirectionalActive()) {
-          await clusterRuntime.tickHeartbeatAndLease().catch(() => {});
+          const hb = await clusterRuntime.tickHeartbeatAndLease({ waitIfBusy: true }).catch(() => null);
+          const status =
+            hb?.holdingFeishuHost || clusterRuntime.isHoldingFeishuHost()
+              ? await ensureServerFeishuBridgeIfHost()
+              : (stopFeishuBridge(), getFeishuStatus(store.studio.feishu));
           return ok({
             ok: true,
-            status: getFeishuStatus(store.studio.feishu),
+            status,
             daemonStatus: getDaemonStatus(),
             clusterStatus: clusterRuntime.getStatus(),
           });
         }
-        const status = await startFeishuBridge({
-          store,
-          appSecret: secrets.feishuAppSecret,
-          persistStore: persistBridgeAndStore,
-          saveAttachmentFn: saveAttachment,
-          syncBeforeAuthFn: () => syncExternalStoreChanges({ includeThreads: false }),
-          clusterRuntime,
-          onIncomingMessage: handleFeishuIncoming,
-          onCardAction: handleFeishuCardAction,
-          onBotMenu: handleFeishuBotMenu,
-        });
+        const status = await ensureServerFeishuBridgeIfHost();
         return ok({ ok: true, status, daemonStatus: getDaemonStatus() });
       }
       stopFeishuBridge();

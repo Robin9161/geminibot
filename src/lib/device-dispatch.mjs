@@ -56,8 +56,10 @@ export async function enqueueDeviceTask(backend, task = {}, { nowFn = Date.now }
     originDeviceId: String(task.originDeviceId || ""),
     originDeviceName: String(task.originDeviceName || ""),
     senderOpenId: String(task.senderOpenId || ""),
+    attachments: Array.isArray(task.attachments) ? task.attachments : [],
     badge: String(task.badge || "📱 飞书跨设备派单"),
     promotedFromOffline: Boolean(task.promotedFromOffline),
+    retryCount: Number(task.retryCount || 0),
     metadata: task.metadata && typeof task.metadata === "object" ? task.metadata : {},
     createdAt: Number(task.createdAt || now),
     updatedAt: now,
@@ -103,6 +105,7 @@ export async function enqueuePendingOfflineTask(backend, task = {}, { nowFn = Da
     originDeviceId: String(task.originDeviceId || ""),
     originDeviceName: String(task.originDeviceName || ""),
     senderOpenId: String(task.senderOpenId || ""),
+    attachments: Array.isArray(task.attachments) ? task.attachments : [],
     metadata: task.metadata && typeof task.metadata === "object" ? task.metadata : {},
     createdAt: Number(task.createdAt || now),
     updatedAt: now,
@@ -128,7 +131,7 @@ export async function updatePendingOfflineTaskStatus(
   taskId,
   status,
   extra = {},
-  { nowFn = Date.now } = {}
+  { nowFn = Date.now, allowedFromStatuses = null } = {}
 ) {
   if (!backend || !targetDeviceId || !taskId) return { ok: false, error: "INVALID_ARGS" };
   const relPath = `sync/dispatch/pending-offline/${safeKey(targetDeviceId)}/${safeKey(taskId)}.json`;
@@ -136,6 +139,13 @@ export async function updatePendingOfflineTaskStatus(
     const got = await backend.getBuffer(relPath).catch(() => null);
     const cur = readJsonFromGot(got);
     if (!cur) return { ok: false, error: "TASK_NOT_FOUND" };
+    if (
+      Array.isArray(allowedFromStatuses) &&
+      allowedFromStatuses.length > 0 &&
+      !allowedFromStatuses.includes(cur.status)
+    ) {
+      return { ok: false, error: "STATUS_CONFLICT", currentStatus: cur.status, task: cur };
+    }
     const next = {
       ...cur,
       ...extra,
@@ -275,11 +285,29 @@ export async function completeRunningTask(backend, { taskId } = {}) {
   return backend.deleteFile(`sync/dispatch/running/${safeKey(taskId)}.json`).catch(() => false);
 }
 
-export async function recoverStaleRunningTasks(backend, { nowFn = Date.now } = {}) {
-  if (!backend) return { recovered: [] };
+export async function renewRunningTaskLease(
+  backend,
+  { taskId, leaseTtlMs = DISPATCH_RUNNING_TTL_MS, nowFn = Date.now } = {}
+) {
+  if (!backend || !taskId) return false;
+  const runPath = `sync/dispatch/running/${safeKey(taskId)}.json`;
+  const got = await backend.getBuffer(runPath).catch(() => null);
+  const cur = readJsonFromGot(got);
+  if (!cur) return false;
+  const now = nowFn();
+  const next = { ...cur, leaseExpiresAt: now + leaseTtlMs, updatedAt: now };
+  const putRes = await backend
+    .putBuffer(runPath, Buffer.from(JSON.stringify(next, null, 2), "utf-8"), got?.etag ? { ifMatch: got.etag } : {})
+    .catch(() => ({ conflict: true }));
+  return !putRes?.conflict;
+}
+
+export async function recoverStaleRunningTasks(backend, { maxRetries = 2, nowFn = Date.now } = {}) {
+  if (!backend) return { recovered: [], timedOut: [] };
   const ents = await backend.listDir("sync/dispatch/running").catch(() => []);
   const now = nowFn();
   const recovered = [];
+  const timedOut = [];
   for (const ent of ents) {
     if (ent.isDir || !ent.name.endsWith(".json")) continue;
     const got = await backend.getBuffer(ent.relPath).catch(() => null);
@@ -289,11 +317,41 @@ export async function recoverStaleRunningTasks(backend, { nowFn = Date.now } = {
       continue;
     }
     if (Number(doc.leaseExpiresAt || 0) > 0 && now > Number(doc.leaseExpiresAt)) {
-      await backend.deleteFile(ent.relPath).catch(() => {});
-      recovered.push(doc.taskId);
+      const attempt = Number(doc.retryCount || 0) + 1;
+      if (attempt <= maxRetries) {
+        const requeued = await enqueueDeviceTask(
+          backend,
+          { ...doc, status: "queued", retryCount: attempt },
+          { nowFn }
+        ).catch(() => ({ ok: false }));
+        if (requeued?.ok) {
+          await backend.deleteFile(ent.relPath).catch(() => {});
+          recovered.push(doc.taskId);
+        }
+      } else {
+        if (doc.chatId) {
+          await writeDispatchOutbox(
+            backend,
+            {
+              taskId: `${doc.taskId}-timeout-${attempt}`,
+              chatId: doc.chatId,
+              replyToMessageId: doc.replyToMessageId || "",
+              title: "跨设备任务执行超时",
+              roleName: `⚠️ ${doc.targetDeviceName || "工作机"}`,
+              headerTemplate: "red",
+              text: `指派给「**${doc.targetDeviceName || doc.targetDeviceId}**」的任务多次超时未响应（可能中途休眠或崩溃），请确认设备在线后重试。`,
+              deviceId: doc.targetDeviceId || "",
+              deviceName: doc.targetDeviceName || "",
+            },
+            { nowFn }
+          ).catch(() => {});
+        }
+        await backend.deleteFile(ent.relPath).catch(() => {});
+        timedOut.push(doc.taskId);
+      }
     }
   }
-  return { recovered };
+  return { recovered, timedOut };
 }
 
 /**

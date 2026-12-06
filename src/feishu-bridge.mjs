@@ -662,6 +662,38 @@ function findBotForMenuKey(store, key) {
   return bots.find(fn) || null;
 }
 
+function matchMentionCandidate(rawTokNfc, candRaw) {
+  const candNfc = String(candRaw || "").trim().normalize("NFC");
+  if (!candNfc || !rawTokNfc) return null;
+  const tokLower = rawTokNfc.toLowerCase();
+  const candLower = candNfc.toLowerCase();
+  if (tokLower === candLower) {
+    return { exact: true, normLen: candLower.length, remainder: "" };
+  }
+  if (!tokLower.startsWith(candLower)) return null;
+  let cut = Math.min(rawTokNfc.length, candNfc.length);
+  while (cut > 0 && rawTokNfc.slice(0, cut).toLowerCase().length > candLower.length) cut--;
+  while (cut < rawTokNfc.length && rawTokNfc.slice(0, cut).toLowerCase() !== candLower) cut++;
+  if (rawTokNfc.slice(0, cut).toLowerCase() !== candLower) return null;
+  return {
+    exact: false,
+    normLen: candLower.length,
+    remainder: rawTokNfc.slice(cut).trim(),
+  };
+}
+
+function isClusterHostAuthorized(clusterRuntime) {
+  if (
+    clusterRuntime?.isBidirectionalActive?.() &&
+    typeof clusterRuntime.isHoldingFeishuHost === "function" &&
+    !clusterRuntime.isHoldingFeishuHost()
+  ) {
+    stopFeishuBridge();
+    return false;
+  }
+  return true;
+}
+
 export function parseFeishuMentions(text, { devices = [], bots = [] } = {}) {
   let rest = String(text || "").trim();
   let targetDevice = null;
@@ -669,53 +701,54 @@ export function parseFeishuMentions(text, { devices = [], bots = [] } = {}) {
   let matchedDeviceToken = "";
   let matchedBotToken = "";
 
-  const sortedBots = [...(Array.isArray(bots) ? bots : [])].sort(
-    (a, b) => (b?.name?.length || 0) - (a?.name?.length || 0)
-  );
-
+  const activeBots = Array.isArray(bots) ? bots : [];
   const devMatchers = [];
   for (const d of Array.isArray(devices) ? devices : []) {
     if (!d || d.revoked) continue;
     const tokens = [d.name, ...(Array.isArray(d.aliases) ? d.aliases : [])]
-      .map((t) => ({ raw: String(t || "").trim(), norm: normalizeDeviceMentionToken(t) }))
-      .filter((x) => x.norm);
+      .map((t) => String(t || "").trim())
+      .filter(Boolean);
     for (const tk of tokens) {
-      devMatchers.push({ norm: tk.norm, raw: tk.raw, device: d });
+      devMatchers.push({ raw: tk, device: d });
     }
   }
-  devMatchers.sort((a, b) => b.norm.length - a.norm.length);
 
   for (let i = 0; i < 2; i++) {
     const m = rest.match(/^@([^\s@，。！？,.:;：；、]+)\s*([\s\S]*)/);
     if (!m) break;
     const rawTok = m[1];
-    const normTok = normalizeDeviceMentionToken(rawTok);
+    const rawTokNfc = rawTok.normalize("NFC");
     const after = (m[2] || "").trim();
+    const candidates = [];
 
-    if (!targetDevice && normTok) {
-      const dm = devMatchers.find((x) => x.norm === normTok || normTok.startsWith(x.norm));
-      if (dm) {
-        targetDevice = dm.device;
-        matchedDeviceToken = rawTok;
-        const remainder =
-          dm.norm === normTok
-            ? ""
-            : rawTok.normalize("NFC").slice(dm.raw.normalize("NFC").length).trim();
-        rest = [remainder, after].filter(Boolean).join(" ").trim();
-        continue;
+    if (!targetDevice) {
+      for (const dm of devMatchers) {
+        const hit = matchMentionCandidate(rawTokNfc, dm.raw);
+        if (hit) candidates.push({ kind: "device", item: dm.device, ...hit });
       }
     }
-    if (!targetBot && rawTok) {
-      const bm = sortedBots.find((b) => b.name === rawTok || rawTok.startsWith(b.name));
-      if (bm) {
-        targetBot = bm;
-        matchedBotToken = rawTok;
-        const remainder = bm.name === rawTok ? "" : rawTok.slice(bm.name.length).trim();
-        rest = [remainder, after].filter(Boolean).join(" ").trim();
-        continue;
+    if (!targetBot) {
+      for (const b of activeBots) {
+        const hit = matchMentionCandidate(rawTokNfc, b?.name);
+        if (hit) candidates.push({ kind: "bot", item: b, ...hit });
       }
     }
-    break;
+    if (!candidates.length) break;
+
+    candidates.sort((a, b) => {
+      if (Number(b.exact) !== Number(a.exact)) return Number(b.exact) - Number(a.exact);
+      if (b.normLen !== a.normLen) return b.normLen - a.normLen;
+      return a.kind === b.kind ? 0 : a.kind === "device" ? -1 : 1;
+    });
+    const best = candidates[0];
+    if (best.kind === "device") {
+      targetDevice = best.item;
+      matchedDeviceToken = rawTok;
+    } else {
+      targetBot = best.item;
+      matchedBotToken = rawTok;
+    }
+    rest = [best.remainder, after].filter(Boolean).join(" ").trim();
   }
 
   return {
@@ -1209,6 +1242,9 @@ export async function handleFeishuCardAction({
       },
     };
   }
+  if (!isClusterHostAuthorized(clusterRuntime)) {
+    return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
+  }
   if (!val || typeof val !== "object") return { toast: { type: "info", content: "已收到操作" } };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
   const creds = await resolveFeishuCreds(store, secrets, loadSecretsFn);
@@ -1271,7 +1307,9 @@ export async function handleFeishuCardAction({
     const upd = await clusterRuntime.dispatchOps.updatePendingOfflineTaskStatus(
       val.targetDeviceId,
       val.taskId,
-      "queued"
+      "queued",
+      {},
+      { allowedFromStatuses: ["awaiting_choice"] }
     );
     if (!upd?.ok) {
       return { toast: { type: "warning", content: "该离线任务已过期或已被处理" } };
@@ -1292,14 +1330,16 @@ export async function handleFeishuCardAction({
       return { toast: { type: "error", content: "未开启集群派单或缺少任务标识" } };
     }
     const got = await clusterRuntime.dispatchOps.getPendingOfflineTask(val.targetDeviceId, val.taskId);
-    if (!got?.task || got.task.status === "handled_by_host") {
+    if (!got?.task || got.task.status !== "awaiting_choice") {
       return { toast: { type: "warning", content: "该离线任务已过期或已被处理" } };
     }
     // CAS 抢占标记，防止连点按钮重复触发主控代办
     const claimed = await clusterRuntime.dispatchOps.updatePendingOfflineTaskStatus(
       val.targetDeviceId,
       val.taskId,
-      "handled_by_host"
+      "handled_by_host",
+      {},
+      { allowedFromStatuses: ["awaiting_choice"] }
     );
     if (!claimed?.ok) {
       return { toast: { type: "warning", content: "该任务正在处理或已被接手" } };
@@ -1318,6 +1358,7 @@ export async function handleFeishuCardAction({
       getViewingThreadId: getViewingThreadId || (() => null),
       chatId: task.chatId || targetChat,
       text: dispatchPrompt,
+      attachments: Array.isArray(task.attachments) ? task.attachments : [],
       loadSecretsFn,
       secrets,
       clusterRuntime: null, // 由当前在线主控直接执行，不再重新路由去远端
@@ -1390,6 +1431,7 @@ export async function handleFeishuMenuEvent({
 }) {
   const auth = isAuthorized(store, openId, "p2p");
   if (!auth.ok) return { ok: false, error: auth.reason };
+  if (!isClusterHostAuthorized(clusterRuntime)) return { ok: false, error: "NOT_FEISHU_HOST" };
   const targetChat = chatId || store?.studio?.feishu?.defaultChatId || "";
   const creds = await resolveFeishuCreds(store, secrets, loadSecretsFn);
   const clusterStatus = clusterRuntime?.getStatus?.() || null;
@@ -1579,6 +1621,14 @@ export async function dispatchFeishuMessage({
         return;
       }
 
+      if (attachments.length && clusterRuntime?.markDirtyRelPaths) {
+        const rels = attachments.map((a) => a?.relPath).filter(Boolean);
+        if (rels.length) {
+          clusterRuntime.markDirtyRelPaths(rels);
+          await clusterRuntime.flushDirtyPaths?.().catch(() => {});
+        }
+      }
+
       if (targetDev.online) {
         const enq = await clusterRuntime.dispatchOps.enqueueDeviceTask({
           targetDeviceId: targetDev.deviceId,
@@ -1592,6 +1642,7 @@ export async function dispatchFeishuMessage({
           originDeviceId: selfDeviceId,
           originDeviceName: selfDev?.name || "",
           senderOpenId,
+          attachments,
         });
         if (!enq?.ok) {
           await replyFn?.({
@@ -1623,6 +1674,7 @@ export async function dispatchFeishuMessage({
         originDeviceId: selfDeviceId,
         originDeviceName: selfDev?.name || "",
         senderOpenId,
+        attachments,
       });
       await replyFn?.({
         card: buildOfflineDeviceChoiceCard({
@@ -1700,10 +1752,18 @@ export async function dispatchFeishuMessage({
   // 2. Explicit @角色名
   const atMatch = clean.match(/^@([^\s@，。！？,.:;：；、]+)\s*([\s\S]*)/);
   if (atMatch) {
+    const rawBotTok = atMatch[1].normalize("NFC");
     const sortedActive = [...activeBots].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-    const atBot = sortedActive.find((b) => b.name === atMatch[1] || atMatch[1].startsWith(b.name));
+    const exactBot = sortedActive.find((b) => String(b.name || "").normalize("NFC").toLowerCase() === rawBotTok.toLowerCase());
+    const atBot =
+      exactBot ||
+      sortedActive.find((b) => {
+        const hit = matchMentionCandidate(rawBotTok, b.name);
+        return Boolean(hit);
+      });
     if (atBot) {
-      const bodyText = (atMatch[2] || "").trim();
+      const hit = matchMentionCandidate(rawBotTok, atBot.name);
+      const bodyText = [hit?.remainder || "", (atMatch[2] || "").trim()].filter(Boolean).join(" ").trim();
       if (!bodyText) {
         await switchFeishuBot({ store, persistStore, botId: atBot.id });
         await replyFn?.({
@@ -1937,6 +1997,9 @@ export function createFeishuEventHandlers({
           }
           return;
         }
+        if (!isClusterHostAuthorized(clusterRuntime)) {
+          return;
+        }
 
         const { date, hhmm } = getLocalNow(nowFn());
         bridge.lastMessageAt = `${date} ${hhmm}`;
@@ -2072,6 +2135,9 @@ export function createFeishuEventHandlers({
             },
           };
         }
+        if (!isClusterHostAuthorized(clusterRuntime)) {
+          return { toast: { type: "warning", content: "⛔ 当前设备已不再持有飞书主控权，已停止响应" } };
+        }
 
         if (onCardAction) {
           return await onCardAction({ val, chatId: cardChatId, openId: cardOpenId, chatType: cardChatType });
@@ -2100,6 +2166,9 @@ export function createFeishuEventHandlers({
         const auth = isAuthorized(store, openId, "p2p");
         if (!auth.ok) {
           return { ok: false, error: auth.reason };
+        }
+        if (!isClusterHostAuthorized(clusterRuntime)) {
+          return { ok: false, error: "NOT_FEISHU_HOST" };
         }
         if (eventKey && onBotMenu) {
           await onBotMenu({ eventKey, chatId, openId });

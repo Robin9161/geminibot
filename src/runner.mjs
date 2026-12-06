@@ -669,15 +669,21 @@ export async function runBotDmTurn({
       }
       if (!item?.isAutoRoutine) {
         threadMap[botId] ||= [];
-        threadMap[botId].push({
+        const errMsg = {
           id: `err-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
           sender: "bot",
           botId: bot.id,
           senderName: bot.name,
           text: `⚠️ 回复异常：${formatFriendlyError(err.message)}`,
           ts: Date.now(),
-        });
+        };
+        threadMap[botId].push(errMsg);
         await persistBoth();
+        if (typeof item?.onReplyComplete === "function") {
+          try {
+            await item.onReplyComplete(errMsg, { id: bot.id, name: bot.name, modelId: "" });
+          } catch {}
+        }
       }
       return { ok: false, stopped: false };
     }

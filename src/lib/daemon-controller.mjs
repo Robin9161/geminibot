@@ -135,9 +135,7 @@ export function createDaemonStateController({
 
     const legacyMap = raw.threads;
     delete raw.threads;
-    if (bridgeCfg) {
-      applyOverlayFn?.(raw, bridgeCfg);
-    }
+    applyOverlayFn?.(raw, bridgeCfg || null);
 
     store.version = raw.version || 6;
     store.storageMode = raw.storageMode || "v6_jsonl";

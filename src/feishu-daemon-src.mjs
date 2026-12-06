@@ -7,7 +7,13 @@ import { checkAndPushDecisionReminders } from "./decision-store.mjs";
 import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
 import { createClusterRuntime } from "./lib/cluster-runtime.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
-import { loadLocalDeviceState, sanitizeStoreForSync } from "./lib/local-device-store.mjs";
+import {
+  applyLocalDeviceOverlay,
+  extractLocalFieldsFromStore,
+  loadLocalDeviceState,
+  sanitizeStoreForSync,
+  saveLocalDeviceState,
+} from "./lib/local-device-store.mjs";
 import { setConfiguredTimezone } from "./lib/time.mjs";
 import {
   DEFAULT_FEISHU_CONFIG,
@@ -48,6 +54,7 @@ let lastConnectedBridgeFingerprint = "";
 let lastSyncedFeishu = null;
 let lastSyncedNas = null;
 let holdingWriterLease = false;
+let localDeviceState = null;
 const briefState = { lastBriefDate: null };
 
 function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
@@ -81,6 +88,9 @@ function applyBridgeOverlay(targetStore, bridgeCfg) {
     ...(bridgeCfg?.nasBackup || {}),
   };
   delete targetStore.studio.nasBackup.webdavPass;
+  if (localDeviceState) {
+    applyLocalDeviceOverlay(targetStore, localDeviceState);
+  }
 }
 
 const daemonCtrl = createDaemonStateController({
@@ -95,7 +105,9 @@ const daemonCtrl = createDaemonStateController({
 });
 
 async function reloadState({ reloadThreads = true } = {}) {
-  return daemonCtrl.reloadState({
+  const wsDir = getWorkspaceDir();
+  localDeviceState = await loadLocalDeviceState(wsDir).catch(() => localDeviceState);
+  const res = await daemonCtrl.reloadState({
     store,
     reloadThreads,
     onThreads: (t) => {
@@ -106,9 +118,15 @@ async function reloadState({ reloadThreads = true } = {}) {
     },
     onBaseline: recordSyncedBaseline,
   });
+  if (res?.ok && !res.recoveryMode) {
+    localDeviceState = extractLocalFieldsFromStore(store, localDeviceState);
+    await saveLocalDeviceState(wsDir, localDeviceState).catch(() => {});
+  }
+  return res;
 }
 
 async function syncBridgeConfigIfChanged() {
+  localDeviceState = await loadLocalDeviceState(getWorkspaceDir()).catch(() => localDeviceState);
   return daemonCtrl.syncBridgeIfChanged({
     store,
     onSecrets: (s) => {
@@ -193,7 +211,12 @@ function persistStore() {
         ? disk.bots.map((db) => {
             const local = (store.bots || []).find((b) => b.id === db.id);
             if (local && Number(local.updatedAt || 0) >= Number(db.updatedAt || 0)) return local;
-            return db;
+            return {
+              ...db,
+              ...(local?.agySessionId ? { agySessionId: local.agySessionId } : {}),
+              ...(local?.kbDirs ? { kbDirs: local.kbDirs } : {}),
+              ...(local?.mountedDirs ? { mountedDirs: local.mountedDirs } : {}),
+            };
           })
         : store.bots || [];
 
@@ -218,6 +241,8 @@ function persistStore() {
         sections: disk?.sections || store.sections || [],
         ...(disk?.deletedEntities ? { deletedEntities: disk.deletedEntities } : {}),
       };
+      localDeviceState = extractLocalFieldsFromStore(clean, localDeviceState);
+      await saveLocalDeviceState(wsDir, localDeviceState).catch(() => {});
       const diskPayload =
         nextStudio?.nasBackup?.syncMode === "bidirectional"
           ? sanitizeStoreForSync(clean, { stripMachineOnly: true })
@@ -241,6 +266,10 @@ const persistThread = (tid) =>
 const daemonStoreMgrAdapter = {
   getStore: () => store,
   persistStore: () => persistStore(),
+  getLocalDeviceState: () => localDeviceState,
+  setLocalDeviceState: (next) => {
+    localDeviceState = next;
+  },
   reloadAfterSync: async ({ reloadThreads = true } = {}) => {
     await reloadState({ reloadThreads });
     return { ok: true };
@@ -271,10 +300,11 @@ const clusterRuntime = createClusterRuntime({
   },
   pushToFeishuFn: pushToFeishu,
   sendFeishuMessageFn: sendFeishuMessage,
-  onExecuteDispatchTaskFn: async (task, { selfDevice }) => {
+  onExecuteDispatchTaskFn: async (task, { selfDevice, deliverLaterFn }) => {
     if (daemonCtrl.isRecoveryMode()) return { silent: true };
     if (!(await ensureLeaseBeforeLocalWrite())) return { silent: true };
     await reloadState();
+    let settled = false;
     let captured = null;
     const activeBots = (store.bots || []).filter((b) => !b.archived);
     const targetBot = task.botId
@@ -282,6 +312,23 @@ const clusterRuntime = createClusterRuntime({
       : task.botName
       ? activeBots.find((b) => b.name === task.botName)
       : null;
+    const wsDir = getWorkspaceDir();
+    const rawAttachments = Array.isArray(task.attachments) ? task.attachments : [];
+    for (const att of rawAttachments) {
+      if (att?.relPath && !fsSync.existsSync(path.join(wsDir, att.relPath))) {
+        await clusterRuntime.materializeAttachment(att.relPath).catch(() => {});
+      }
+    }
+    const toExecResult = (opts) => ({
+      replyText: opts.text || "",
+      card: opts.card || null,
+      modelId: opts.modelId || "",
+      botId: opts.botId || targetBot?.id || "",
+      roleName: opts.roleName || `${selfDevice?.name || "GeminiBot"}`,
+      headerTemplate: opts.headerTemplate || "orange",
+      footerActions: opts.footerActions || [],
+      title: opts.title || "",
+    });
     const dispatchText = targetBot ? `@${targetBot.name} ${task.prompt}` : task.prompt;
     await dispatchFeishuMessage({
       store,
@@ -293,24 +340,22 @@ const clusterRuntime = createClusterRuntime({
       chatId: task.chatId || store.studio?.feishu?.defaultChatId || "",
       senderOpenId: task.senderOpenId || "",
       text: dispatchText,
+      attachments: rawAttachments,
       loadSecretsFn: loadSecrets,
       secrets,
       clusterRuntime: null,
       sourceDeviceOverride: { deviceId: selfDevice?.deviceId || "", deviceName: selfDevice?.name || "" },
       replyFn: async (opts) => {
-        captured = opts;
+        if (!settled && !captured) {
+          captured = opts;
+        } else if (settled && deliverLaterFn) {
+          await deliverLaterFn(toExecResult(opts)).catch(() => {});
+        }
       },
     });
+    settled = true;
     if (!captured) return { silent: true };
-    return {
-      replyText: captured.text || "",
-      modelId: captured.modelId || "",
-      botId: captured.botId || targetBot?.id || "",
-      roleName: captured.roleName || `${selfDevice?.name || "GeminiBot"}`,
-      headerTemplate: captured.headerTemplate || "orange",
-      footerActions: captured.footerActions || [],
-      title: captured.title || "",
-    };
+    return toExecResult(captured);
   },
 });
 
@@ -502,6 +547,7 @@ setInterval(async () => {
         return;
       }
     }
+    localDeviceState = await loadLocalDeviceState(wsDir).catch(() => localDeviceState);
     await daemonCtrl.pollChanges({
       store,
       onThreads: (t) => {

@@ -13,6 +13,7 @@ import {
   buildOfflineDeviceChoiceCard,
   dispatchFeishuMessage,
   handleFeishuCardAction,
+  handleFeishuMenuEvent,
   parseFeishuMentions,
   sendFeishuMessage,
 } from "../src/feishu-bridge.mjs";
@@ -31,13 +32,21 @@ import {
   enqueuePendingOfflineTask,
   getPendingOfflineTask,
   promoteQueuedOfflineTasks,
+  recoverStaleRunningTasks,
+  renewRunningTaskLease,
   updatePendingOfflineTaskStatus,
   writeDispatchOutbox,
 } from "../src/lib/device-dispatch.mjs";
+import {
+  applyLocalDeviceOverlay,
+  extractLocalFieldsFromStore,
+  loadLocalDeviceState,
+  sanitizeStoreForSync,
+} from "../src/lib/local-device-store.mjs";
 import { createMountDirBackend } from "../src/lib/webdav-client.mjs";
 import { renderSidebarDOM, renderSidebarHtml } from "../src/ui/sidebar.js";
 import { createInitialState } from "../src/ui/state.js";
-import { bindDiyView, renderDiyView } from "../src/view-diy.js";
+import { bindDiyView, loadDiyTabData, renderDiyView } from "../src/view-diy.js";
 import { createFakeAgy } from "./helpers/fake-agy.mjs";
 import { createTmpWorkspace } from "./helpers/tmp-workspace.mjs";
 
@@ -254,6 +263,22 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
     assert.equal(r6.targetDevice, null);
     assert.equal(r6.targetBot, null);
     assert.equal(r6.bodyText, "@不存在设备 请回复");
+
+    // 1g. 短设备别名不劫持长角色名 + @Bot 大小写不敏感（Major #5 & Minor #1）
+    const devicesPref = [
+      ...devices,
+      { deviceId: "dev-ai", name: "工作站", aliases: ["AI"], online: true },
+    ];
+    const botsPref = [...bots, { id: "bot-ai", name: "AI助手" }];
+    const r7 = parseFeishuMentions("@AI助手 帮我总结会议", { devices: devicesPref, bots: botsPref });
+    assert.equal(r7.targetDevice, null);
+    assert.equal(r7.targetBot?.id, "bot-ai");
+    assert.equal(r7.bodyText, "帮我总结会议");
+
+    const r8 = parseFeishuMentions("@ai助手 请核对", { devices: devicesPref, bots: botsPref });
+    assert.equal(r8.targetDevice, null);
+    assert.equal(r8.targetBot?.id, "bot-ai");
+    assert.equal(r8.bodyText, "请核对");
   });
 
   it("2. 在线 @device 派单闭环：inbox 领单 -> 直发 REST（含 uuid 去重与 📍 落款）与无凭据 worker -> outbox -> 主控代发", async () => {
@@ -356,6 +381,129 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       // outbox 文件已被清理，再次 drain 应不再重复投递
       const drainedAgain = await drainDispatchOutbox(backend, async () => true);
       assert.equal(drainedAgain.delivered, 0);
+
+      // 2c. 过期僵尸任务有限次重入队 + 超限写超时告警（Blocking #3）
+      let fakeClock = 1_700_000_000_000;
+      const staleEnq = await enqueueDeviceTask(
+        backend,
+        {
+          taskId: "dsp-stale-001",
+          targetDeviceId: "dev-stale",
+          targetDeviceName: "StaleMac",
+          prompt: "执行耗时同步",
+          chatId: "oc_chat_1",
+        },
+        { nowFn: () => fakeClock }
+      );
+      assert.equal(staleEnq.ok, true);
+      const staleClaim = await claimNextInboxTask(backend, "dev-stale", {
+        leaseTtlMs: 30_000,
+        nowFn: () => fakeClock,
+      });
+      assert.equal(staleClaim.claimed, true);
+      const renewed = await renewRunningTaskLease(backend, {
+        taskId: staleClaim.task.taskId,
+        leaseTtlMs: 30_000,
+        nowFn: () => fakeClock + 20_000,
+      });
+      assert.equal(renewed, true);
+
+      // 未过续期上限时不得回收
+      const notExpired = await recoverStaleRunningTasks(backend, { nowFn: () => fakeClock + 40_000 });
+      assert.equal(notExpired.recovered.length, 0);
+
+      // 过期后第 1 次重入队 (retryCount = 1 <= 2)
+      const rec1 = await recoverStaleRunningTasks(backend, { maxRetries: 2, nowFn: () => fakeClock + 60_000 });
+      assert.equal(rec1.recovered.includes("dsp-stale-001"), true);
+      const reClaim1 = await claimNextInboxTask(backend, "dev-stale", {
+        leaseTtlMs: 10_000,
+        nowFn: () => fakeClock + 61_000,
+      });
+      assert.equal(reClaim1.task.retryCount, 1);
+
+      // 直接推进至超出 maxRetries (设 maxRetries=0 模拟连续超限 -> outbox 告警)
+      const recTimeout = await recoverStaleRunningTasks(backend, { maxRetries: 0, nowFn: () => fakeClock + 90_000 });
+      assert.equal(recTimeout.timedOut.includes("dsp-stale-001"), true);
+      const timeoutOutbox = await drainDispatchOutbox(
+        backend,
+        async (rec) => {
+          assert.equal(rec.title, "跨设备任务执行超时");
+          return true;
+        },
+        { nowFn: () => fakeClock + 90_000 }
+      );
+      assert.equal(timeoutOutbox.delivered, 1);
+
+      // 2d. clusterRuntime.pollDispatchOnce 支持纯卡片回复 + 忙碌排队后的 deliverLaterFn 异步延迟回传（Blocking #3）
+      const cardDeliveries = [];
+      const wsDisp = await createTmpWorkspace({ prefix: "gb-p10-disp-rt-" });
+      const cfgDisp = await fs.mkdtemp(path.join(os.tmpdir(), "gb-p10-dispcfg-"));
+      try {
+        await withDeviceEnv(
+          {
+            workspaceDir: wsDisp.dir,
+            deviceFile: path.join(cfgDisp, "device.json"),
+            localDeviceFile: path.join(cfgDisp, "local-device.json"),
+            secretsFile: path.join(cfgDisp, "secrets.json"),
+          },
+          async () => {
+            const devDisp = await updateDeviceIdentity({ name: "DispNode" }, {});
+            let lateDeliver = null;
+            const rtDisp = createClusterRuntime({
+              getStore: () => ({
+                studio: {
+                  nasBackup: { enabled: true, mode: "mount", syncMode: "bidirectional", mountPath: nasRoot },
+                  feishu: { enabled: true, appId: "cli_test", defaultChatId: "oc_chat_1" },
+                },
+              }),
+              getSecrets: () => ({ feishuAppSecret: "sec_test" }),
+              reloadSecretsFn: async () => ({ feishuAppSecret: "sec_test" }),
+              getWorkspaceDirFn: () => wsDisp.dir,
+              persistStoreFn: async () => {},
+              sendFeishuMessageFn: async (msg) => {
+                cardDeliveries.push(msg);
+                return { ok: true };
+              },
+              onExecuteDispatchTaskFn: async (task, { deliverLaterFn }) => {
+                if (task.taskId === "dsp-card-only") {
+                  return {
+                    card: { header: { title: { tag: "plain_text", content: "状态卡" } }, elements: [] },
+                    replyText: "",
+                    roleName: "状态助手",
+                  };
+                }
+                lateDeliver = deliverLaterFn;
+                return { silent: true };
+              },
+              nowFn: () => fakeClock,
+            });
+            await enqueueDeviceTask(
+              backend,
+              { taskId: "dsp-card-only", targetDeviceId: devDisp.deviceId, prompt: "/状态", chatId: "oc_chat_1" },
+              { nowFn: () => fakeClock }
+            );
+            await rtDisp.pollDispatchOnce();
+            assert.equal(cardDeliveries.length, 1);
+            assert.equal(cardDeliveries[0].card?.header?.title?.content, "状态卡");
+
+            await enqueueDeviceTask(
+              backend,
+              { taskId: "dsp-late-queue", targetDeviceId: devDisp.deviceId, prompt: "排队问题", chatId: "oc_chat_1" },
+              { nowFn: () => fakeClock }
+            );
+            await rtDisp.pollDispatchOnce();
+            assert.equal(cardDeliveries.length, 1);
+            assert.equal(typeof lateDeliver, "function");
+            await lateDeliver({ replyText: "排队任务稍后完成！", roleName: "选题官", modelId: "gemini-3-flash" });
+            assert.equal(cardDeliveries.length, 2);
+            assert.equal(cardDeliveries[1].text, "排队任务稍后完成！");
+            assert.equal(cardDeliveries[1].uuid, "dsp-late-queue");
+          }
+        );
+      } finally {
+        await wsDisp.cleanup();
+        await fs.rm(cfgDisp, { recursive: true, force: true }).catch(() => {});
+      }
     } finally {
       await fs.rm(nasRoot, { recursive: true, force: true }).catch(() => {});
     }
@@ -462,6 +610,21 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       const pendingAfterQueue = await getPendingOfflineTask(backend, "dev-off-mac", queueBtn.value.taskId);
       assert.equal(pendingAfterQueue?.task?.status, "queued");
 
+      // 3b-2. 已入队（status=queued）的离线任务不允许再点击「主控代办」重复抢占（Major #1）
+      const blockedQueuedHost = await handleFeishuCardAction({
+        val: hostBtn.value,
+        chatId: "oc_owner_chat",
+        openId: "ou_owner",
+        chatType: "p2p",
+        store,
+        threads,
+        persistStore: async () => {},
+        clusterRuntime: rtHost,
+        secrets: { feishuAppSecret: "sec_host" },
+        sendReplyFn: async () => ({ ok: true }),
+      });
+      assert.equal(blockedQueuedHost.toast?.type, "warning");
+
       const prom = await promoteQueuedOfflineTasks(backend, "dev-off-mac", { nowFn });
       assert.equal(prom.promoted.length, 1);
       const macClaim = await claimNextInboxTask(backend, "dev-off-mac", { nowFn });
@@ -470,7 +633,7 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       assert.equal(macClaim.task.prompt, "帮我分析本地项目");
       await completeRunningTask(backend, { taskId: macClaim.task.taskId });
 
-      // 3c. 再写一条离线待确认任务，测试「改由当前主控代办」CAS 防双击 + 📍 主控（代办 ...）落款
+      // 3c. 再写一条离线待确认任务，测试并发 Promise.all 连点 CAS 防双击 + 📍 主控（代办 ...）落款（Major #1）
       const offHostTask = await enqueuePendingOfflineTask(
         backend,
         {
@@ -485,23 +648,40 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       assert.equal(offHostTask.ok, true);
 
       const hostExecReplies = [];
-      const firstClick = await handleFeishuCardAction({
-        val: { action: "offline_dispatch_host", taskId: offHostTask.taskId, targetDeviceId: "dev-off-mac" },
-        chatId: "oc_owner_chat",
-        openId: "ou_owner",
-        chatType: "p2p",
-        store,
-        threads,
-        persistStore: async () => {},
-        clusterRuntime: rtHost,
-        secrets: { feishuAppSecret: "sec_host" },
-        sendReplyFn: async (opts) => {
-          hostExecReplies.push(opts);
-          return { ok: true };
-        },
-      });
-      assert.equal(firstClick.toast?.type, "success");
-      assert.ok(firstClick.toast.content.includes("代办"));
+      const [clickResA, clickResB] = await Promise.all([
+        handleFeishuCardAction({
+          val: { action: "offline_dispatch_host", taskId: offHostTask.taskId, targetDeviceId: "dev-off-mac" },
+          chatId: "oc_owner_chat",
+          openId: "ou_owner",
+          chatType: "p2p",
+          store,
+          threads,
+          persistStore: async () => {},
+          clusterRuntime: rtHost,
+          secrets: { feishuAppSecret: "sec_host" },
+          sendReplyFn: async (opts) => {
+            hostExecReplies.push(opts);
+            return { ok: true };
+          },
+        }),
+        handleFeishuCardAction({
+          val: { action: "offline_dispatch_host", taskId: offHostTask.taskId, targetDeviceId: "dev-off-mac" },
+          chatId: "oc_owner_chat",
+          openId: "ou_owner",
+          chatType: "p2p",
+          store,
+          threads,
+          persistStore: async () => {},
+          clusterRuntime: rtHost,
+          secrets: { feishuAppSecret: "sec_host" },
+          sendReplyFn: async (opts) => {
+            hostExecReplies.push(opts);
+            return { ok: true };
+          },
+        }),
+      ]);
+      const toastTypes = [clickResA.toast?.type, clickResB.toast?.type].sort();
+      assert.deepEqual(toastTypes, ["success", "warning"]);
 
       for (let i = 0; i < 40 && hostExecReplies.length === 0; i++) {
         await new Promise((r) => setTimeout(r, 15));
@@ -509,24 +689,36 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       assert.equal(hostExecReplies.length, 1);
       assert.equal(hostExecReplies[0].sourceDeviceMeta?.deviceName, "家里Win（代办 离线Mac）");
 
-      // 第二次点击（双击保护）应被拦截，不重复执行
-      const secondClick = await handleFeishuCardAction({
-        val: { action: "offline_dispatch_host", taskId: offHostTask.taskId, targetDeviceId: "dev-off-mac" },
+      // 3c-2. 失租后 handleFeishuCardAction 与 handleFeishuMenuEvent 均拒执（Major #4）
+      const lostHostRuntime = {
+        isBidirectionalActive: () => true,
+        isHoldingFeishuHost: () => false,
+      };
+      const lostCardRes = await handleFeishuCardAction({
+        val: { action: "studio_status" },
         chatId: "oc_owner_chat",
         openId: "ou_owner",
         chatType: "p2p",
         store,
         threads,
         persistStore: async () => {},
-        clusterRuntime: rtHost,
+        clusterRuntime: lostHostRuntime,
         secrets: { feishuAppSecret: "sec_host" },
-        sendReplyFn: async (opts) => {
-          hostExecReplies.push(opts);
-          return { ok: true };
-        },
+        sendReplyFn: async () => ({ ok: true }),
       });
-      assert.equal(secondClick.toast?.type, "warning");
-      assert.equal(hostExecReplies.length, 1);
+      assert.equal(lostCardRes.toast?.type, "warning");
+      const lostMenuRes = await handleFeishuMenuEvent({
+        eventKey: "studio_status",
+        chatId: "oc_owner_chat",
+        openId: "ou_owner",
+        store,
+        threads,
+        persistStore: async () => {},
+        clusterRuntime: lostHostRuntime,
+        secrets: { feishuAppSecret: "sec_host" },
+        sendReplyFn: async () => ({ ok: true }),
+      });
+      assert.equal(lostMenuRes.error, "NOT_FEISHU_HOST");
 
       // 3d. 测试 buildDevicesControlCard & buildOfflineDeviceChoiceCard 纯渲染字段
       const devCard = buildDevicesControlCard({
@@ -650,18 +842,23 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
         nowFn,
       });
 
-      // 4a. 设备 A（primary）成为初始主控；B 设为 standby 且不得抢主
+      // 4a. 设备 A（primary）成为初始主控，且 local-device.json 保留 holdingFeishuHost=true（Blocking #1）；B 设为 standby 且不得抢主
       const aHb1 = await withDeviceEnv(filesA, () => rtA.tickHeartbeatAndLease());
       assert.equal(aHb1.holdingFeishuHost, true);
+      const localAAfterHb = await withDeviceEnv(filesA, () => loadLocalDeviceState(wsA.dir));
+      assert.equal(localAAfterHb.feishuLocal.holdingFeishuHost, true);
 
       await withDeviceEnv(filesB, () => rtB.setDeviceFeishuRole({ feishuRole: "standby" }));
       const bHb1 = await withDeviceEnv(filesB, () => rtB.tickHeartbeatAndLease());
       assert.equal(bHb1.holdingFeishuHost, false);
 
-      // 4b. 设备 C 无飞书密钥：即使手动接管也拒绝，且 heartbeat 自动收敛为 worker 不得抢租
+      // 4b. 设备 C 先设为 standby 且无飞书密钥：手动接管拒绝且不得污染 local-device.json 角色（Major #3）
+      await withDeviceEnv(filesC, () => rtC.setDeviceFeishuRole({ feishuRole: "standby" }));
       const cTakeover = await withDeviceEnv(filesC, () => rtC.takeoverFeishuHost());
       assert.equal(cTakeover.ok, false);
       assert.equal(cTakeover.error, "MISSING_FEISHU_CREDENTIALS");
+      const localC = await withDeviceEnv(filesC, () => loadLocalDeviceState(wsC.dir));
+      assert.equal(localC.feishuLocal.role, "standby");
 
       // 4c. 推进时钟 95 秒（>90s 主控离线），设备 C（无密钥）先跑也不得夺权；设备 B（有密钥备援）自动接管并下发切换通知
       nowMs += 95_000;
@@ -683,6 +880,38 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       assert.equal(bLose.holdingFeishuHost, false);
       assert.equal(stopBridgeCalls, 1);
 
+      // 4d-2. 远程指定 StandbyMac(devB) 为首选主控（Major #3），无需修改 B 本机配置文件即可由 B 接管且 A 让渡失租
+      const devBIdentity = await withDeviceEnv(filesB, () => loadOrCreateDeviceIdentity());
+      const assignRes = await withDeviceEnv(filesA, () =>
+        rtA.setDeviceFeishuRole({ targetDeviceId: devBIdentity.deviceId, feishuRole: "primary" })
+      );
+      assert.equal(assignRes.ok, true);
+      const bTakesPrimary = await withDeviceEnv(filesB, () => rtB.tickHeartbeatAndLease());
+      assert.equal(bTakesPrimary.holdingFeishuHost, true);
+      const aYields = await withDeviceEnv(filesA, () => rtA.tickHeartbeatAndLease());
+      assert.equal(aYields.holdingFeishuHost, false);
+      await withDeviceEnv(filesB, () => rtB.stop());
+      const localBAfterStop = await withDeviceEnv(filesB, () => loadLocalDeviceState(wsB.dir));
+      assert.equal(localBAfterStop.feishuLocal.holdingFeishuHost, false);
+
+      // 4d-3. daemon 双向局部叠加与剥离往返：kbDirs / mountedDirs / agySessionId / holdingFeishuHost 不丢失（Blocking #2）
+      const memStore = {
+        version: 6,
+        studio: { nasBackup: { enabled: true, syncMode: "bidirectional" }, feishu: { enabled: true } },
+        bots: [{ id: "bot-1", name: "测试官", kbDirs: ["D:\\Notes"], mountedDirs: ["D:\\Docs"], agySessionId: "conv-99" }],
+        groups: [],
+        sections: [],
+      };
+      const extractedLocal = extractLocalFieldsFromStore(memStore, { feishuLocal: { holdingFeishuHost: true } });
+      const sanitizedDisk = sanitizeStoreForSync(memStore, { stripMachineOnly: true });
+      assert.equal(sanitizedDisk.bots[0].kbDirs, undefined);
+      assert.equal(sanitizedDisk.bots[0].agySessionId, undefined);
+      const rehydrated = applyLocalDeviceOverlay(structuredClone(sanitizedDisk), extractedLocal);
+      assert.deepEqual(rehydrated.bots[0].kbDirs, ["D:\\Notes"]);
+      assert.deepEqual(rehydrated.bots[0].mountedDirs, ["D:\\Docs"]);
+      assert.equal(rehydrated.bots[0].agySessionId, "conv-99");
+      assert.equal(extractedLocal.feishuLocal.holdingFeishuHost, true);
+
       // 4e. 同机进程互斥（canRunClusterTasksFn = false 时，如 daemon 在 server 在线期间必须退避）
       canRunA = false;
       const skippedHb = await withDeviceEnv(filesA, () => rtA.tickHeartbeatAndLease());
@@ -690,6 +919,7 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
       assert.equal(skippedHb.reason, "NOT_ACTIVE_PROCESS");
       const skippedPoll = await withDeviceEnv(filesA, () => rtA.pollDispatchOnce());
       assert.equal(skippedPoll.worked, false);
+      await withDeviceEnv(filesA, () => rtA.stop());
     } finally {
       await wsA.cleanup();
       await wsB.cleanup();
@@ -927,13 +1157,13 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
           totals: { calls: 42 },
         },
       };
-      state.syncConflicts = [
+      const seedConflicts = [
         {
           conflictRelPath: "diaries/2026-12-06.conflict-Mac-123.md",
           originalRelPath: "diaries/2026-12-06.md",
         },
       ];
-      state.devicesData = {
+      const seedDevicesData = {
         deviceIdentity: { deviceId: "d1", name: "家里Win", aliases: ["Win", "台式机"] },
         feishuRole: "primary",
         holdingFeishuHost: true,
@@ -944,27 +1174,10 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
         ],
       };
 
-      // 6a. 侧边栏同步徽章与点击跳转
-      const sbHtml = renderSidebarHtml(state);
-      assert.ok(sbHtml.includes("2 台在线 · 冲突 1"));
-      assert.ok(sbHtml.includes("👑 主控"));
-      renderSidebarDOM({
-        app: { callServerTool: async () => ({ structuredContent: { ok: true } }) },
-        state,
-        setView: (v) => {
-          switchedView = v;
-        },
-        selectThread: () => {},
-        refreshBootstrap: async () => {},
-        renderAll: () => {},
-        renderModalHost: () => {},
-      });
-      state.diyTab = "models";
-      document.getElementById("btn-sb-cluster").click();
-      assert.equal(state.diyTab, "nas");
-      assert.equal(switchedView, "diy");
+      // 初始化为空状态（不预先填入 devicesData 与 syncConflicts），验证点侧边栏药丸跳入时自动加载（Major #6）
+      state.devicesData = null;
+      state.syncConflicts = [];
 
-      // 6b. 渲染 NAS 与多设备双向面板并校验元素交互
       const mockApp = {
         callServerTool: ({ name, arguments: args }) => {
           toolCalls.push({ name, args });
@@ -972,12 +1185,19 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
             return Promise.resolve({ structuredContent: { ok: true, bundle: "GBPAIR1.mockBundlePayload" } });
           }
           if (name === "app_devices" && args.action === "list") {
-            return Promise.resolve({ structuredContent: { ok: true, ...state.devicesData } });
+            return Promise.resolve({ structuredContent: { ok: true, ...seedDevicesData } });
           }
           if (name === "app_nas_backup" && args.action === "status") {
-            return Promise.resolve({ structuredContent: { ok: true, conflicts: [], config: state.studio.nasBackup } });
+            return Promise.resolve({
+              structuredContent: {
+                ok: true,
+                conflicts: seedConflicts,
+                config: state.studio.nasBackup,
+                clusterStatus: state.clusterSummary,
+              },
+            });
           }
-          return Promise.resolve({ structuredContent: { ok: true, deviceIdentity: state.devicesData.deviceIdentity } });
+          return Promise.resolve({ structuredContent: { ok: true, deviceIdentity: seedDevicesData.deviceIdentity } });
         },
       };
 
@@ -999,7 +1219,31 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
         });
       };
 
-      remountDiy();
+      // 6a. 侧边栏同步徽章与点击跳转并自动触发 loadDiyTabData("nas")
+      const sbHtml = renderSidebarHtml(state);
+      assert.ok(sbHtml.includes("2 台在线 · 冲突 1"));
+      assert.ok(sbHtml.includes("👑 主控"));
+      renderSidebarDOM({
+        app: mockApp,
+        state,
+        setView: (v) => {
+          switchedView = v;
+          if (v === "diy") {
+            void loadDiyTabData({ app: mockApp, state, renderMain: remountDiy, tab: state.diyTab });
+          }
+        },
+        selectThread: () => {},
+        refreshBootstrap: async () => {},
+        renderAll: () => {},
+        renderModalHost: () => {},
+      });
+      state.diyTab = "models";
+      document.getElementById("btn-sb-cluster").click();
+      assert.equal(state.diyTab, "nas");
+      assert.equal(switchedView, "diy");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(toolCalls.some((c) => c.name === "app_nas_backup" && c.args.action === "status"), true);
+      assert.equal(toolCalls.some((c) => c.name === "app_devices" && c.args.action === "list"), true);
       assert.ok(document.getElementById("nas-sync-mode"));
       assert.ok(document.getElementById("nas-lazy-thresh"));
       assert.ok(document.getElementById("nas-force-join"));

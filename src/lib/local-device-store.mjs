@@ -68,6 +68,7 @@ export const DEFAULT_LOCAL_WORKSPACE_STATE = {
     role: "primary",
     allowFailoverTakeover: true,
     daemonDesired: false,
+    holdingFeishuHost: false,
   },
 };
 
@@ -137,6 +138,9 @@ function normalizeWsLocalState(raw) {
     }
     if (raw.feishuLocal.daemonDesired !== undefined) {
       base.feishuLocal.daemonDesired = Boolean(raw.feishuLocal.daemonDesired);
+    }
+    if (raw.feishuLocal.holdingFeishuHost !== undefined) {
+      base.feishuLocal.holdingFeishuHost = Boolean(raw.feishuLocal.holdingFeishuHost);
     }
   }
   return base;
