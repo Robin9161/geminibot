@@ -677,18 +677,6 @@ export function createStoreManager({
       await withFileLock(storePath, async () => {
         await syncExternalStoreChangesUnlocked({ includeThreads: false });
         if (recoveryMode) throw new Error("RECOVERY_MODE_READONLY");
-        if (fsSync.existsSync(storePath)) {
-          try {
-            await readJsonStrictFn(storePath, { validate: isStoreShape });
-            await rotateBackupsFn(storePath, 3);
-          } catch (err) {
-            if (err instanceof CorruptFileError) {
-              await enterRecoveryMode(err, storePath);
-              throw new Error("RECOVERY_MODE_READONLY");
-            }
-            if (err?.code !== "ENOENT") throw err;
-          }
-        }
         store.deletedEntities = normalizeDeletedEntities(store.deletedEntities);
         const clean = {
           version: 6,
@@ -702,6 +690,28 @@ export function createStoreManager({
         const isBidirectional =
           store.studio?.nasBackup?.syncMode === "bidirectional" || nextLocal?.syncState?.syncMode === "bidirectional";
         const diskPayload = isBidirectional ? sanitizeStoreForSyncFn(clean, { stripMachineOnly: true }) : clean;
+        const nextDiskJson = JSON.stringify(diskPayload, null, 2);
+
+        if (fsSync.existsSync(storePath)) {
+          try {
+            await readJsonStrictFn(storePath, { validate: isStoreShape });
+            const rawExisting = await fs.readFile(storePath, "utf-8").catch(() => "");
+            if (rawExisting && rawExisting.trim() === nextDiskJson.trim()) {
+              const st = await fs.stat(storePath).catch(() => null);
+              lastStoreMtime = st?.mtimeMs || Date.now();
+              lastStoreSize = st?.size || 0;
+              return;
+            }
+            await rotateBackupsFn(storePath, 3);
+          } catch (err) {
+            if (err instanceof CorruptFileError) {
+              await enterRecoveryMode(err, storePath);
+              throw new Error("RECOVERY_MODE_READONLY");
+            }
+            if (err?.code !== "ENOENT") throw err;
+          }
+        }
+
         await atomicWriteJsonFn(storePath, diskPayload);
         const st = await fs.stat(storePath).catch(() => null);
         lastStoreMtime = st?.mtimeMs || Date.now();
