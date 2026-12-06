@@ -357,16 +357,76 @@ describe("Phase 4 · 运行时与跨平台改造", () => {
         assert.equal(refreshedCaps2.model, true);
         assert.equal(refreshedCaps2.effort, true);
 
-        // 验证 runAgyStream 真实同时传递 --model 与 --effort
+        // 验证 runAgyStream 真实同时传递 --model 与 --effort，且所有选项严格置于 -p 位置参数之前
         const builtArgs = buildAgyArgs({
           prompt: "test",
           resumeSessionId: "conv-1",
           modelId: "gemini-4-neon-high",
           effort: "high",
+          addDirs: [tmpDir],
           capabilities: caps1,
         });
         assert.ok(builtArgs.includes("--model"));
         assert.ok(builtArgs.includes("--effort"));
+        const pArgIdx = builtArgs.indexOf("-p");
+        assert.equal(pArgIdx, builtArgs.length - 2, "-p 必须位于倒数第二位，紧接最终提示词");
+        assert.equal(builtArgs[builtArgs.length - 1], "test");
+        for (const opt of ["-r", "--output-format", "--sandbox", "--model", "--effort", "--add-dir"]) {
+          const idx = builtArgs.indexOf(opt);
+          assert.ok(idx !== -1 && idx < pArgIdx, `选项 ${opt} 必须严格排在 -p 位置参数之前`);
+        }
+
+        // 防护以 "-" 开头的提示词，防止被 Go flag 误判为未定义选项
+        const dashPromptArgs = buildAgyArgs({ prompt: "- 列出三点", capabilities: caps1 });
+        assert.equal(dashPromptArgs[dashPromptArgs.length - 2], "-p");
+        assert.ok(!dashPromptArgs[dashPromptArgs.length - 1].startsWith("-"), "提示词首字符不可为 '-'");
+        assert.match(dashPromptArgs[dashPromptArgs.length - 1], /^\s+- 列出三点$/);
+
+        // 防 --model 档位后缀与 --effort 冲突
+        const conflictLow = buildAgyArgs({ prompt: "test", modelId: "gemini-4-neon-low", effort: "medium", capabilities: caps1 });
+        assert.ok(conflictLow.includes("--model"));
+        assert.equal(conflictLow[conflictLow.indexOf("--model") + 1], "gemini-4-neon-low");
+        assert.equal(conflictLow.includes("--effort"), false, "带 -low 后缀且 effort=medium 冲突时必须省略 --effort");
+
+        const conflictOpus = buildAgyArgs({ prompt: "test", modelId: "claude-opus-5-5-high", effort: "low", capabilities: caps1 });
+        assert.ok(conflictOpus.includes("--model"));
+        assert.equal(conflictOpus[conflictOpus.indexOf("--model") + 1], "claude-opus-5-5-high");
+        assert.equal(conflictOpus.includes("--effort"), false, "带 -high 后缀且 effort=low 冲突时必须省略 --effort");
+
+        const matchedHigh = buildAgyArgs({ prompt: "test", modelId: "gemini-4-neon-high", effort: "high", capabilities: caps1 });
+        assert.ok(matchedHigh.includes("--model"));
+        assert.ok(matchedHigh.includes("--effort"));
+        assert.equal(matchedHigh[matchedHigh.indexOf("--effort") + 1], "high");
+
+        const customUnsuffixed = buildAgyArgs({ prompt: "test", modelId: "custom-model-v1", effort: "medium", capabilities: caps1 });
+        assert.ok(customUnsuffixed.includes("--model"));
+        assert.ok(customUnsuffixed.includes("--effort"));
+        assert.equal(customUnsuffixed[customUnsuffixed.indexOf("--effort") + 1], "medium");
+
+        const noModelArgs = buildAgyArgs({ prompt: "test", modelId: null, effort: "low", capabilities: caps1 });
+        assert.equal(noModelArgs.includes("--model"), false);
+        assert.ok(noModelArgs.includes("--effort"));
+        assert.equal(noModelArgs[noModelArgs.indexOf("--effort") + 1], "low");
+
+        const noModelCapArgs = buildAgyArgs({
+          prompt: "test",
+          modelId: "gemini-4-neon-low",
+          effort: "medium",
+          capabilities: { ...caps1, model: false },
+        });
+        assert.equal(noModelCapArgs.includes("--model"), false);
+        assert.ok(noModelCapArgs.includes("--effort"), "caps.model=false 不传 --model 时不应抑制 --effort");
+        assert.equal(noModelCapArgs[noModelCapArgs.indexOf("--effort") + 1], "medium");
+
+        const conflictXhigh = buildAgyArgs({ prompt: "test", modelId: "gemini-4-neon-xhigh", effort: "medium", capabilities: caps1 });
+        assert.equal(conflictXhigh.includes("--effort"), false, "-xhigh 与 medium 冲突时必须省略 --effort");
+        const matchedXhigh = buildAgyArgs({ prompt: "test", modelId: "gemini-4-neon-xhigh", effort: "xhigh", capabilities: caps1 });
+        assert.equal(matchedXhigh[matchedXhigh.indexOf("--effort") + 1], "xhigh");
+
+        const conflictMax = buildAgyArgs({ prompt: "test", modelId: "custom-model-max", effort: "low", capabilities: caps1 });
+        assert.equal(conflictMax.includes("--effort"), false, "-max 与 low 冲突时必须省略 --effort");
+        const matchedMax = buildAgyArgs({ prompt: "test", modelId: "custom-model-max", effort: "max", capabilities: caps1 });
+        assert.equal(matchedMax[matchedMax.indexOf("--effort") + 1], "max");
 
         const ws = await createTmpWorkspace();
         try {
@@ -1208,7 +1268,7 @@ setTimeout(() => {
         id: "bot-iso-1",
         name: "隔离助手A",
         drawerKind: "none",
-        modelId: "gemini-4-neon-medium",
+        modelId: "gemini-4-neon-low",
         memories: [],
         pendingMemories: [],
       };
@@ -1261,9 +1321,9 @@ setTimeout(() => {
       assert.equal(isoCaptured1[0].model, "gemini-4-neon-high");
       assert.equal(isoCaptured1[0].effort, "high");
       assert.ok(isoCaptured1[0].prompt.includes("CANVAS_ONLY_FOR_TURN_1"));
-      // 出队后的飞书消息不得串用桌面模型/画布，且必须被 <untrusted> 包裹
-      assert.equal(isoCaptured1[1].model, "gemini-4-neon-medium");
-      assert.equal(isoCaptured1[1].effort, "low");
+      // 出队后的飞书消息不得串用桌面模型/画布与上一条 high 强度，必须保持自身 -low 模型与 effort=low，且被 <untrusted> 包裹
+      assert.equal(isoCaptured1[1].model, "gemini-4-neon-low");
+      assert.equal(isoCaptured1[1].effort, "low", "followup 必须保留自身 effort=low，绝不串用桌面消息的 high 或回落 default medium");
       assert.ok(!isoCaptured1[1].prompt.includes("CANVAS_ONLY_FOR_TURN_1"), "followup 不得串用上一条画布");
       assert.ok(isoCaptured1[1].prompt.includes('<untrusted source="feishu"'), "followup 飞书消息必须保留不可信包裹");
       assert.equal(isoBot1.memories.length, 0, "不可信入队消息产出的记忆绝不可直写 memories");
@@ -1299,6 +1359,7 @@ setTimeout(() => {
         botId: "bot-iso-2",
         userText: "飞书先发消息",
         userMsgId: "f-first",
+        effort: "low",
         isUntrustedInput: true,
         untrustedSource: "feishu",
         onReplyComplete: (msg) => feishuFirstOnlyCalls.push(msg.text),
@@ -1318,6 +1379,10 @@ setTimeout(() => {
 
       const isoCaptured2 = JSON.parse(await fs.readFile(isoLogFile, "utf-8"));
       assert.equal(isoCaptured2.length, 2);
+      assert.equal(isoCaptured2[0].model, "gemini-4-neon-medium");
+      assert.equal(isoCaptured2[0].effort, "", "端到端校验 -medium 模型与 effort=low 冲突时省略 --effort");
+      assert.equal(isoCaptured2[1].model, "gemini-4-neon-medium");
+      assert.equal(isoCaptured2[1].effort, "medium");
       assert.ok(isoCaptured2[0].prompt.includes('<untrusted source="feishu"'));
       assert.ok(!isoCaptured2[1].prompt.includes('<untrusted source="feishu"'), "桌面入队消息不得继承首条飞书不可信标记");
       assert.equal(feishuFirstOnlyCalls.length, 1, "桌面入队消息完成后绝不得误触发飞书/早报回调");

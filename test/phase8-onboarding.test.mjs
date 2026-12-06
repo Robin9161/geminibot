@@ -347,6 +347,7 @@ describe("Phase 8 · 额度透明、首次引导、角色包与隐私排除改�
       const pausedAtlas = await generateAtlasProposal({
         store,
         isAuto: true,
+        today: "2026-12-05",
         workspaceDir: ws.dir,
         runAgyStream: async () => {
           throw new Error("超出预算时不该调用模型");

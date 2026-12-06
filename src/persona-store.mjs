@@ -467,9 +467,9 @@ export async function generateAtlasProposal({
   isAuto = false,
   runAgyStream,
   workspaceDir = getWorkspaceDir(),
+  today = getLocalDate(),
 }) {
   const atlas = await loadPersonaAtlas(store, { workspaceDir });
-  const today = getLocalDate();
   if (store) {
     const budgetSync = syncBudgetPauseState(store, {
       today,
