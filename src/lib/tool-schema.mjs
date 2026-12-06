@@ -177,6 +177,7 @@ export const TOOL_SCHEMAS = {
         "index",
         "read",
         "save",
+        "set_diary_mood",
         "search",
         "ref_search",
         "topic_add",
@@ -188,6 +189,8 @@ export const TOOL_SCHEMAS = {
         "artifact_delete",
       ]),
       relPath: z.string().nullish(),
+      date: z.string().nullish(),
+      mood: z.number().int().min(1).max(5).nullish(),
       content: z.string().nullish(),
       query: z.string().nullish(),
       topicId: z.string().nullish(),
@@ -202,6 +205,13 @@ export const TOOL_SCHEMAS = {
           code: "custom",
           path: ["relPath"],
           message: `action=${val.action} 需要 relPath`,
+        });
+      }
+      if (val.action === "set_diary_mood" && !String(val.relPath || "").trim() && !String(val.date || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["relPath"],
+          message: "set_diary_mood 需要 relPath 或 date",
         });
       }
       if (["topic_status", "topic_delete", "topic_update"].includes(val.action) && !String(val.topicId || "").trim()) {
@@ -307,6 +317,7 @@ export const TOOL_SCHEMAS = {
         "restore_active",
         "toggle_private",
         "delete",
+        "restore_deleted",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -320,7 +331,7 @@ export const TOOL_SCHEMAS = {
     .passthrough()
     .superRefine((val, ctx) => {
       if (
-        ["confirm", "correct", "archive_past", "restore_active", "toggle_private", "delete"].includes(val.action) &&
+        ["confirm", "correct", "archive_past", "restore_active", "toggle_private", "delete", "restore_deleted"].includes(val.action) &&
         !String(val.itemId || "").trim()
       ) {
         ctx.addIssue({

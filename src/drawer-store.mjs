@@ -7,7 +7,11 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createLogger } from "./lib/log.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
+
+const log = createLogger("drawer-store");
+const DIARY_COMPILATION_REL = "diaries/日记总汇编.md";
 
 export const WORKSPACE_DIR =
   process.env.GEMINIBOT_WORKSPACE || path.join(os.homedir(), "GeminiBot-Workspace");
@@ -116,14 +120,33 @@ export function validateDrawerRelPath(relPath, { forSave = false } = {}) {
 
 export async function readDrawerDoc(relPath) {
   const normRel = validateDrawerRelPath(relPath, { forSave: false });
+  if (normRel === DIARY_COMPILATION_REL) {
+    const diaries = await listMdFiles("diaries/entries", true);
+    const sections = [];
+    for (const d of diaries) {
+      const raw = await fs.readFile(d.absPath, "utf-8").catch(() => "");
+      if (!raw.trim()) continue;
+      const { body } = parseDiaryFrontmatter(raw);
+      if (body.trim()) sections.push(body.trim());
+    }
+    const text = sections.length
+      ? `# 日记总汇编（只读自动汇总）\n\n> 按日期倒序自动汇集共 ${sections.length} 篇日记；如需编辑或记录情绪自评，请切换至对应单日日记。\n\n---\n\n${sections.join("\n\n---\n\n")}\n`
+      : "# 日记总汇编（只读自动汇总）\n\n> 暂无日记记录。与「日记师」聊天记录日常想法后，这里会自动汇总。\n";
+    return { relPath: normRel, absPath: null, text, parsedDiary: null, readOnly: true };
+  }
   const fp = await safeResolveReal(normRel);
   const text = await fs.readFile(fp, "utf-8");
   const parsedDiary = normRel.toLowerCase().startsWith("diaries/entries/") ? splitDiarySections(text) : null;
-  return { relPath: normRel, absPath: fp, text, parsedDiary };
+  return { relPath: normRel, absPath: fp, text, parsedDiary, readOnly: false };
 }
 
 export async function saveDrawerDoc(relPath, content) {
   const normRel = validateDrawerRelPath(relPath, { forSave: true });
+  if (normRel === DIARY_COMPILATION_REL) {
+    const err = new Error("日记总汇编为自动汇总的只读视图，禁止直接覆盖保存");
+    err.code = "READ_ONLY";
+    throw err;
+  }
   const fp = await safeResolveReal(normRel);
   await withFileLock(fp, () => atomicWriteText(fp, String(content ?? "")));
   return { ok: true, relPath: normRel };
@@ -153,28 +176,258 @@ export function getBeijingWeekday(dateStr) {
   return "周" + ["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()];
 }
 
-export function splitDiarySections(raw) {
-  const text = String(raw || "");
-  const title = (text.match(/^#\s+(.+)$/m)?.[1] || "").trim();
-  const tagLine = text.match(/\*\*(?:标签|主题)\*\*[：:]\s*(.+)$/m)?.[1] || "";
-  const tags = [...tagLine.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
-
-  let polished = "";
-  let verbatim = "";
-  const polMatch = text.match(/#{2,4}\s*日记师整理版[^\n]*\n([\s\S]*?)(?=\n#{2,4}\s*你的原话|\n---\s*$|$)/);
-  const verMatch = text.match(/#{2,4}\s*你的原话[^\n]*\n([\s\S]*)$/);
-  if (polMatch) polished = polMatch[1].trim();
-  if (verMatch) verbatim = verMatch[1].trim();
-  if (!polished && !verbatim) polished = text;
-  return { title, tags, polished: polished || text, verbatim: verbatim || "" };
+function isStrictCalendarDate(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-const SEED_TOPICS = [
-  { title: "如何搭建专属的 AI 协同工作流？", category: "工作流思考", note: "拆解「收集箱 → 选题卡片 → 协同画布 → 复盘档案」四个环节的最小闭环。", status: "todo" },
-  { title: "长内容与短口播的叙事节奏差异", category: "内容策划", note: "对比前 3 秒钩子开场、中段事实例证与结尾留白收束的结构模板。", status: "todo" },
-  { title: "高频重复决策如何沉淀成个人检查清单", category: "效率方法", note: "把每次踩坑总结成可复用规则，交给角色「手艺记忆」长期保持一致性。", status: "todo" },
-  { title: "从零梳理可检索的本地 Markdown 知识库", category: "知识管理", note: "用按日归档、主题看板与月历回看，让碎片灵感随时间自然复利。", status: "todo" },
-];
+export function normalizeValidDateStr(rawDate, fallbackDate = getBeijingDate()) {
+  const fbRaw = typeof fallbackDate === "string" ? fallbackDate.trim().replace(/\//g, "-") : "";
+  const fb = isStrictCalendarDate(fbRaw) ? fbRaw : getBeijingDate();
+  const trimmed = String(rawDate ?? "").trim();
+  if (!trimmed) {
+    log.warn("日期字符串为空，已回退有效日期", { rawDate, fallback: fb });
+    return fb;
+  }
+  const normalized = trimmed.replace(/\//g, "-");
+  if (!isStrictCalendarDate(normalized)) {
+    log.warn("检测到非法公历日期，已回退有效日期", { rawDate, normalized, fallback: fb });
+    return fb;
+  }
+  return normalized;
+}
+
+function unquoteYamlScalar(val) {
+  const s = String(val ?? "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    if (s.startsWith('"')) {
+      try {
+        return JSON.parse(s);
+      } catch {}
+    }
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseYamlStringArray(rawVal) {
+  const s = String(rawVal ?? "").trim();
+  if (!s || s === "[]") return [];
+  if (s.startsWith("[") && s.endsWith("]")) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr)) return [...new Set(arr.map((x) => String(x || "").trim()).filter(Boolean))];
+    } catch {}
+    const inner = s.slice(1, -1);
+    return [...new Set(inner.split(",").map((x) => unquoteYamlScalar(x)).filter(Boolean))];
+  }
+  return [...new Set(s.split(/[,，·]+/).map((x) => unquoteYamlScalar(x)).filter(Boolean))];
+}
+
+function parseInlineBodyTags(bodyText) {
+  const tags = [];
+  for (const m of String(bodyText || "").matchAll(/\*\*(?:标签|主题)\*\*[：:]\s*(.+)$/gm)) {
+    for (const tm of m[1].matchAll(/`([^`]+)`/g)) {
+      const t = String(tm[1] || "").trim();
+      if (t && !tags.includes(t)) tags.push(t);
+    }
+  }
+  for (const m of String(bodyText || "").matchAll(/^###\s*补充记录[（(]([^）)]+)[）)]/gm)) {
+    for (const tm of m[1].matchAll(/`([^`]+)`/g)) {
+      const t = String(tm[1] || "").trim();
+      if (t && !tags.includes(t)) tags.push(t);
+    }
+  }
+  return tags;
+}
+
+export function parseDiaryFrontmatter(raw) {
+  const src = String(raw ?? "");
+  const fmMatch = src.match(/^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/);
+  const emptyMeta = { date: "", tags: [], mood: null, private: false, sources: [] };
+  if (!fmMatch) {
+    return { hasFrontmatter: false, frontmatter: emptyMeta, body: src };
+  }
+
+  const yamlBlock = fmMatch[1] || "";
+  const body = src.slice(fmMatch[0].length);
+  const meta = { ...emptyMeta };
+  const lines = yamlBlock.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = kv[2].trim();
+
+    if (key === "tags" || key === "sources") {
+      if (!val) {
+        const listItems = [];
+        while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) {
+          i += 1;
+          const itemVal = unquoteYamlScalar(lines[i].replace(/^\s*-\s+/, ""));
+          if (itemVal) listItems.push(itemVal);
+        }
+        meta[key] = [...new Set(listItems)];
+      } else {
+        meta[key] = parseYamlStringArray(val);
+      }
+    } else if (key === "date") {
+      const d = unquoteYamlScalar(val).replace(/\//g, "-");
+      meta.date = isStrictCalendarDate(d) ? d : "";
+    } else if (key === "mood") {
+      const cleaned = unquoteYamlScalar(val).toLowerCase();
+      if (!cleaned || cleaned === "null" || cleaned === "~") {
+        meta.mood = null;
+      } else {
+        const n = Number(cleaned);
+        meta.mood = Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+      }
+    } else if (key === "private") {
+      meta.private = unquoteYamlScalar(val).toLowerCase() === "true";
+    }
+  }
+
+  return { hasFrontmatter: true, frontmatter: meta, body };
+}
+
+export function serializeDiaryFrontmatter(meta = {}) {
+  const tags = [...new Set((Array.isArray(meta.tags) ? meta.tags : []).map((t) => String(t || "").trim()).filter(Boolean))];
+  const sources = [...new Set((Array.isArray(meta.sources) ? meta.sources : []).map((s) => String(s || "").trim()).filter(Boolean))];
+  const rawDate = String(meta.date || "").trim().replace(/\//g, "-");
+  const dateStr = isStrictCalendarDate(rawDate) ? rawDate : getBeijingDate();
+  const moodNum = Number(meta.mood);
+  const moodVal = meta.mood !== null && meta.mood !== undefined && Number.isInteger(moodNum) && moodNum >= 1 && moodNum <= 5 ? moodNum : null;
+  const isPriv = Boolean(meta.private);
+  return [
+    "---",
+    `date: ${dateStr}`,
+    `tags: ${JSON.stringify(tags)}`,
+    `mood: ${moodVal === null ? "null" : moodVal}`,
+    `private: ${isPriv ? "true" : "false"}`,
+    `sources: ${JSON.stringify(sources)}`,
+    "---",
+  ].join("\n");
+}
+
+export async function setDiaryMood({ relPath = null, date = null, mood = null } = {}, { workspaceDir = getWorkspaceDir() } = {}) {
+  let normalizedMood = null;
+  if (mood !== null && mood !== undefined) {
+    const n = Number(mood);
+    if (!Number.isInteger(n) || n < 1 || n > 5) {
+      throw new Error("情绪自评必须是 1 到 5 的整数或 null");
+    }
+    normalizedMood = n;
+  }
+
+  let normRel;
+  let fallbackDate = "";
+  if (relPath && String(relPath).trim()) {
+    normRel = validateDrawerRelPath(relPath, { forSave: true });
+    if (!normRel.toLowerCase().startsWith("diaries/entries/")) {
+      throw new Error("仅允许为 diaries/entries/ 下的单篇日记设置情绪自评");
+    }
+    fallbackDate = normRel.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || "";
+  } else if (date && String(date).trim()) {
+    const cleanDate = String(date).trim().replace(/\//g, "-");
+    if (!isStrictCalendarDate(cleanDate)) {
+      throw new Error(`无效的日记日期：${date}`);
+    }
+    fallbackDate = cleanDate;
+    normRel = `diaries/entries/${cleanDate}.md`;
+  } else {
+    throw new Error("需要提供日记路径 relPath 或日期 date");
+  }
+
+  const fp = await safeResolveReal(normRel, workspaceDir);
+  return withFileLock(fp, async () => {
+    let raw;
+    try {
+      raw = await fs.readFile(fp, "utf-8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        throw new Error(`未找到日记文件：${normRel}`);
+      }
+      throw err;
+    }
+
+    const parsed = parseDiaryFrontmatter(raw);
+    const body = parsed.body.replace(/^\r?\n+/, "");
+    const existingTags = parsed.hasFrontmatter && parsed.frontmatter.tags.length
+      ? parsed.frontmatter.tags
+      : parseInlineBodyTags(body);
+    const nextFm = {
+      date: parsed.frontmatter.date || fallbackDate || getBeijingDate(),
+      tags: existingTags,
+      mood: normalizedMood,
+      private: Boolean(parsed.frontmatter.private),
+      sources: parsed.frontmatter.sources || [],
+    };
+    const nextText = `${serializeDiaryFrontmatter(nextFm)}\n\n${body.trimEnd()}\n`;
+    await atomicWriteText(fp, nextText);
+    return {
+      ok: true,
+      relPath: normRel,
+      date: nextFm.date,
+      mood: nextFm.mood,
+      frontmatter: nextFm,
+    };
+  });
+}
+
+export function splitDiarySections(raw) {
+  const { hasFrontmatter, frontmatter, body } = parseDiaryFrontmatter(raw);
+  const normalizedBody = String(body || "").replace(/\r\n/g, "\n");
+  const title = (normalizedBody.match(/^#\s+(.+)$/m)?.[1] || "").trim();
+  const bodyTags = parseInlineBodyTags(normalizedBody);
+  const tags = [...new Set([...(frontmatter.tags || []), ...bodyTags])];
+
+  const blocks = normalizedBody
+    .split(/\n+(?:---[ \t]*\n+)?(?=###\s*补充记录)/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  const polishedParts = [];
+  const verbatimParts = [];
+
+  for (const block of blocks) {
+    const supHeader = block.match(/^(###\s*补充记录[^\n]*)/m)?.[1]?.trim() || "";
+    const polMatch = block.match(/#{2,4}\s*日记师整理版[^\n]*([\s\S]*?)(?=\n#{2,4}\s*你的原话|$)/);
+    const verMatch = block.match(/#{2,4}\s*你的原话[^\n]*([\s\S]*)$/);
+    const blkPol = polMatch ? polMatch[1].trim() : "";
+    const blkVer = verMatch ? verMatch[1].trim() : "";
+
+    if (blkPol) {
+      polishedParts.push(supHeader ? `${supHeader}\n\n${blkPol}` : blkPol);
+    }
+    if (blkVer) {
+      verbatimParts.push(supHeader ? `${supHeader}\n\n${blkVer}` : blkVer);
+    }
+  }
+
+  const fallbackBody = normalizedBody.trim();
+  const polished = polishedParts.length
+    ? polishedParts.join("\n\n---\n\n")
+    : verbatimParts.length
+    ? ""
+    : fallbackBody;
+  const verbatim = verbatimParts.join("\n\n---\n\n");
+
+  return {
+    title,
+    tags,
+    mood: hasFrontmatter ? frontmatter.mood : null,
+    private: hasFrontmatter ? Boolean(frontmatter.private) : false,
+    frontmatter,
+    polished,
+    verbatim,
+  };
+}
 
 const isTopicsShape = (v) =>
   Array.isArray(v) || (Boolean(v) && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.items));
@@ -183,7 +436,7 @@ function unwrapTopics(raw) {
   return Array.isArray(raw) ? raw : raw.items;
 }
 
-async function loadTopicCardsUnlocked(topicsPath, { initIfMissing = true } = {}) {
+async function loadTopicCardsUnlocked(topicsPath) {
   let missing = false;
   const raw = await readJsonStrict(topicsPath, {
     validate: isTopicsShape,
@@ -195,14 +448,7 @@ async function loadTopicCardsUnlocked(topicsPath, { initIfMissing = true } = {})
   if (!missing) {
     return unwrapTopics(raw);
   }
-  if (!initIfMissing) return [];
-  const seeded = SEED_TOPICS.map((t, i) => ({
-    id: `tp-${i + 1}`,
-    ...t,
-    createdAt: getBeijingDate(),
-  }));
-  await atomicWriteJson(topicsPath, { schema: "geminibot.topics", version: 2, items: seeded });
-  return seeded;
+  return [];
 }
 
 async function saveTopicCardsUnlocked(topicsPath, cards) {
@@ -828,9 +1074,12 @@ export async function appendTimelineEntry(entry, { workspaceDir = getWorkspaceDi
 }
 
 export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
-  const all = await loadTimeline();
+  const [all, diaries] = await Promise.all([loadTimeline(), listMdFiles("diaries/entries", true)]);
   const ym = yearMonth || getBeijingNow().yearMonth;
   const monthsSet = new Set(all.map((x) => String(x.date || "").slice(0, 7)).filter(Boolean));
+  for (const d of diaries) {
+    if (d.date && /^\d{4}-\d{2}/.test(d.date)) monthsSet.add(d.date.slice(0, 7));
+  }
   monthsSet.add(ym);
   const availableMonths = [...monthsSet].sort((a, b) => b.localeCompare(a));
 
@@ -848,10 +1097,25 @@ export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
     days[item.date] ||= [];
     days[item.date].push(item);
   }
+
+  const diaryMetaByDate = {};
+  for (const d of diaries) {
+    if (!d.date || !d.date.startsWith(ym)) continue;
+    if (!diaryMetaByDate[d.date]) {
+      diaryMetaByDate[d.date] = {
+        relPath: d.relPath,
+        date: d.date,
+        title: d.title,
+        mood: d.mood ?? null,
+      };
+    }
+  }
+
   return {
     yearMonth: ym,
     availableMonths,
     days,
+    diaryMetaByDate,
     totalCount: filtered.length,
     unreadStats: {
       count: unreadAll.length,
@@ -972,10 +1236,11 @@ export async function listMdFiles(subDir, sortDesc = true) {
     const fp = path.join(dir, fn);
     const st = await fs.stat(fp);
     const raw = await fs.readFile(fp, "utf-8");
-    const firstHeading = (raw.match(/^#\s+(.+)$/m)?.[1] || fn.replace(/\.md$/, "")).trim();
-    const tagLine = raw.match(/\*\*(?:标签|主题)\*\*[：:]\s*(.+)$/m)?.[1] || "";
-    const tags = [...tagLine.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
-    const preview = raw
+    const { hasFrontmatter, frontmatter, body } = parseDiaryFrontmatter(raw);
+    const firstHeading = (body.match(/^#\s+(.+)$/m)?.[1] || fn.replace(/\.md$/, "")).trim();
+    const inlineTags = parseInlineBodyTags(body);
+    const tags = [...new Set([...(frontmatter.tags || []), ...inlineTags])];
+    const preview = body
       .replace(/^<!--.*?-->\s*/s, "")
       .replace(/^#.*$/gm, "")
       .replace(/[*>`#-]/g, "")
@@ -986,9 +1251,11 @@ export async function listMdFiles(subDir, sortDesc = true) {
       relPath: `${subDir}/${fn}`,
       absPath: fp,
       fileName: fn,
-      date: fn.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || "",
+      date: fn.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || frontmatter.date || "",
       title: firstHeading,
       tags,
+      mood: hasFrontmatter ? frontmatter.mood : null,
+      private: hasFrontmatter ? Boolean(frontmatter.private) : false,
       preview,
       mtimeMs: st.mtimeMs,
     });
@@ -1164,7 +1431,7 @@ export async function cleanTimelineHeadlines({ workspaceDir = getWorkspaceDir() 
 export function extractMagazineMeta(txt) {
   const s = String(txt || "");
   if (s.length < 1800) return null;
-  const mDate = s.match(/(\d{1,2}\s*月\s*\d{1,2}\s*日|2026-\d{2}-\d{2})/);
+  const mDate = s.match(/(\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d{2}-\d{2})/);
   const bullets = [];
   const pushClean = (raw) => {
     const b = String(raw || "").replace(/^[#>*\s]+|[：:。\s]+$/g, "").trim();
@@ -1350,40 +1617,52 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
     for (const m of [...cleanText.matchAll(diaryRe)]) {
       const attrs = unmaskCode(m[1] || "");
       const body = unmaskCode(m[2] || "").trim();
-      const dt = (attrs.match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
-      const tags = (attrs.match(/tags\s*=\s*"([^"]+)"/i)?.[1] || "日常记录")
+      const dateMatch = attrs.match(/date\s*=\s*"([^"]*)"/i);
+      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getBeijingDate()) : getBeijingDate();
+      const rawTagList = (attrs.match(/tags\s*=\s*"([^"]+)"/i)?.[1] || "日常记录")
         .split(/[,，·\s]+/)
-        .filter(Boolean)
-        .map((t) => `\`${t}\``)
-        .join(" · ");
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const tagList = rawTagList.length ? [...new Set(rawTagList)] : ["日常记录"];
+      const tags = tagList.map((t) => `\`${t}\``).join(" · ");
       const relPath = `diaries/entries/${dt}.md`;
       const fp = safeResolve(relPath);
       const wd = getBeijingWeekday(dt);
       const verbatim = String(rawUserInput || "").trim().replace(/\n/g, "\n> ");
+      const incomingSources = Array.isArray(ctx.sources) ? ctx.sources : [];
       await withFileLock(fp, async () => {
         const prev = await fs.readFile(fp, "utf-8").catch(() => null);
         if (prev !== null) {
+          const parsedPrev = parseDiaryFrontmatter(prev);
+          const prevTags = parsedPrev.hasFrontmatter && parsedPrev.frontmatter.tags.length
+            ? parsedPrev.frontmatter.tags
+            : parseInlineBodyTags(parsedPrev.body);
+          const mergedFm = {
+            date: parsedPrev.frontmatter.date || dt,
+            tags: [...new Set([...prevTags, ...tagList])],
+            mood: parsedPrev.hasFrontmatter ? parsedPrev.frontmatter.mood : null,
+            private: parsedPrev.hasFrontmatter ? Boolean(parsedPrev.frontmatter.private) : false,
+            sources: [...new Set([...(parsedPrev.frontmatter.sources || []), ...incomingSources])],
+          };
+          const prevBody = parsedPrev.body.replace(/^\r?\n+/, "").trimEnd();
           await atomicWriteText(
             fp,
-            `${prev.trimEnd()}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
+            `${serializeDiaryFrontmatter(mergedFm)}\n\n${prevBody}\n\n---\n\n### 补充记录（${tags}）\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
           );
         } else {
+          const fmBlock = serializeDiaryFrontmatter({
+            date: dt,
+            tags: tagList,
+            mood: null,
+            private: false,
+            sources: incomingSources,
+          });
           await atomicWriteText(
             fp,
-            `# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
+            `${fmBlock}\n\n# ${dt}（${wd}）\n**标签**：${tags}\n\n## 日记师整理版\n${body}\n\n## 你的原话记录\n> ${verbatim}\n`
           );
         }
       });
-      try {
-        const bookFp = safeResolve("diaries/日记总汇编.md");
-        await withFileLock(bookFp, async () => {
-          const prevBook = await fs.readFile(bookFp, "utf-8");
-          await atomicWriteText(
-            bookFp,
-            `${prevBook.trimEnd()}\n\n---\n\n## ${dt}（${wd}）\n**标签**：${tags}\n\n### 日记师整理版\n${body}\n\n### 你的原话记录\n> ${verbatim}\n`
-          );
-        });
-      } catch {}
       await appendTimelineEntry({
         date: dt,
         domain: "records",
@@ -1425,7 +1704,9 @@ export async function applyStructuredTags(rawReply, rawUserInput, ctx = {}) {
   const dailyRe = /<geminibot-daily\b([^>]*)>([\s\S]*?)<\/geminibot-daily>/gi;
   if (ctx.drawerKind === "topic") {
     for (const m of [...cleanText.matchAll(dailyRe)]) {
-      const dt = (unmaskCode(m[1] || "").match(/date\s*=\s*"([^"]+)"/i)?.[1] || getBeijingDate()).replace(/[^0-9-]/g, "");
+      const attrs = unmaskCode(m[1] || "");
+      const dateMatch = attrs.match(/date\s*=\s*"([^"]*)"/i);
+      const dt = dateMatch ? normalizeValidDateStr(dateMatch[1], getBeijingDate()) : getBeijingDate();
       const body = unmaskCode(m[2] || "").trim();
       const relPath = `topics/daily/热点日报-${dt}.md`;
       const fp = safeResolve(relPath);

@@ -124,6 +124,8 @@ export const TOOLS_MANIFEST = [
       properties: {
         action: { type: "string" },
         relPath: { type: "string" },
+        date: { type: "string" },
+        mood: { type: "integer" },
         content: { type: "string" },
         query: { type: "string" },
         topicId: { type: "string" },

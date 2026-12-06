@@ -1157,7 +1157,8 @@ describe("Phase 2 · 数据可靠性", () => {
         await addTopicCard({ title: "新选题", category: "测试" });
         const topicsEnvelope = await readJsonStrict(path.join(ws.stateDir, "topics.json"));
         assert.equal(topicsEnvelope.version, 2);
-        assert.equal(topicsEnvelope.items.length, 5);
+        // Phase 3 已移除 SEED_TOPICS 预置假选题，新工作区添加首条选题后总数为 1
+        assert.equal(topicsEnvelope.items.length, 1);
         assert.equal(topicsEnvelope.items[0].title, "新选题");
 
         await addArtifact({ title: "新成稿", content: "正文内容" });
