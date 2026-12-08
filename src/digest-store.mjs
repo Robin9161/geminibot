@@ -165,6 +165,7 @@ async function collectPeriodSources(level, period, workspaceDir) {
     { subDir: "diaries/entries", kind: "diary", label: "日记" },
     { subDir: "topics/daily", kind: "brief", label: "简报" },
     { subDir: "reviews/decisions", kind: "decision", label: "决策" },
+    { subDir: "reviews/ai-work", kind: "ai_work_review", label: "AI协作复盘" },
   ];
 
   const items = [];

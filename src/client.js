@@ -32,7 +32,7 @@ import {
 import { renderSidebarDOM } from "./ui/sidebar.js";
 import { createInitialState, setThreadDraft } from "./ui/state.js";
 import { loadAtlasData, loadAtlasDecisionsData } from "./view-atlas.js";
-import { loadCalendarData } from "./view-calendar.js";
+import { loadAiWorkReviewData, loadCalendarData } from "./view-calendar.js";
 import { loadDiyTabData } from "./view-diy.js";
 
 const app = new App({ name: "GeminiBot Studio", version: APP_VERSION }, {});
@@ -144,7 +144,13 @@ function setView(v) {
     pollController.stop();
   }
   renderAll();
-  if (v === "calendar") void loadCalendarData({ app, state, renderMain });
+  if (v === "calendar") {
+    if (state.calSubView === "ai_work") {
+      void loadAiWorkReviewData({ app, state, renderMain });
+    } else {
+      void loadCalendarData({ app, state, renderMain });
+    }
+  }
   else if (v === "atlas") {
     void loadAtlasData({ app, state, renderMain }).then(() => {
       if (!state.decisionsOverview && !state.decisionsError && state.view === "atlas") {

@@ -1,3 +1,5 @@
+export const VALID_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/;
+
 export const MODEL_CATALOG = [
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", shortLabel: "Neon High", pool: "gemini", desc: "主力检索与复杂拆解，速度快且稳定" },
   { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", shortLabel: "Neon XHigh", pool: "gemini", desc: "极深推理与长文多角度剖析" },

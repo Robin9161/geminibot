@@ -98,6 +98,18 @@ import {
   reviewDecisionRecord,
 } from "./decision-store.mjs";
 import { generatePeriodDigest, listDigests, readDigest } from "./digest-store.mjs";
+import {
+  checkAndRunNightlyAiWorkReview,
+  computeAiWorkTrend,
+  exportLocalAiWorkSnapshot,
+  generateAiWorkReview,
+  getAiWorkStatus,
+  listAiWorkReviews,
+  normalizeAiWorkReviewConfig,
+  pruneOldSnapshots,
+  pushAiWorkSummaryToFeishu,
+  readAiWorkReview,
+} from "./ai-work-review-store.mjs";
 import { createClusterRuntime } from "./lib/cluster-runtime.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { importMarkdownFolderReadOnly } from "./lib/markdown-import.mjs";
@@ -112,7 +124,7 @@ import {
   syncBudgetPauseState,
 } from "./lib/quota.mjs";
 import { installRolePack, ROLE_PACKS } from "./lib/role-packs.mjs";
-import { INDUSTRY_PACKS, PRESET_TEMPLATES } from "./presets.mjs";
+import { INDUSTRY_PACKS, PRESET_TEMPLATES, VALID_MODEL_ID_RE } from "./presets.mjs";
 import {
   checkSystemHealth,
   fetchAgyUsage,
@@ -230,7 +242,6 @@ async function buildDecisionsOverviewPayload({ months = 2 } = {}) {
 }
 
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const VALID_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/;
 
 function isPlainSafeObject(v) {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -314,7 +325,7 @@ function validateAndSanitizeStudioUpdate(data, curStudio = {}, tmpStoreForRoutin
       return { ok: false, error: "INVALID_TODAY_CARDS", message: "todayCards 必须为普通对象" };
     }
     nextTodayCards = { ...(curStudio.todayCards || {}) };
-    for (const cardKey of ["briefing", "todo", "recent", "insights", "diary", "atlas", "decisions", "onThisDay"]) {
+    for (const cardKey of ["briefing", "todo", "recent", "insights", "diary", "atlas", "decisions", "onThisDay", "aiWorkReview"]) {
       if (Object.hasOwn(data.todayCards, cardKey)) {
         nextTodayCards[cardKey] = Boolean(data.todayCards[cardKey]);
       }
@@ -409,6 +420,20 @@ function validateAndSanitizeStudioUpdate(data, curStudio = {}, tmpStoreForRoutin
     }
   }
 
+  let nextAiWorkReview = null;
+  if (data.aiWorkReview !== undefined) {
+    if (!isPlainSafeObject(data.aiWorkReview)) {
+      return { ok: false, error: "INVALID_AI_WORK_REVIEW_CONFIG", message: "aiWorkReview 必须为普通对象" };
+    }
+    if (Object.hasOwn(data.aiWorkReview, "modelId")) {
+      const m = String(data.aiWorkReview.modelId ?? "").trim();
+      if (m && !VALID_MODEL_ID_RE.test(m)) {
+        return { ok: false, error: "INVALID_MODEL_ID", message: `非法的复盘模型 ID：${m.slice(0, 40)}` };
+      }
+    }
+    nextAiWorkReview = normalizeAiWorkReviewConfig(data.aiWorkReview, curStudio.aiWorkReview);
+  }
+
   return {
     ok: true,
     nextTimezone,
@@ -418,6 +443,7 @@ function validateAndSanitizeStudioUpdate(data, curStudio = {}, tmpStoreForRoutin
     nextTodayCards,
     nextCustomModels,
     nextRouting,
+    nextAiWorkReview,
   };
 }
 
@@ -816,14 +842,85 @@ setInterval(() => {
 }, 30_000).unref();
 
 // Weekly Sunday auto-reflection for Living Self-Atlas & Lightweight NAS mirror scheduler
+const serverStartupNow = getLocalNow();
 let lastNasAutoCheckMs = 0;
 let lastSundayCheckDate = "";
 let decisionReminderBusy = false;
+let lastAiWorkSnapshotExportMs = 0;
+let lastAiWorkPruneDate = "";
+let aiWorkNightlyBusy = false;
+
+setTimeout(async () => {
+  if (storeMgr.isRecoveryMode()) return;
+  try {
+    const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+    const exp = await exportLocalAiWorkSnapshot({ store, deviceIdentity: devIdent }).catch(() => null);
+    if (exp?.changed && exp?.relPath) clusterRuntime.markDirtyRelPaths(exp.relPath);
+    lastAiWorkSnapshotExportMs = Date.now();
+  } catch {}
+}, 15_000).unref();
+
 setInterval(async () => {
   if (storeMgr.isRecoveryMode()) return;
   const checkNowMs = Date.now();
   const { date, hhmm } = getLocalNow(checkNowMs);
   const localDay = getLocalDayOfWeek(checkNowMs);
+
+  // 1) 定期静默导出本机当日 AI 协作轻量快照（仅变化时写盘并同步），每日清理过期快照
+  if (store.studio?.aiWorkReview?.enabled !== false && checkNowMs - lastAiWorkSnapshotExportMs >= 15 * 60_000) {
+    lastAiWorkSnapshotExportMs = checkNowMs;
+    try {
+      const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+      const exp = await exportLocalAiWorkSnapshot({ date, store, deviceIdentity: devIdent }).catch(() => null);
+      if (exp?.changed && exp?.relPath) clusterRuntime.markDirtyRelPaths(exp.relPath);
+      if (lastAiWorkPruneDate !== date) {
+        lastAiWorkPruneDate = date;
+        await pruneOldSnapshots({
+          retentionDays: store.studio?.aiWorkReview?.snapshotRetentionDays || 90,
+          today: date,
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  // 2) 每晚（默认 22:30）全集群幂等触发 AI 协作复盘并推送精简飞书摘要
+  const isAiWorkAuthority =
+    !clusterRuntime.isBidirectionalActive() ||
+    clusterRuntime.isHoldingFeishuHost() ||
+    !store.studio?.feishu?.enabled;
+  if (!aiWorkNightlyBusy && !store.studio?.vacationMode && isAiWorkAuthority) {
+    aiWorkNightlyBusy = true;
+    try {
+      const leaseRes = await acquireWriterLease({ owner: "server", pid: process.pid }).catch(() => ({ ok: false }));
+      if (leaseRes?.ok) {
+        const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+        const nightRes = await checkAndRunNightlyAiWorkReview({
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+          claimClusterRunFn: (p) => clusterRuntime.claimClusterRun(p),
+          completeClusterRunFn: (p) => clusterRuntime.completeClusterRun(p),
+          startupDate: serverStartupNow.date,
+          startupHhmm: serverStartupNow.hhmm,
+          nowMs: checkNowMs,
+          runAgyStreamFn: runAgyStream,
+          persistStoreFn: persistStore,
+          deviceIdentity: devIdent,
+        });
+        if (nightRes?.relPath) {
+          clusterRuntime.markDirtyRelPaths([
+            nightRes.relPath,
+            ...(nightRes.exportedSnapshotRelPath ? [nightRes.exportedSnapshotRelPath] : []),
+            "state/store.json",
+          ]);
+        }
+      }
+    } catch (err) {
+      log.warn("每晚 AI 协作复盘检查异常", { error: err?.message });
+    } finally {
+      aiWorkNightlyBusy = false;
+    }
+  }
 
   if (
     !decisionReminderBusy &&
@@ -1006,7 +1103,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!storeMgr.isRecoveryMode()) {
       await syncExternalStoreChanges({ includeThreads: false });
     }
-    const [idx, canvasDocs, atlas, onThisDay, decisionSummary] = await Promise.all([
+    const [idx, canvasDocs, atlas, onThisDay, decisionSummary, aiWorkSummary] = await Promise.all([
       getDrawerIndex().catch((err) => {
         log.warn("读取抽屉索引失败", { error: err });
         return { counts: {}, topics: [], docs: [] };
@@ -1025,6 +1122,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }),
       buildDecisionSummary().catch((err) => {
         log.warn("读取复盘账本摘要失败", { error: err });
+        return null;
+      }),
+      getAiWorkStatus({ store }).catch((err) => {
+        log.warn("读取每日 AI 协作复盘摘要失败", { error: err });
         return null;
       }),
     ]);
@@ -1048,6 +1149,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       pendingAtlasCount: atlas?.pendingProposal?.changes?.length || 0,
       onThisDay,
       decisionSummary,
+      aiWorkSummary,
       feishuStatus,
       daemonStatus: getDaemonStatus(),
       nasInfo,
@@ -1883,6 +1985,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const clusterDailyUsage = await loadClusterDailyUsage({ days: 14, today: getLocalDate() }).catch(() => null);
         syncBudgetPauseState(store, { today: getLocalDate(), isBackground: true, clusterDailyUsage });
       }
+      if (validated.nextAiWorkReview) {
+        store.studio.aiWorkReview = validated.nextAiWorkReview;
+      }
       await persistStore();
       const clusterDailyUsage = await loadClusterDailyUsage({ days: 14 }).catch(() => null);
       return ok({
@@ -2146,6 +2251,88 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_insights") {
     const { action, yearMonth, year, monthA, monthB, domain, date, level, period, relPath } = args;
+    if (action === "ai_work_status") {
+      return ok({ ok: true, status: await getAiWorkStatus({ date: date || null, store }) });
+    }
+    if (action === "ai_work_sync_snapshot") {
+      assertWritableMode();
+      const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+      const exp = await exportLocalAiWorkSnapshot({
+        date: date || null,
+        store,
+        deviceIdentity: devIdent,
+        force: Boolean(args.force),
+      });
+      if (exp?.changed && exp?.relPath) {
+        clusterRuntime.markDirtyRelPaths(exp.relPath);
+      }
+      const status = await getAiWorkStatus({ date: date || exp?.date || null, store });
+      return ok({ ...exp, status });
+    }
+    if (action === "ai_work_list") {
+      return ok({ ok: true, reviews: await listAiWorkReviews({ limit: args.limit || 60 }) });
+    }
+    if (action === "ai_work_read") {
+      try {
+        return ok({ ok: true, review: await readAiWorkReview({ date: date || null, relPath: relPath || null, store }) });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "AI_WORK_REVIEW_READ_FAILED", message: err.message },
+          isError: true,
+        };
+      }
+    }
+    if (action === "ai_work_generate") {
+      assertWritableMode();
+      const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+      const genRes = await generateAiWorkReview({
+        date: date || null,
+        store,
+        modelId: args.modelId || null,
+        isAuto: false,
+        skipLocalExport: Boolean(args.skipLocalExport),
+        runAgyStreamFn: runAgyStream,
+        deviceIdentity: devIdent,
+      });
+      if (genRes?.exportedSnapshotRelPath) {
+        clusterRuntime.markDirtyRelPaths(genRes.exportedSnapshotRelPath);
+      }
+      if (genRes?.ok && !genRes?.empty && genRes?.relPath) {
+        clusterRuntime.markDirtyRelPaths(genRes.relPath);
+      }
+      if (genRes?.ok || genRes?.degraded || genRes?.reason === "BUDGET_LIMIT_REACHED") {
+        await persistStore().catch(() => {});
+      }
+      let feishuPush = null;
+      if (args.pushFeishu && genRes?.ok && !genRes?.empty && genRes?.review) {
+        feishuPush = await pushAiWorkSummaryToFeishu({
+          review: genRes.review,
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+        }).catch((e) => ({ ok: false, error: e?.message || "PUSH_FAILED" }));
+      }
+      const status = await getAiWorkStatus({ date: date || genRes?.date || null, store }).catch(() => null);
+      return ok({ ...genRes, status, ...(feishuPush ? { feishuPush } : {}) });
+    }
+    if (action === "ai_work_trend") {
+      return ok({ ok: true, trend: await computeAiWorkTrend({ days: args.days || 30 }) });
+    }
+    if (action === "ai_work_push_feishu") {
+      try {
+        const review = await readAiWorkReview({ date: date || null, relPath: relPath || null, store });
+        const pushRes = await pushAiWorkSummaryToFeishu({
+          review,
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+        });
+        return ok(pushRes);
+      } catch (err) {
+        return ok({ ok: false, error: "AI_WORK_PUSH_FAILED", message: err?.message || "推送飞书失败" });
+      }
+    }
     if (action === "digest_generate") {
       assertWritableMode();
       const dgRes = await generatePeriodDigest({ level, period, store, runAgyStreamFn: runAgyStream });

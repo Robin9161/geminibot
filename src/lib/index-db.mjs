@@ -26,6 +26,7 @@ const WS_MD_SOURCES = [
   { subDir: "digests", kind: "digest", group: "摘要", recursive: true },
   { subDir: "archive/transcripts-md", kind: "archive", group: "归档", recursive: true },
   { subDir: "reviews/decisions", kind: "decision", group: "决策", recursive: true },
+  { subDir: "reviews/ai-work", kind: "ai_work_review", group: "AI复盘", recursive: true },
 ];
 
 const SCHEMA_SQL = `

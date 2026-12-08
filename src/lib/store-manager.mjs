@@ -19,6 +19,7 @@ import {
   sanitizeStoreForSync,
   saveLocalDeviceState,
 } from "./local-device-store.mjs";
+import { DEFAULT_AI_WORK_REVIEW_CONFIG, normalizeAiWorkReviewConfig } from "./ai-work-collectors.mjs";
 import { createLogger } from "./log.mjs";
 import { needsV5ToV6Migration, runMigrations } from "./migrations/index.mjs";
 import {
@@ -121,7 +122,8 @@ export function createStarterStore({
       customModels: [],
       onboardingCompleted: false,
       onboardingDismissed: false,
-      todayCards: { briefing: true, todo: true, recent: true, insights: true },
+      todayCards: { briefing: true, todo: true, recent: true, insights: true, aiWorkReview: true },
+      aiWorkReview: { ...DEFAULT_AI_WORK_REVIEW_CONFIG, sources: { ...DEFAULT_AI_WORK_REVIEW_CONFIG.sources } },
       feishu: { ...defaultFeishuConfig },
       nasBackup: { ...defaultNasConfig },
       modelRouting: {
@@ -307,6 +309,7 @@ export function createStoreManager({
       dailyUsage: {},
       ...(store.studio.modelRouting || {}),
     };
+    store.studio.aiWorkReview = normalizeAiWorkReviewConfig(store.studio.aiWorkReview || {});
     for (const s of store.sections) {
       if (s && typeof s === "object") s.botIds ||= [];
     }
@@ -366,6 +369,13 @@ export function createStoreManager({
           const prevNas = store.studio.nasBackup || {};
           store.studio.nasBackup = { ...defaultNasConfig, ...prevNas, ...disk.studio.nasBackup };
           delete store.studio.nasBackup.webdavPass;
+        }
+        if (disk?.studio?.aiWorkReview && typeof disk.studio.aiWorkReview === "object") {
+          store.studio ||= {};
+          store.studio.aiWorkReview = normalizeAiWorkReviewConfig(
+            disk.studio.aiWorkReview,
+            store.studio.aiWorkReview
+          );
         }
         const mergedDel = normalizeDeletedEntities(
           {

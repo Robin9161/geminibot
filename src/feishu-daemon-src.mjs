@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  checkAndRunNightlyAiWorkReview,
+  exportLocalAiWorkSnapshot,
+  normalizeAiWorkReviewConfig,
+} from "./ai-work-review-store.mjs";
 import { getBridgeConfigPath, loadBridgeConfig, saveBridgeConfig } from "./bridge-config-store.mjs";
 import { checkAndPushDecisionReminders } from "./decision-store.mjs";
 import { getWorkspaceDir, saveAttachment } from "./drawer-store.mjs";
@@ -14,7 +19,8 @@ import {
   sanitizeStoreForSync,
   saveLocalDeviceState,
 } from "./lib/local-device-store.mjs";
-import { setConfiguredTimezone } from "./lib/time.mjs";
+import { runAgyStream } from "./runner.mjs";
+import { setConfiguredTimezone, getLocalNow } from "./lib/time.mjs";
 import {
   DEFAULT_FEISHU_CONFIG,
   dispatchFeishuMessage,
@@ -59,9 +65,12 @@ let writeChain = Promise.resolve();
 let lastConnectedBridgeFingerprint = "";
 let lastSyncedFeishu = null;
 let lastSyncedNas = null;
+let lastSyncedAiWork = null;
 let holdingWriterLease = false;
 let localDeviceState = null;
 const briefState = { lastBriefDate: null };
+const daemonStartupNow = getLocalNow();
+let lastDaemonAiSnapshotMs = 0;
 
 function computeBridgeConnectFingerprint(feishuCfg = {}, appSecret = "") {
   const secretHash = appSecret
@@ -78,6 +87,7 @@ function recordSyncedBaseline() {
   setConfiguredTimezone(store.studio?.timezone);
   lastSyncedFeishu = structuredClone(store.studio?.feishu || { ...DEFAULT_FEISHU_CONFIG });
   lastSyncedNas = structuredClone(store.studio?.nasBackup || { ...DEFAULT_NAS_CONFIG });
+  lastSyncedAiWork = structuredClone(normalizeAiWorkReviewConfig(store.studio?.aiWorkReview || {}));
 }
 
 function applyBridgeOverlay(targetStore, bridgeCfg) {
@@ -226,10 +236,17 @@ function persistStore() {
           })
         : store.bots || [];
 
+      const mergedAiWork = mergeLocalFieldDiffs(
+        normalizeAiWorkReviewConfig(disk?.studio?.aiWorkReview || {}),
+        store.studio?.aiWorkReview,
+        lastSyncedAiWork,
+        ["lastAutoRunDate", "lastAutoStatus", "lastAutoError"]
+      );
       const nextStudio = {
         ...(disk?.studio || {}),
         feishu: mergedFeishu,
         nasBackup: mergedNas,
+        aiWorkReview: mergedAiWork,
       };
       store.studio = nextStudio;
       recordSyncedBaseline();
@@ -673,6 +690,42 @@ setInterval(async () => {
           claimClusterRunFn: (p) => clusterRuntime.claimClusterRun(p),
           completeClusterRunFn: (p) => clusterRuntime.completeClusterRun(p),
         });
+      }
+    }
+    if (await ensureLeaseBeforeLocalWrite()) {
+      const nowMs = Date.now();
+      if (store.studio?.aiWorkReview?.enabled !== false && nowMs - lastDaemonAiSnapshotMs >= 15 * 60_000) {
+        lastDaemonAiSnapshotMs = nowMs;
+        const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+        const exp = await exportLocalAiWorkSnapshot({ store, deviceIdentity: devIdent }).catch(() => null);
+        if (exp?.changed && exp?.relPath) clusterRuntime.markDirtyRelPaths(exp.relPath);
+      }
+      const isNightlyAuth =
+        !clusterRuntime.isBidirectionalActive() ||
+        clusterRuntime.isHoldingFeishuHost() ||
+        !store.studio?.feishu?.enabled;
+      if (!store.studio?.vacationMode && isNightlyAuth) {
+        const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+        const nightRes = await checkAndRunNightlyAiWorkReview({
+          store,
+          secrets,
+          pushToFeishuFn: pushToFeishu,
+          claimClusterRunFn: (p) => clusterRuntime.claimClusterRun(p),
+          completeClusterRunFn: (p) => clusterRuntime.completeClusterRun(p),
+          startupDate: daemonStartupNow.date,
+          startupHhmm: daemonStartupNow.hhmm,
+          nowMs,
+          runAgyStreamFn: runAgyStream,
+          persistStoreFn: persistStore,
+          deviceIdentity: devIdent,
+        }).catch(() => null);
+        if (nightRes?.relPath) {
+          clusterRuntime.markDirtyRelPaths([
+            nightRes.relPath,
+            ...(nightRes.exportedSnapshotRelPath ? [nightRes.exportedSnapshotRelPath] : []),
+            "state/store.json",
+          ]);
+        }
       }
     }
   } catch (err) {

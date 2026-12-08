@@ -205,6 +205,51 @@ export function renderDiyView(state) {
                   <button type="button" id="diy-save-brief-focus" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存早报主题</span></button>
                 </div>
               </div>
+              ${(() => {
+                const aiw = studio.aiWorkReview || {};
+                const srcs = aiw.sources || {};
+                const models = Array.isArray(state.models) && state.models.length
+                  ? state.models
+                  : [{ id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" }];
+                const curModel = aiw.modelId || "claude-opus-5-5-high";
+                return `<div style="padding:11px 13px;border-radius:11px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                    <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("brain", 15)}<span>每日 AI 协作复盘（多工具 · 多设备）</span></div>
+                    ${aiw.lastAutoRunDate ? `<span class="gb-badge-sm">上次自动复盘：${escapeHtml(aiw.lastAutoRunDate)}</span>` : ""}
+                  </div>
+                  <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">
+                    <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="diy-aiw-enabled" ${aiw.enabled !== false ? "checked" : ""} /> 启用 AI 协作采集</label>
+                    <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="diy-aiw-auto" ${aiw.autoNightly !== false ? "checked" : ""} /> 每晚自动复盘（集群幂等）</label>
+                    <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="diy-aiw-feishu" ${aiw.autoPushFeishu !== false ? "checked" : ""} /> 自动推飞书精简摘要</label>
+                  </div>
+                  <div class="gb-form-2col">
+                    <div>
+                      <label class="gb-field-label" for="diy-aiw-time">每晚触发时间（工作室时区）</label>
+                      <input id="diy-aiw-time" type="time" class="gb-input" value="${escapeHtml(aiw.scheduleTime || "22:30")}" />
+                    </div>
+                    <div>
+                      <label class="gb-field-label" for="diy-aiw-model">复盘深度模型（推荐 Opus / High）</label>
+                      <select id="diy-aiw-model" class="gb-input">
+                        ${models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === curModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`).join("")}
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="gb-field-label">纳入采集的数据源</div>
+                    <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;">
+                      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-antigravity" ${srcs.antigravity !== false ? "checked" : ""} /> Antigravity</label>
+                      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-geminibot" ${srcs.geminibot !== false ? "checked" : ""} /> GeminiBot 对话</label>
+                      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-codex" ${srcs.codex !== false ? "checked" : ""} /> Codex CLI</label>
+                      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-claudeCode" ${srcs.claudeCode !== false ? "checked" : ""} /> Claude Code</label>
+                      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-cursor" ${srcs.cursor !== false ? "checked" : ""} /> Cursor</label>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" id="diy-aiw-save" class="gb-btn gb-btn-primary">${icon("check", 13)}<span>保存复盘设置</span></button>
+                    <button type="button" id="diy-aiw-sync-now" class="gb-btn">${icon("refresh", 13)}<span>立即同步本机快照</span></button>
+                  </div>
+                </div>`;
+              })()}
               <div style="display:flex;flex-direction:column;gap:8px;">
                 ${
                   routines.length
@@ -877,6 +922,7 @@ export function renderDiyView(state) {
                       <tr><td><strong>全文检索库</strong></td><td><code>state/.index.sqlite</code></td><td>仅在本地进行 SQLite FTS5 分词检索；启用 <code>excludePrivate</code> 时 SQL 层直接过滤私密日记。</td></tr>
                       <tr><td><strong>密钥与凭据</strong></td><td>系统密钥目录 <code>secrets.json</code></td><td>Windows 使用 <code>icacls</code> 仅当前用户可读，macOS/Linux 使用 <code>0600</code>，绝不写入工作区 JSON。</td></tr>
                       <tr><td><strong>对话与画像原档</strong></td><td><code>threads/*.jsonl</code>、<code>state/persona-atlas.json</code></td><td>完整落盘在本地工作区目录，采用文件锁 + 原子写防损坏。</td></tr>
+                      <tr><td><strong>AI 协作复盘快照</strong></td><td><code>state/ai-work-snapshots/*.json</code>、<code>reviews/ai-work/*.md</code></td><td>仅在开启对应开关时读取本机 AI 工具日志；导出前自动剥离系统标签并脱敏 API Key/Token/私钥，数据全程保留在本机工作区与用户自有 NAS，绝不上传第三方服务。</td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -1244,6 +1290,45 @@ export function bindDiyView(ctx) {
     if (!res.ok) return;
     await refreshBootstrap();
     renderAll();
+  });
+
+  host.querySelector("#diy-aiw-save")?.addEventListener("click", async () => {
+    const aiWorkReview = {
+      enabled: Boolean(host.querySelector("#diy-aiw-enabled")?.checked),
+      autoNightly: Boolean(host.querySelector("#diy-aiw-auto")?.checked),
+      autoPushFeishu: Boolean(host.querySelector("#diy-aiw-feishu")?.checked),
+      scheduleTime: host.querySelector("#diy-aiw-time")?.value.trim() || "22:30",
+      modelId: host.querySelector("#diy-aiw-model")?.value || "claude-opus-5-5-high",
+      sources: {
+        antigravity: Boolean(host.querySelector("#diy-aiw-src-antigravity")?.checked),
+        geminibot: Boolean(host.querySelector("#diy-aiw-src-geminibot")?.checked),
+        codex: Boolean(host.querySelector("#diy-aiw-src-codex")?.checked),
+        claudeCode: Boolean(host.querySelector("#diy-aiw-src-claudeCode")?.checked),
+        cursor: Boolean(host.querySelector("#diy-aiw-src-cursor")?.checked),
+      },
+    };
+    const res = await callTool(
+      app,
+      "app_studio_config",
+      { action: "update_studio", data: { aiWorkReview } },
+      { actionLabel: "保存每日 AI 协作复盘设置", showToast }
+    );
+    if (!res.ok) return;
+    await refreshBootstrap();
+    renderMain();
+    showToast("✅ 已保存每日 AI 协作复盘设置");
+  });
+
+  host.querySelector("#diy-aiw-sync-now")?.addEventListener("click", async () => {
+    const res = await callTool(
+      app,
+      "app_insights",
+      { action: "ai_work_sync_snapshot", force: true },
+      { actionLabel: "同步本机 AI 协作快照", showToast }
+    );
+    if (!res.ok) return;
+    await refreshBootstrap();
+    showToast(res.data?.empty ? "✓ 本机今日暂无活跃 AI 协作记录" : "✅ 已完成本机 AI 协作快照同步");
   });
 
   host.querySelectorAll("[data-rt-edit]").forEach((b) =>

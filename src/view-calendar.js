@@ -1,8 +1,9 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
+import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
-import { renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
-import { escapeHtml, sanitizeHexColor } from "./ui/markdown.js";
+import { getFrontendTz, renderViewFeedback, showToast as defaultShowToast, startFollowupChatForAiWorkReview } from "./ui/common.js";
+import { bindRemoteImageButtons, escapeHtml, renderMdCached, sanitizeHexColor } from "./ui/markdown.js";
 
 const DOMAIN_COLORS = {
   briefs: "#10B981",
@@ -154,6 +155,68 @@ export async function loadCalendarDigests({ app, state, renderMain }) {
   if (res.ok && Array.isArray(res.data?.digests)) {
     state.calDigests = res.data.digests;
     if (state.view === startView) renderMain?.();
+  }
+}
+
+export async function loadAiWorkReviewData({ app, state, renderMain, date = null } = {}) {
+  const startView = state.view;
+  const seq = (state.aiWorkLoadSeq = (state.aiWorkLoadSeq || 0) + 1);
+  const today = getLocalNow(Date.now(), getFrontendTz(state)).date;
+  const reqDate = date || state.aiWorkActiveDate || "";
+  state.aiWorkLoading = true;
+  state.aiWorkError = "";
+  renderMain?.();
+
+  try {
+    const [statusRes, listRes, trendRes] = await Promise.all([
+      callTool(app, "app_insights", { action: "ai_work_status", ...(reqDate ? { date: reqDate } : {}) }, { silent: true }),
+      callTool(app, "app_insights", { action: "ai_work_list", limit: 60 }, { silent: true }),
+      callTool(app, "app_insights", { action: "ai_work_trend", days: state.aiWorkTrendDays || 30 }, { silent: true }),
+    ]);
+    if (seq !== state.aiWorkLoadSeq) return;
+
+    if (!statusRes.ok && !listRes.ok) {
+      state.aiWorkError = statusRes.error || listRes.error || "加载 AI 协作复盘失败";
+      return;
+    }
+
+    if (statusRes.ok && statusRes.data?.status) {
+      state.aiWorkStatus = statusRes.data.status;
+    }
+    const list = listRes.ok && Array.isArray(listRes.data?.reviews) ? listRes.data.reviews : [];
+    state.aiWorkList = list;
+    if (trendRes.ok && trendRes.data?.trend) {
+      state.aiWorkTrend = trendRes.data.trend;
+    }
+
+    const targetDate = reqDate || list[0]?.date || state.aiWorkStatus?.date || today;
+    state.aiWorkActiveDate = targetDate;
+
+    if (!statusRes.ok || statusRes.data?.status?.date !== targetDate) {
+      const targetStRes = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_status", date: targetDate },
+        { silent: true }
+      );
+      if (seq !== state.aiWorkLoadSeq) return;
+      if (targetStRes.ok && targetStRes.data?.status) {
+        state.aiWorkStatus = targetStRes.data.status;
+      }
+    }
+
+    if (list.some((r) => r.date === targetDate)) {
+      const readRes = await callTool(app, "app_insights", { action: "ai_work_read", date: targetDate }, { silent: true });
+      if (seq !== state.aiWorkLoadSeq) return;
+      state.aiWorkActiveDoc = readRes.ok ? readRes.data?.review || null : null;
+    } else {
+      state.aiWorkActiveDoc = null;
+    }
+  } finally {
+    if (seq === state.aiWorkLoadSeq) {
+      state.aiWorkLoading = false;
+      if (state.view === startView) renderMain?.();
+    }
   }
 }
 
@@ -550,16 +613,228 @@ function buildMonthGrid(yearMonth) {
   return cells;
 }
 
+function renderAiWorkMarkdownHtml(state, doc) {
+  const mdText = String(doc?.body || "");
+  if (!mdText.trim()) return "";
+  if (typeof globalThis.window?.document?.nodeType === "number") {
+    return renderMdCached(`aiw:${doc?.date || "doc"}`, mdText, globalThis.window, {
+      loadedRemoteUrls: state?.loadedRemoteImages,
+    });
+  }
+  return `<div style="white-space:pre-wrap;line-height:1.7;">${escapeHtml(mdText)}</div>`;
+}
+
+function renderAiWorkPanel(state) {
+  if (state.aiWorkLoading && !state.aiWorkStatus && !(state.aiWorkList || []).length) {
+    return renderViewFeedback({ loading: true, loadingText: "正在汇总多工具与多设备 AI 协作轨迹…" });
+  }
+  if (state.aiWorkError && !state.aiWorkStatus && !(state.aiWorkList || []).length) {
+    return renderViewFeedback({
+      error: state.aiWorkError,
+      errorTitle: "加载 AI 协作复盘失败",
+      retryId: "aiw-load-retry",
+    });
+  }
+
+  const today = getLocalNow(Date.now(), getFrontendTz(state)).date;
+  const activeDate = state.aiWorkActiveDate || state.aiWorkList?.[0]?.date || state.aiWorkStatus?.date || today;
+  const st = state.aiWorkStatus || { date: activeDate, metrics: {}, devices: [], crossToolDuplicates: [] };
+  const doc = state.aiWorkActiveDoc && state.aiWorkActiveDoc.date === activeDate ? state.aiWorkActiveDoc : null;
+  const list = Array.isArray(state.aiWorkList) ? state.aiWorkList : [];
+  const trend = state.aiWorkTrend || null;
+  const trendDays = Number(state.aiWorkTrendDays || 30);
+  const metrics = st.metrics || {};
+  const devices = Array.isArray(st.devices) ? st.devices : [];
+  const hasStale = Boolean(doc?.hasNewerDeviceSnapshots ?? st.hasNewerDeviceSnapshots);
+  const staleDevs = doc?.staleDevices || st.staleDevices || [];
+  const models = Array.isArray(state.models) && state.models.length
+    ? state.models
+    : [{ id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" }];
+  const selectedModel = state.studio?.aiWorkReview?.modelId || "claude-opus-5-5-high";
+  const fm = doc?.frontmatter || {};
+  const actionCandidates = [
+    ...(Array.isArray(fm.actionItems) ? fm.actionItems : []),
+    ...(Array.isArray(fm.problemTitles) ? fm.problemTitles : []),
+  ]
+    .filter(Boolean)
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .slice(0, 6);
+
+  const trendSeries = Array.isArray(trend?.series) ? trend.series.slice(-14) : [];
+  const trendMaxTools = Math.max(1, ...trendSeries.map((x) => Number(x.toolCalls || 0)));
+
+  return `
+    <div id="ai-work-panel" style="display:flex;flex-direction:column;gap:16px;">
+      <div class="gb-card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("brain", 16)}<span>每日 AI 协作复盘（多工具 · 多设备）</span></span>
+          <input id="aiw-date-input" type="date" class="gb-input" style="width:142px;padding:4px 8px;" value="${escapeHtml(activeDate)}" aria-label="选择复盘日期" />
+          <select id="aiw-model-sel" class="gb-input" style="width:185px;max-width:100%;padding:4px 8px;" aria-label="选择复盘模型">
+            ${models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`).join("")}
+          </select>
+        </div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          <button type="button" id="aiw-sync-snap" class="gb-btn" ${state.aiWorkSyncing ? "disabled" : ""}>${icon("refresh", 13)}<span>${state.aiWorkSyncing ? "采集中…" : "同步本机日志"}</span></button>
+          <button type="button" id="aiw-generate" class="gb-btn gb-btn-primary" ${state.aiWorkGenerating ? "disabled" : ""}>${icon("sparkles", 13)}<span>${state.aiWorkGenerating ? "生成中…" : doc ? "重新生成" : "生成当天复盘"}</span></button>
+          ${doc ? `<button type="button" id="aiw-push-feishu" class="gb-btn">${icon("send", 13)}<span>推飞书摘要</span></button>` : ""}
+        </div>
+      </div>
+
+      ${
+        state.aiWorkError
+          ? `<div role="alert" style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.4);color:#F87171;font-size:12px;">⚠️ ${escapeHtml(state.aiWorkError)}</div>`
+          : ""
+      }
+
+      ${
+        hasStale
+          ? `<div class="gb-aiw-stale-banner">
+              <div style="font-size:12.5px;color:#FBBF24;line-height:1.5;">
+                ⚠️ 检测到 <strong>${escapeHtml(staleDevs.map((d) => `${d.deviceName}(${d.reason === "new_device" ? "新增设备" : "有更新"})`).join("、"))}</strong> 的新协作日志尚未合并进当前复盘。
+              </div>
+              <button type="button" id="aiw-merge-regen" class="gb-btn gb-btn-primary" ${state.aiWorkGenerating ? "disabled" : ""}>${icon("refresh", 13)}<span>合并最新设备数据重生成</span></button>
+            </div>`
+          : ""
+      }
+
+      <div class="gb-insight-kpis">
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">当日活跃会话</div><div style="font-size:21px;font-weight:800;margin-top:4px;">${metrics.sessionCount || 0}</div><div style="font-size:11px;color:var(--fg-2);margin-top:2px;">提问 ${metrics.userTurns || 0} 轮 · 规划 ${metrics.planTurns || 0} 轮</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">工具调用 / 子代理</div><div style="font-size:21px;font-weight:800;margin-top:4px;color:var(--accent);">${metrics.toolCalls || 0}</div><div style="font-size:11px;color:var(--fg-2);margin-top:2px;">子代理 ${metrics.subagents || 0} 次</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">报错次数 / 报错率</div><div style="font-size:21px;font-weight:800;margin-top:4px;color:${Number(metrics.errors || 0) > 0 ? "#F59E0B" : "#10B981"};">${metrics.errors || 0}</div><div style="font-size:11px;color:var(--fg-2);margin-top:2px;">报错率 ${metrics.errorRatePct ?? 0}%</div></div>
+        <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">跨工具重复 / 设备数</div><div style="font-size:21px;font-weight:800;margin-top:4px;color:#6366F1;">${metrics.crossToolDuplicateCount || 0} / ${devices.length || 0}</div><div style="font-size:11px;color:var(--fg-2);margin-top:2px;">多机多工具联合去重</div></div>
+      </div>
+
+      ${
+        devices.length
+          ? `<div class="gb-card" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 14px;">
+              <span style="font-size:12px;font-weight:700;color:var(--fg-2);">当日设备快照：</span>
+              ${devices
+                .map(
+                  (d) => `<span class="gb-aiw-device-chip">${escapeHtml(d.deviceName)} · ${escapeHtml(d.platform || "")} · ${d.sessionCount} 会话 / ${d.metrics?.toolCalls || 0} 工具 / ${d.metrics?.errors || 0} 报错</span>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        trend
+          ? `<div class="gb-card" style="display:flex;flex-direction:column;gap:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>AI 协作演化趋势（近 ${trendDays} 天）</span></div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <button type="button" class="gb-mini-btn ${trendDays === 7 ? "active" : ""}" data-aiw-trend-days="7" style="${trendDays === 7 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 7 天</button>
+                  <button type="button" class="gb-mini-btn ${trendDays === 30 ? "active" : ""}" data-aiw-trend-days="30" style="${trendDays === 30 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 30 天</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--fg-2);">
+                <span>已归档复盘：<strong>${trend.reviewCount || 0}</strong> 天</span>
+                <span>累计工具调用：<strong>${trend.totalToolCalls || 0}</strong> 次</span>
+                <span>平均报错率：<strong>${trend.avgErrorRatePct ?? 0}%</strong>${trend.errorRateDelta !== null && trend.errorRateDelta !== undefined ? `（${trend.errorRateDelta > 0 ? `+${trend.errorRateDelta}` : trend.errorRateDelta}%）` : ""}</span>
+                <span>跨工具重复：<strong>${trend.totalDuplicates || 0}</strong> 次</span>
+              </div>
+              ${
+                (trend.topProblemTags || []).length
+                  ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                      <span style="font-size:11.5px;color:var(--fg-3);">高频卡点标签：</span>
+                      ${trend.topProblemTags.map((t) => `<span class="gb-badge-sm" style="color:var(--accent);">${escapeHtml(t.tag)} ×${t.count}</span>`).join("")}
+                    </div>`
+                  : ""
+              }
+              ${
+                trendSeries.length
+                  ? `<div class="gb-trend-bars">
+                      ${trendSeries
+                        .map((day) => {
+                          const hPct = day.toolCalls > 0 ? Math.max(14, Math.round((day.toolCalls / trendMaxTools) * 100)) : 4;
+                          return `<div class="gb-trend-col" title="${escapeHtml(day.date)}：${day.toolCalls} 次工具调用 / 报错率 ${day.errorRatePct}%">
+                            <span style="font-size:10px;color:var(--fg-2);">${day.toolCalls || ""}</span>
+                            <div class="gb-trend-bar-track"><div class="gb-trend-bar-fill" style="height:${hPct}%;"></div></div>
+                            <span style="font-size:9.5px;color:var(--fg-3);">${escapeHtml(day.date.slice(5))}</span>
+                          </div>`;
+                        })
+                        .join("")}
+                    </div>`
+                  : `<div style="font-size:12px;color:var(--fg-3);">多积累几天 AI 协作复盘后，这里会画出错峰与报错率演化趋势。</div>`
+              }
+            </div>`
+          : ""
+      }
+
+      <div class="gb-aiw-split">
+        <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;padding:12px;">
+          <div style="font-weight:700;font-size:12.5px;padding-bottom:6px;border-bottom:1px solid var(--bd);">历史复盘归档 (${list.length})</div>
+          ${
+            list.length
+              ? list
+                  .map(
+                    (r) => `<button type="button" class="gb-hit-btn" data-aiw-pick-date="${escapeHtml(r.date)}" style="margin-bottom:0;${r.date === activeDate ? "border-color:var(--accent);background:var(--accent-soft);" : ""}">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                        <strong style="font-size:12.5px;">${escapeHtml(r.date)}</strong>
+                        <span class="gb-badge-sm">${r.sessionCount} 会话 · ${r.errors} 报错</span>
+                      </div>
+                      <div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(r.oneLineSummary || r.preview || "")}</div>
+                    </button>`
+                  )
+                  .join("")
+              : `<div style="font-size:12px;color:var(--fg-3);padding:14px 4px;">暂无历史 AI 协作复盘，先同步本机日志并生成第一份吧。</div>`
+          }
+        </div>
+
+        <div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+          ${
+            doc
+              ? `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--bd);padding-bottom:10px;">
+                  <div>
+                    <div style="font-weight:800;font-size:15px;">${escapeHtml(doc.date)} 每日 AI 协作复盘</div>
+                    <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">模型：<code>${escapeHtml(fm.modelId || "-")}</code> · 会话 ${fm.sessionCount || 0} · 工具 ${fm.toolCalls || 0} · 报错 ${fm.errors || 0}</div>
+                  </div>
+                  <button type="button" id="aiw-followup-chat" class="gb-btn gb-btn-primary">${icon("message", 13)}<span>就这份复盘继续追问</span></button>
+                </div>
+                <div class="gb-aiw-md">${renderAiWorkMarkdownHtml(state, doc)}</div>
+                <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:700;font-size:12.5px;">把改进点落成可执行承诺（7 天后自动提醒验证）</div>
+                  ${
+                    actionCandidates.length
+                      ? actionCandidates
+                          .map(
+                            (act) => `<div class="gb-aiw-action-item">
+                              <span style="font-size:12.5px;color:var(--fg-1);line-height:1.45;flex:1 1 200px;">${escapeHtml(act)}</span>
+                              <button type="button" class="gb-mini-btn" data-aiw-commit="${escapeHtml(act)}" style="color:var(--accent);flex-shrink:0;">${icon("check", 12)}<span>转为复盘承诺</span></button>
+                            </div>`
+                          )
+                          .join("")
+                      : `<div style="font-size:12px;color:var(--fg-3);">未提取到具体改进条款，可点右上角「就这份复盘继续追问」继续细化。</div>`
+                  }
+                </div>`
+              : `<div style="padding:28px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">
+                  <div style="font-size:14px;font-weight:700;">${escapeHtml(activeDate)} 尚未生成 AI 协作复盘</div>
+                  <div style="font-size:12.5px;color:var(--fg-2);max-width:460px;line-height:1.6;">
+                    ${
+                      (metrics.sessionCount || 0) > 0
+                        ? `当日已检测到 ${metrics.sessionCount} 个活跃会话（${metrics.toolCalls || 0} 次工具调用 / ${metrics.errors || 0} 次报错），可直接点击上方「生成当天复盘」。`
+                        : "请先点击「同步本机日志」扫描本机 Antigravity / Codex / Claude Code / Cursor 记录，再生成当天复盘。"
+                    }
+                  </div>
+                </div>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderCalendarView(state) {
   const cd = state.calData;
-  if (!cd && state.calError) {
+  const subTab = state.calSubView || "calendar";
+  if (!cd && subTab !== "ai_work" && state.calError) {
     return `<div class="gb-stage-inner">${renderViewFeedback({
       error: state.calError,
       errorTitle: "加载阅历失败",
       retryId: "cal-load-retry",
     })}</div>`;
   }
-  if (!cd) {
+  if (!cd && subTab !== "ai_work") {
     return `<div class="gb-stage-inner">${renderViewFeedback({
       loading: true,
       loadingText: "正在加载阅历…",
@@ -586,13 +861,13 @@ export function renderCalendarView(state) {
     ["board", domainNames.board, DOMAIN_COLORS.board],
   ];
 
-  const cells = buildMonthGrid(cd.yearMonth);
-  const dayItems = cd.days?.[state.selectedCalDate] || [];
-  const dayDiary = cd.diaryMetaByDate?.[state.selectedCalDate] || null;
-  const uStats = cd.unreadStats || { count: 0, daysCount: 0 };
+  const activeYm = cd?.yearMonth || state.calMonth;
+  const cells = cd ? buildMonthGrid(activeYm) : [];
+  const dayItems = cd?.days?.[state.selectedCalDate] || [];
+  const dayDiary = cd?.diaryMetaByDate?.[state.selectedCalDate] || null;
+  const uStats = cd?.unreadStats || { count: 0, daysCount: 0 };
   const digest = state.calDigest;
   const digestErr = state.calDigestError;
-  const subTab = state.calSubView || "calendar";
 
   return `
     <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:18px;">
@@ -601,24 +876,29 @@ export function renderCalendarView(state) {
           <button type="button" id="btn-mobile-sb-open" class="gb-icon-btn gb-mobile-menu-btn" title="打开侧边栏" aria-label="打开侧边栏">${icon("panelOpen", 16)}</button>
           <div style="min-width:0;">
             <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("calendar", 20)}<span>阅历</span></h1>
-            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">按天查看日记、简报、复盘和待办记录</div>
+            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">按天查看日记、简报、复盘和 AI 协作沉淀</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <div class="gb-seg">
+          <div class="gb-seg" style="flex-wrap:wrap;">
             <button type="button" class="gb-seg-btn ${subTab === "calendar" ? "active" : ""}" data-cal-sub="calendar">${icon("calendar", 13)}<span>按天翻看</span></button>
             <button type="button" class="gb-seg-btn ${subTab === "insights" ? "active" : ""}" data-cal-sub="insights">${icon("barChart", 13)}<span>月度总结</span></button>
             <button type="button" class="gb-seg-btn ${subTab === "year" ? "active" : ""}" data-cal-sub="year">${icon("sparkles", 13)}<span>年度总览</span></button>
             <button type="button" class="gb-seg-btn ${subTab === "compare" ? "active" : ""}" data-cal-sub="compare">${icon("compass", 13)}<span>双月对比</span></button>
+            <button type="button" class="gb-seg-btn ${subTab === "ai_work" ? "active" : ""}" data-cal-sub="ai_work">${icon("brain", 13)}<span>AI 协作复盘</span></button>
           </div>
-          <select id="cal-month-sel" class="gb-input" style="width:120px;max-width:100%;padding:5px 8px;" aria-label="选择月份">
-            ${(cd.availableMonths || [cd.yearMonth]).map((ym) => `<option value="${escapeHtml(ym)}" ${ym === cd.yearMonth ? "selected" : ""}>${escapeHtml(ym)}</option>`).join("")}
-          </select>
+          ${
+            subTab === "ai_work"
+              ? ""
+              : `<select id="cal-month-sel" class="gb-input" style="width:120px;max-width:100%;padding:5px 8px;" aria-label="选择月份">
+                  ${(cd?.availableMonths || [activeYm]).map((ym) => `<option value="${escapeHtml(ym)}" ${ym === activeYm ? "selected" : ""}>${escapeHtml(ym)}</option>`).join("")}
+                </select>`
+          }
           ${subTab === "calendar" ? (uStats.count > 0 ? `<button type="button" id="cal-mark-read" class="gb-btn">${icon("check", 13)}<span>标为已读 (${uStats.count})</span></button>` : `<span class="gb-badge-sm">${icon("check", 12)}<span>全都看过了</span></span>`) : ""}
         </div>
       </div>
 
-      ${subTab === "insights" ? renderInsightsPanel(state) : subTab === "year" ? renderYearPanel(state) : subTab === "compare" ? renderComparePanel(state) : `
+      ${subTab === "ai_work" ? renderAiWorkPanel(state) : subTab === "insights" ? renderInsightsPanel(state) : subTab === "year" ? renderYearPanel(state) : subTab === "compare" ? renderComparePanel(state) : `
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -822,9 +1102,149 @@ export function bindCalendarView(ctx) {
       const nextSub = b.dataset.calSub;
       state.calSubView = nextSub;
       renderMain();
-      if (nextSub === "year") void loadCalendarYearData(ctx);
-      else if (nextSub === "compare") void loadCalendarCompareData(ctx);
-      else if (nextSub === "insights") void loadCalendarDigests(ctx);
+      if (nextSub === "ai_work") {
+        void loadAiWorkReviewData(ctx);
+      } else {
+        if (!state.calData) void loadCalendarData(ctx);
+        if (nextSub === "year") void loadCalendarYearData(ctx);
+        else if (nextSub === "compare") void loadCalendarCompareData(ctx);
+        else if (nextSub === "insights") void loadCalendarDigests(ctx);
+      }
+    })
+  );
+
+  // AI 协作复盘交互绑定
+  const mdBox = host.querySelector(".gb-aiw-md");
+  if (mdBox) {
+    bindRemoteImageButtons(mdBox, {
+      loadedUrls: (state.loadedRemoteImages ||= new Set()),
+    });
+  }
+  host.querySelector("#aiw-load-retry")?.addEventListener("click", () => void loadAiWorkReviewData(ctx));
+  host.querySelector("#aiw-date-input")?.addEventListener("change", (e) => {
+    const picked = String(e.target.value || "").trim();
+    if (picked) {
+      state.aiWorkActiveDate = picked;
+      void loadAiWorkReviewData({ ...ctx, date: picked });
+    }
+  });
+  host.querySelectorAll("[data-aiw-pick-date]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const picked = b.dataset.aiwPickDate;
+      if (picked) {
+        state.aiWorkActiveDate = picked;
+        void loadAiWorkReviewData({ ...ctx, date: picked });
+      }
+    })
+  );
+  host.querySelector("#aiw-sync-snap")?.addEventListener("click", async () => {
+    const targetDate = host.querySelector("#aiw-date-input")?.value || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
+    state.aiWorkSyncing = true;
+    renderMain();
+    try {
+      const res = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_sync_snapshot", date: targetDate, force: true },
+        { actionLabel: "采集本机 AI 协作日志", showToast }
+      );
+      if (!res.ok) return;
+      if (res.data?.status) state.aiWorkStatus = res.data.status;
+      showToast(res.data?.empty ? "✓ 采集完成（当前设备该日暂无活跃日志）" : "✅ 本机 AI 协作日志快照已更新");
+      await loadAiWorkReviewData({ ...ctx, date: targetDate });
+    } finally {
+      state.aiWorkSyncing = false;
+      renderMain();
+    }
+  });
+  const triggerAiWorkGenerate = async () => {
+    const targetDate = host.querySelector("#aiw-date-input")?.value || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
+    const modelId = host.querySelector("#aiw-model-sel")?.value || state.studio?.aiWorkReview?.modelId || "claude-opus-5-5-high";
+    state.aiWorkGenerating = true;
+    state.aiWorkError = "";
+    renderMain();
+    try {
+      const res = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_generate", date: targetDate, modelId },
+        { actionLabel: "生成 AI 协作复盘", showToast }
+      );
+      if (!res.ok || res.data?.degraded) {
+        state.aiWorkError = res.error || res.data?.error || "生成 AI 协作复盘失败";
+        return;
+      }
+      if (res.data?.empty) {
+        state.aiWorkError = "";
+        showToast(res.data.message || "该日期暂无可用 AI 协作日志");
+        await loadAiWorkReviewData({ ...ctx, date: targetDate });
+        return;
+      }
+      if (res.data?.review) {
+        state.aiWorkActiveDoc = res.data.review;
+        state.aiWorkActiveDate = targetDate;
+      }
+      await refreshBootstrap?.();
+      await loadAiWorkReviewData({ ...ctx, date: targetDate });
+      showToast(`✨ ${targetDate} AI 协作复盘已生成！`);
+    } finally {
+      state.aiWorkGenerating = false;
+      renderMain();
+    }
+  };
+  host.querySelector("#aiw-generate")?.addEventListener("click", triggerAiWorkGenerate);
+  host.querySelector("#aiw-merge-regen")?.addEventListener("click", triggerAiWorkGenerate);
+  host.querySelector("#aiw-push-feishu")?.addEventListener("click", async () => {
+    const targetDate = state.aiWorkActiveDoc?.date || state.aiWorkActiveDate;
+    const res = await callTool(
+      app,
+      "app_insights",
+      { action: "ai_work_push_feishu", date: targetDate },
+      { actionLabel: "推送飞书复盘摘要", showToast }
+    );
+    if (!res.ok) return;
+    showToast("📤 已将精简复盘摘要推送到飞书！");
+  });
+  host.querySelectorAll("[data-aiw-trend-days]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const days = Number(b.dataset.aiwTrendDays || 30);
+      state.aiWorkTrendDays = days;
+      const res = await callTool(app, "app_insights", { action: "ai_work_trend", days }, { silent: true });
+      if (res.ok && res.data?.trend) {
+        state.aiWorkTrend = res.data.trend;
+      }
+      renderMain();
+    })
+  );
+  host.querySelector("#aiw-followup-chat")?.addEventListener("click", () => {
+    if (state.aiWorkActiveDoc) {
+      void startFollowupChatForAiWorkReview({ state, selectThread, showToast }, state.aiWorkActiveDoc);
+    }
+  });
+  host.querySelectorAll("[data-aiw-commit]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const title = String(b.dataset.aiwCommit || "").trim();
+      const doc = state.aiWorkActiveDoc;
+      const docDate = doc?.date || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
+      const tags = ["AI协作复盘", ...(doc?.frontmatter?.problemTags || []).slice(0, 3)];
+      if (!title) return;
+      const res = await callTool(
+        app,
+        "app_insights",
+        {
+          action: "decision_create",
+          kind: "commitment",
+          title,
+          confidencePct: 80,
+          reviewAt: addCalendarDays(docDate, 7),
+          rationale: `源自 ${docDate} 每日 AI 协作复盘改进建议`,
+          tags,
+        },
+        { actionLabel: "转为复盘承诺", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap?.();
+      showToast("✅ 已转为「个人承诺」并设定 7 天后提醒验证");
     })
   );
 

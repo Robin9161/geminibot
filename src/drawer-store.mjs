@@ -148,7 +148,7 @@ export async function readDrawerDoc(relPath) {
   const fp = await safeResolveReal(normRel);
   const text = await fs.readFile(fp, "utf-8");
   const lowerRel = normRel.toLowerCase();
-  if (lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/")) {
+  if (lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/") || lowerRel.startsWith("reviews/ai-work/")) {
     const { hasFrontmatter, body } = parseDiaryFrontmatter(text);
     const cleanBody = hasFrontmatter ? body.trimStart() : text;
     return { relPath: normRel, absPath: fp, text: cleanBody, parsedDiary: null, readOnly: true };
@@ -167,12 +167,14 @@ export async function readDrawerDoc(relPath) {
 export async function saveDrawerDoc(relPath, content) {
   const normRel = validateDrawerRelPath(relPath, { forSave: true });
   const lowerRel = normRel.toLowerCase();
-  if (normRel === DIARY_COMPILATION_REL || lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/")) {
+  if (normRel === DIARY_COMPILATION_REL || lowerRel.startsWith("digests/") || lowerRel.startsWith("reviews/decisions/") || lowerRel.startsWith("reviews/ai-work/")) {
     const err = new Error(
       normRel === DIARY_COMPILATION_REL
         ? "日记总汇编为自动汇总的只读视图，禁止直接覆盖保存"
         : lowerRel.startsWith("reviews/decisions/")
         ? "复盘账本原件由决策复盘台账维护，禁止直接覆盖保存，请通过复盘台账更新状态"
+        : lowerRel.startsWith("reviews/ai-work/")
+        ? "系统生成的每日 AI 协作复盘为只读档案，禁止直接覆盖保存"
         : "系统生成的周期摘要为只读文件，禁止直接覆盖保存"
     );
     err.code = "READ_ONLY";
@@ -1746,7 +1748,7 @@ export async function searchWorkspaceDocs(
   if (!raw) return [];
   try {
     await syncWorkspaceIndex({ workspaceDir });
-    const defaultKinds = ["diary", "brief", "digest", "archive", "decision", "topic"];
+    const defaultKinds = ["diary", "brief", "digest", "archive", "decision", "ai_work_review", "topic"];
     const allowedKinds = Array.isArray(kinds) && kinds.length
       ? kinds.filter((k) => k && k !== "kb")
       : defaultKinds;
@@ -1847,7 +1849,7 @@ export async function searchReferenceSnippets(query = "", { workspaceDir = getWo
     await syncWorkspaceIndex({ workspaceDir });
     const out = await searchAll({
       query: raw,
-      kinds: ["artifact", "diary", "brief", "digest", "decision", "topic", "archive"],
+      kinds: ["artifact", "diary", "brief", "digest", "decision", "ai_work_review", "topic", "archive"],
       limit: 12,
       excludePrivate: true,
       workspaceDir,

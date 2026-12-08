@@ -1,6 +1,6 @@
 {
   "name": "geminibot-studio",
-  "version": "6.1.1",
+  "version": "6.2.0",
   "description": "Local-first multi-role AI companion inside Antigravity using your built-in quota: reflective journaling, SQLite FTS5 long-term memory, decision calibration, Feishu remote bot, and NAS backup.",
   "private": false,
   "type": "module",

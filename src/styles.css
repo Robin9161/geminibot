@@ -1675,6 +1675,92 @@ html, body {
   border: 1px solid var(--bd);
 }
 
+/* Phase 11: 每日 AI 协作复盘 */
+.gb-aiw-split {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.gb-aiw-device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+  font-size: 11.5px;
+  color: var(--fg-1);
+}
+
+.gb-aiw-stale-banner {
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gb-aiw-action-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+}
+
+.gb-aiw-md {
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--fg-0);
+  word-break: break-word;
+}
+.gb-aiw-md h1,
+.gb-aiw-md h2,
+.gb-aiw-md h3 {
+  margin: 14px 0 8px;
+  line-height: 1.4;
+  color: var(--fg-0);
+}
+.gb-aiw-md h1 { font-size: 17px; }
+.gb-aiw-md h2 { font-size: 15px; border-bottom: 1px solid var(--bd); padding-bottom: 5px; }
+.gb-aiw-md h3 { font-size: 13.8px; color: var(--accent); }
+.gb-aiw-md p { margin: 6px 0; }
+.gb-aiw-md ul,
+.gb-aiw-md ol { margin: 6px 0 10px 20px; padding: 0; }
+.gb-aiw-md li { margin-bottom: 5px; }
+.gb-aiw-md blockquote {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg-1);
+  color: var(--fg-1);
+  border-radius: 0 8px 8px 0;
+}
+.gb-aiw-md code {
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+}
+
+@container gb-main (max-width: 720px) {
+  .gb-aiw-split {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 640px) {
   .gb-onb-steps {
     grid-template-columns: repeat(2, minmax(0, 1fr));

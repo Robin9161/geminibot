@@ -4,6 +4,22 @@
 
 ---
 
+## [6.2.0] - 2026-12-08
+
+### 每日 AI 协作复盘（Multi-Tool + Multi-Device Map-Reduce）
+- **多工具本机日志采集与跨工具去重（`src/lib/ai-work-collectors.mjs`）**：
+  - 统一采集本机 **Antigravity**（过滤无真人输入的纯子代理会话）、**GeminiBot**（跳过 `private: true` 私密对话）、**Codex CLI**（同时兼容 `response_item` 与 `event_msg` 并剥离 `# AGENTS` / `<environment_context>` 系统包裹及 5 秒重复去重）、**Claude Code**（过滤 `isMeta` / 纯 `tool_result`）以及 **Cursor**（通过只读 `node:sqlite` 安全读取 `state.vscdb`，缺失或锁冲突时优雅降级）。
+  - 采集阶段自动脱敏 API Key / Bearer Token / JWT / 私钥 / 连接口令，并基于语义指纹检出跨不同 AI 工具发送的重复提问，防止重复计工并产出诊断证据。
+- **Map-Reduce 跨设备聚合与高推理旁观者复盘（`src/ai-work-review-store.mjs`）**：
+  - **Map 阶段**：后台桌面端（`server-src.mjs`）与飞书常驻守护进程（`feishu-daemon-src.mjs`）每 15 分钟检查本机协作变化，内容哈希未变零写盘，变化时写入设备独占快照 `state/ai-work-snapshots/<YYYY-MM-DD>--<deviceId>.json`（随绿联 NAS 双向同步无冲突，默认保留 90 天自动清理）。
+  - **Reduce 阶段**：聚合当天全设备快照与 GeminiBot 对话，使用高推理模型（默认 `claude-opus-5-5-high`）生成口语化、加重底层拆解的四段式复盘（`一、干了什么 / 二、做的好的部分 / 三、存在的问题（存在的问题 · 证据 · 第一性原理拆解 · 正确思路） / 四、总结`），落盘为只读档案 `reviews/ai-work/<YYYY-MM-DD>.md`，自动写入 SQLite FTS5 全文索引并纳入 `digest-store` 多级摘要。
+  - 支持 `detectStaleDeviceSnapshots` 新设备晚到同步漂移提醒与一键合并重生成，每晚默认 `22:30` 全集群幂等触发并向飞书推送精简复盘摘要卡片。
+- **前端闭环与 CI 邮件降噪（UI & Workflow）**：
+  - 「今日」新增复盘入口卡，「阅历」新增 **「AI 协作复盘」** 子视图（支持任意日期补生成、近 7/30 天演化趋势与高频卡点标签、一键「就这份复盘继续追问」带入反思师、以及一键「转为复盘承诺」进入 7 天承诺账本追踪），「DIY → 定时任务 / 隐私」支持全量启停、数据源勾选、触发时间与模型配置。
+  - `.github/workflows/ci.yml` 收窄 `push` 触发范围至 `main` 与 `v*` 标签并启用 `concurrency` 防重复告警邮件。
+
+---
+
 ## [6.1.1] - 2026-12-06
 
 ### 双向同步幂等与本地备份保护修复（Sync & Storage Fix）

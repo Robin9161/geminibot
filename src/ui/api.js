@@ -72,6 +72,7 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   state.pendingAtlasCount = d.pendingAtlasCount || 0;
   if (Array.isArray(d.onThisDay)) state.onThisDay = d.onThisDay;
   if (d.decisionSummary !== undefined) state.decisionSummary = d.decisionSummary;
+  if (d.aiWorkSummary !== undefined) state.aiWorkSummary = d.aiWorkSummary;
   if (d.feishuStatus) state.feishuStatus = d.feishuStatus;
   if (d.daemonStatus) state.daemonStatus = d.daemonStatus;
   if (d.nasInfo) state.nasEnv = d.nasInfo;

@@ -514,6 +514,13 @@ export const TOOL_SCHEMAS = {
         "decision_create",
         "decision_review",
         "words_vs_actions",
+        "ai_work_status",
+        "ai_work_sync_snapshot",
+        "ai_work_list",
+        "ai_work_read",
+        "ai_work_generate",
+        "ai_work_trend",
+        "ai_work_push_feishu",
       ]),
       yearMonth: z.string().nullish(),
       year: z.string().nullish(),
@@ -538,6 +545,14 @@ export const TOOL_SCHEMAS = {
       reviewedAt: z.string().nullish(),
       tags: z.array(z.string()).nullish(),
       months: z.number().int().min(1).max(12).nullish(),
+      force: z.boolean().nullish(),
+      pushFeishu: z.boolean().nullish(),
+      modelId: z.string().nullish(),
+      days: z.number().int().min(1).max(90).nullish(),
+      skipLocalExport: z.boolean().nullish(),
+      dateFrom: z.string().nullish(),
+      dateTo: z.string().nullish(),
+      limit: z.number().int().min(1).max(180).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {

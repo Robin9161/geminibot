@@ -206,6 +206,57 @@ export async function startReflectReviewForDecision({ state, selectThread, showT
 }
 
 /**
+ * 基于某天 AI 协作复盘一键跳转反思师发起深度追问（预填追问草稿并挂载复盘正文引用）。
+ */
+export async function startFollowupChatForAiWorkReview({ state, selectThread, showToast: notify = showToast }, review) {
+  if (!state || !review) return false;
+  const targetBot = findBotByRole(state.bots, "reflect", { fallbackFirst: true });
+  if (!targetBot) {
+    notify?.("⚠️ 当前没有可用的对话伙伴，请先新建或唤醒角色后再追问");
+    return false;
+  }
+
+  const fm = review.frontmatter || review;
+  const dateStr = review.date || fm.date || "";
+  const problems = Array.isArray(fm.problemTitles) ? fm.problemTitles.filter(Boolean).slice(0, 3) : [];
+  const actions = Array.isArray(fm.actionItems) ? fm.actionItems.filter(Boolean).slice(0, 3) : [];
+
+  const draftLines = [
+    `请结合 ${dateStr} 的《每日 AI 协作复盘》，站在第一性原理帮我继续往下拆解一个具体卡点，给到我明天可直接落地的防踩坑动作：`,
+  ];
+  if (fm.oneLineSummary) draftLines.push(`- 当日一句话总结：${fm.oneLineSummary}`);
+  if (problems.length) draftLines.push(`- 重点问题：${problems.join("；")}`);
+  if (actions.length) draftLines.push(`- 拟改进动作：${actions.join("；")}`);
+  draftLines.push(`我最想先深挖的问题是：`);
+  const draftText = draftLines.join("\n");
+
+  state.drafts ||= {};
+  state.drafts[targetBot.id] = draftText;
+  saveThreadDraft(targetBot.id, draftText);
+
+  state.pendingRefs ||= {};
+  const existingRefs = Array.isArray(state.pendingRefs[targetBot.id]) ? state.pendingRefs[targetBot.id] : [];
+  state.pendingRefs[targetBot.id] = existingRefs.filter((x) => x && x.kind !== "AI复盘");
+  if (review.relPath) {
+    state.pendingRefs[targetBot.id].push({
+      id: review.relPath,
+      kind: "AI复盘",
+      label: `${dateStr} AI 协作复盘`,
+      date: dateStr,
+      relPath: review.relPath,
+      snippet: fm.oneLineSummary || problems[0] || `${dateStr} AI 协作复盘`,
+      fullText: String(review.body || draftText).slice(0, 1800),
+    });
+  }
+
+  if (typeof selectThread === "function") {
+    await selectThread(targetBot.id, false, true);
+  }
+  notify?.(`🧭 已将 ${dateStr} AI 协作复盘上下文带入「${targetBot.name}」草稿`);
+  return true;
+}
+
+/**
  * 判断会话实体是否主关联看板/选题抽屉（兼容能力标识与群聊成员能力）。
  */
 export function isTopicEntity(ent, state) {

@@ -1,7 +1,7 @@
 {
   "name": "geminibot",
   "displayName": "GeminiBot",
-  "version": "6.1.1",
+  "version": "6.2.0",
   "description": "基于 Antigravity 内置额度的本地优先多角色 AI 伙伴与长期自我认知工作台：日记双栏归档、决策校准复盘、FTS5 长期记忆、飞书配对联动与 NAS 安全备份。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

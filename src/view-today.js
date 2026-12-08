@@ -16,6 +16,60 @@ import { escapeHtml } from "./ui/markdown.js";
 
 const DEC_KIND_LABELS = { decision: "重要决策", prediction: "概率预测", commitment: "个人承诺" };
 
+function renderTodayAiWorkCard(state) {
+  const s = state.aiWorkSummary || null;
+  const m = s?.metrics || {};
+  const devs = Array.isArray(s?.devices) ? s.devices : [];
+  const todayDate = s?.date || getLocalNow(Date.now(), getFrontendTz(state)).date;
+  const rev = s?.todayReview || null;
+  const latestRev = s?.latestReview || null;
+  const stale = Boolean(s?.hasNewerDeviceSnapshots);
+  const busy = Boolean(state.aiWorkGenerating);
+
+  return `
+    <div id="today-ai-work-card" class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("brain", 15)}<span>每日 AI 协作复盘</span></span>
+          <span class="gb-badge-sm">${escapeHtml(todayDate)}</span>
+          <span class="gb-badge-sm" style="color:var(--accent);">会话 ${m.sessionCount || 0} · 工具 ${m.toolCalls || 0} · 报错 ${m.errors || 0}</span>
+          ${devs.length ? `<span class="gb-badge-sm" style="color:#10B981;">${devs.length} 台设备</span>` : ""}
+          ${stale ? `<span class="gb-badge-sm" style="color:#F59E0B;">⚠️ 有新设备日志待合并</span>` : ""}
+        </div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          ${
+            stale
+              ? `<button type="button" id="today-aiw-merge" class="gb-btn" ${busy ? "disabled" : ""} style="border-color:rgba(245,158,11,0.55);color:#F59E0B;">${icon("refresh", 13)}<span>${busy ? "合并中…" : "合并重生成"}</span></button>`
+              : !rev
+              ? `<button type="button" id="today-aiw-gen" class="gb-btn gb-btn-primary" ${busy ? "disabled" : ""}>${icon("sparkles", 13)}<span>${busy ? "复盘生成中…" : "一键生成今日复盘"}</span></button>`
+              : ""
+          }
+          <button type="button" id="today-aiw-open" class="gb-btn ${rev && !stale ? "gb-btn-primary" : ""}">
+            ${icon("compass", 13)}<span>${rev ? "查看完整复盘" : "进入 AI 复盘"}</span>${icon("arrowRight", 13)}
+          </button>
+        </div>
+      </div>
+
+      ${
+        rev
+          ? `<div style="padding:10px 12px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:6px;">
+              <div style="font-size:13px;font-weight:600;line-height:1.55;color:var(--fg-0);">${escapeHtml(rev.oneLineSummary || "今日复盘已归档，点击右侧查看四段式详细拆解。")}</div>
+              ${
+                Array.isArray(rev.problemTitles) && rev.problemTitles.length
+                  ? `<div style="font-size:11.5px;color:var(--fg-2);line-height:1.5;">主要卡点：${rev.problemTitles.slice(0, 3).map((t) => escapeHtml(t)).join(" · ")}</div>`
+                  : ""
+              }
+            </div>`
+          : `<div style="padding:10px 12px;border-radius:10px;background:var(--bg-1);border:1px dashed var(--bd);font-size:12px;color:var(--fg-2);line-height:1.55;">
+              自动汇集 Antigravity、GeminiBot、Codex、Claude Code 与 Cursor 日志，以旁观者第一性原理拆解协作卡点与改进动作（默认每晚 22:30 自动复盘）。${
+                latestRev ? `<span style="color:var(--fg-3);"> 最近一次：${escapeHtml(latestRev.date)}</span>` : ""
+              }
+            </div>`
+      }
+    </div>
+  `;
+}
+
 function renderTodayDecisionTracker(state) {
   const summary = state.decisionsOverview?.decisionSummary || state.decisionSummary || null;
   const dueItems = Array.isArray(summary?.dueItems) ? summary.dueItems : [];
@@ -424,6 +478,8 @@ export function renderTodayView(state) {
         }
       </div>
 
+      ${cardsCfg.aiWorkReview !== false ? renderTodayAiWorkCard(state) : ""}
+
       ${renderTodayDecisionTracker(state)}
 
       <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
@@ -532,6 +588,54 @@ export function bindTodayView(ctx) {
   });
   host.querySelector("#today-go-cal")?.addEventListener("click", () => setView("calendar"));
   host.querySelector("#today-catchup-btn")?.addEventListener("click", () => setView("calendar"));
+
+  const openAiWorkView = () => {
+    const todayDate = state.aiWorkSummary?.date || getLocalNow(Date.now(), getFrontendTz(state)).date;
+    state.calSubView = "ai_work";
+    if (!state.aiWorkActiveDate) {
+      state.aiWorkActiveDate = state.aiWorkSummary?.todayReview?.date || state.aiWorkSummary?.latestReview?.date || todayDate;
+    }
+    setView("calendar");
+  };
+  const runTodayAiWorkGen = async (btnEl) => {
+    const targetDate = state.aiWorkSummary?.date || getLocalNow(Date.now(), getFrontendTz(state)).date;
+    state.aiWorkGenerating = true;
+    if (btnEl) btnEl.disabled = true;
+    renderMain?.();
+    try {
+      const res = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_generate", date: targetDate },
+        { actionLabel: "生成今日 AI 协作复盘", showToast }
+      );
+      if (!res.ok || res.data?.degraded) return;
+      if (res.data?.status) state.aiWorkSummary = res.data.status;
+      if (res.data?.empty) {
+        showToast(res.data.message || "今日暂无可用 AI 协作日志");
+        return;
+      }
+      if (res.data?.review) {
+        state.aiWorkActiveDoc = res.data.review;
+        state.aiWorkActiveDate = res.data.date || targetDate;
+      }
+      await refreshBootstrap?.();
+      showToast(`✨ ${targetDate} 每日 AI 协作复盘已生成`, {
+        actionLabel: "查看复盘",
+        onAction: () => {
+          state.calSubView = "ai_work";
+          state.aiWorkActiveDate = res.data?.date || targetDate;
+          setView("calendar");
+        },
+      });
+    } finally {
+      state.aiWorkGenerating = false;
+      renderMain?.();
+    }
+  };
+  host.querySelector("#today-aiw-open")?.addEventListener("click", openAiWorkView);
+  host.querySelector("#today-aiw-gen")?.addEventListener("click", (e) => void runTodayAiWorkGen(e.currentTarget));
+  host.querySelector("#today-aiw-merge")?.addEventListener("click", (e) => void runTodayAiWorkGen(e.currentTarget));
   host.querySelector("#today-new-bot")?.addEventListener("click", () => ctx.openNewBotModal?.());
 
   const capIn = host.querySelector("#today-cap-in");
