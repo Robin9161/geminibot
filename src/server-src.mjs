@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,7 +183,13 @@ import {
 installProcessErrorHandlers("server");
 const log = createLogger("server");
 
-const APP_HTML_PATH = process.env.GEMINIBOT_APP_HTML || path.join(__dirname, "app.html");
+const SERVER_MODULE_DIR =
+  typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+const APP_HTML_PATH =
+  process.env.GEMINIBOT_APP_HTML ||
+  (fsSync.existsSync(path.join(SERVER_MODULE_DIR, "app.html"))
+    ? path.join(SERVER_MODULE_DIR, "app.html")
+    : path.resolve(SERVER_MODULE_DIR, "..", "bin", "app.html"));
 
 const storeMgr = createStoreManager({
   defaultFeishuConfig: DEFAULT_FEISHU_CONFIG,
@@ -863,6 +870,13 @@ let decisionReminderBusy = false;
 let lastAiWorkSnapshotExportMs = 0;
 let lastAiWorkPruneDate = "";
 let aiWorkNightlyBusy = false;
+
+setTimeout(() => {
+  if (storeMgr.isRecoveryMode()) return;
+  if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") return;
+  if (store.studio?.aiWorkReview?.enabled === false) return;
+  void computeAiWorkTierCard({ days: 7, store }).catch(() => {});
+}, 1_200).unref();
 
 setTimeout(async () => {
   if (storeMgr.isRecoveryMode()) return;
@@ -1565,9 +1579,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return ok({ ok: true, ...exported });
     }
     if (action === "import_card") {
-      const decoded = decodeRoleCard(args.cardToken, {
-        defaultModelId: store.studio?.defaultModel || "gemini-4-neon-medium",
-      });
+      let decoded;
+      try {
+        decoded = decodeRoleCard(args.cardToken, {
+          defaultModelId: store.studio?.defaultModel || "gemini-4-neon-medium",
+        });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "INVALID_ROLE_CARD", message: err.message },
+          isError: true,
+        };
+      }
       const adopted = adoptRoleCardIntoStore(store, decoded, {
         sectionId: String(args.sectionId || data.sectionId || ""),
       });
@@ -2022,9 +2045,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   if (name === "app_calendar") {
     const { action, yearMonth, year, monthA, monthB, domain, date, ids, items, rangeLabel, level, period, relPath } = args;
     if (["mark_read", "digest_generate"].includes(action)) assertWritableMode();
-    if (action === "month") return ok(await getCalendarMonthData({ yearMonth, domain }));
-    if (action === "year") return ok({ ok: true, ...(await getCalendarYearData({ year, domain })) });
+    if (action === "month" || action === "year") {
+      try {
+        if (action === "month") return ok(await getCalendarMonthData({ yearMonth, domain }));
+        return ok({ ok: true, ...(await getCalendarYearData({ year, domain })) });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "INVALID_CALENDAR_PARAM", message: err.message },
+          isError: true,
+        };
+      }
+    }
     if (action === "compare") {
+      const ymRe = /^\d{4}-(0[1-9]|1[0-2])$/;
+      if ((monthA && !ymRe.test(String(monthA).trim())) || (monthB && !ymRe.test(String(monthB).trim()))) {
+        const msg = "对比月份参数需为 YYYY-MM 格式";
+        return {
+          content: [{ type: "text", text: msg }],
+          structuredContent: { ok: false, error: "INVALID_CALENDAR_PARAM", message: msg },
+          isError: true,
+        };
+      }
       return ok({ ok: true, comparison: await compareMonthsInsights({ monthA, monthB, store }) });
     }
     if (action === "on_this_day") {
@@ -2534,9 +2576,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
     }
     if (action === "year") {
-      return ok({ ok: true, yearData: await getCalendarYearData({ year, domain }) });
+      try {
+        return ok({ ok: true, yearData: await getCalendarYearData({ year, domain }) });
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err.message }],
+          structuredContent: { ok: false, error: "INVALID_CALENDAR_PARAM", message: err.message },
+          isError: true,
+        };
+      }
     }
     if (action === "compare") {
+      const ymRe = /^\d{4}-(0[1-9]|1[0-2])$/;
+      if ((monthA && !ymRe.test(String(monthA).trim())) || (monthB && !ymRe.test(String(monthB).trim()))) {
+        const msg = "对比月份参数需为 YYYY-MM 格式";
+        return {
+          content: [{ type: "text", text: msg }],
+          structuredContent: { ok: false, error: "INVALID_CALENDAR_PARAM", message: msg },
+          isError: true,
+        };
+      }
       return ok({ ok: true, comparison: await compareMonthsInsights({ monthA, monthB, store }) });
     }
     if (action === "on_this_day") {

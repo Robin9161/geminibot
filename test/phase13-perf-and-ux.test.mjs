@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { describe, it } from "node:test";
 import { JSDOM } from "jsdom";
 
-import { listMdFiles } from "../src/drawer-store.mjs";
+import { getCalendarMonthData, getCalendarYearData, listMdFiles } from "../src/drawer-store.mjs";
+import { extractFirstJsonObject, synthesizePersonaFromWish } from "../src/lib/ai-playability.mjs";
 import {
   clearAiWorkCollectorCache,
   collectLocalDeviceAiWork,
   collectLocalDeviceAiWorkRange,
 } from "../src/lib/ai-work-collectors.mjs";
+import { createRoutineScheduler } from "../src/lib/routine-scheduler.mjs";
 import { isValidTimezone } from "../src/lib/time.mjs";
-import { getCmdEntries } from "../src/modals.js";
+import { bindModalDOM, getCmdEntries, renderModal } from "../src/modals.js";
 import { renderMessagesDOM } from "../src/ui/chat.js";
 import { renderInputDOM, sendText } from "../src/ui/composer.js";
 import { bindGlobalShortcuts } from "../src/ui/shell.js";
@@ -359,5 +362,186 @@ describe("Phase 13 — 百倍性能提速与大厂级零等待交互回归测试
     assert.match(css, /\.gb-hover-bar::after/, "悬浮栏需包含隐形桥接区防止移入时断触");
     assert.match(css, /\.gb-modal-head[\s\S]*?flex-wrap:\s*wrap;/, "弹窗顶栏需支持窄屏自动换行");
     assert.equal(/100vh/i.test(css), false, "严禁出现 100vh");
+  });
+
+  it("5. 真机 QA 六大隐患回归：同步布尔回调兼容、平衡 JSON 提取、双击防重、日历入参校验与未打包 ESM 启动", async () => {
+    const ws = await createTmpWorkspace({ prefix: "gb-p13-qa-" });
+    try {
+      // (A) createRoutineScheduler 传入同步布尔 canExecuteAutoRoutineFn / 同步 persistStore 时严禁抛 .catch is not a function
+      const bot = {
+        id: "bot-rt-1",
+        name: "主动学习导师",
+        drawerKind: "diary",
+        routine: { enabled: true, time: "08:00", kind: "diary_checkin", prompt: "追问今日学习进度", lastRunDate: "" },
+      };
+      const fakeStore = { studio: { timezone: "Asia/Shanghai" }, bots: [bot] };
+      let dmRuns = 0;
+      const schedBlocked = createRoutineScheduler({
+        getStore: () => fakeStore,
+        getThreads: () => ({}),
+        persistStore: () => {},
+        persistThread: () => {},
+        activeJobs: new Map(),
+        getViewingThreadId: () => null,
+        getWorkspaceDirFn: () => ws.dir,
+        canExecuteAutoRoutineFn: () => false, // 同步返回 false
+        runBotDmTurnFn: async () => {
+          dmRuns += 1;
+          return { text: "ok" };
+        },
+      });
+      const resBlocked = await schedBlocked.triggerRoutine(bot, { auto: true });
+      assert.equal(resBlocked.ok, false);
+      assert.equal(resBlocked.reason, "NOT_CLUSTER_HOST");
+      assert.equal(dmRuns, 0);
+
+      const schedAllowed = createRoutineScheduler({
+        getStore: () => fakeStore,
+        getThreads: () => ({}),
+        persistStore: () => {}, // 同步无返回值
+        persistThread: () => {},
+        activeJobs: new Map(),
+        getViewingThreadId: () => null,
+        getWorkspaceDirFn: () => ws.dir,
+        canExecuteAutoRoutineFn: () => true, // 同步返回 true
+        claimClusterRunFn: () => ({ claimed: true }), // 同步返回对象
+        completeClusterRunFn: () => {}, // 同步无返回值
+        runBotDmTurnFn: async () => {
+          dmRuns += 1;
+          return { text: "已完成追问" };
+        },
+      });
+      const resAllowed = await schedAllowed.triggerRoutine(bot, { auto: true });
+      assert.equal(resAllowed.ok, true);
+      assert.equal(dmRuns, 1);
+
+      // (B) 平衡大括号 JSON 提取：即使模型回复前后包含 {变量}、Markdown 说明与尾部其它 JSON 块，也必须精准解析
+      const noisyLlmOutput =
+        "好的（注：支持 {placeholder} 占位），为你生成如下设定：\n\n```json\n" +
+        JSON.stringify({
+          name: "毒舌总监",
+          avatarId: "reflect",
+          speciesLabel: "冷面黑猫",
+          color: "#6366F1",
+          tagline: "专挑方案{漏洞}",
+          systemPrompt: "你是毒舌评审总监。",
+        }) +
+        "\n```\n\n附加元数据：<ai-work-meta>{\"oneLineSummary\":\"尾部其它JSON\"}</ai-work-meta>";
+
+      const extracted = extractFirstJsonObject(noisyLlmOutput);
+      assert.equal(extracted?.name, "毒舌总监");
+      assert.equal(extracted?.tagline, "专挑方案{漏洞}");
+
+      const synth = await synthesizePersonaFromWish({
+        wish: "说话毒舌但一针见血的方案评审总监",
+        runAgyStreamFn: async () => ({ response: noisyLlmOutput }),
+        cwd: ws.dir,
+      });
+      assert.equal(synth.fallback, false, "不得因尾部其它大括号退化到 fallback");
+      assert.equal(synth.draft.name, "毒舌总监");
+
+      // (C) 弹窗「领养并创建」快速同步双击防重：同一保存周期内只能发出 1 次 create 请求
+      await withDom(async () => {
+        const uiState = createInitialState();
+        uiState.modal = { kind: "bot", botId: null };
+        let createCallCount = 0;
+        let resolveCreate;
+        const app = {
+          callServerTool: ({ name, arguments: a }) => {
+            if (name === "app_manage_bot" && a.action === "create") {
+              createCallCount += 1;
+              return new Promise((r) => {
+                resolveCreate = r;
+              });
+            }
+            return Promise.resolve({ structuredContent: { ok: true } });
+          },
+        };
+        const renderModalHost = () => {
+          const host = document.getElementById("gb-modal-host");
+          host.innerHTML = renderModal(uiState);
+          bindModalDOM({
+            app,
+            state: uiState,
+            renderModalHost,
+            renderAll: () => {},
+            refreshBootstrap: async () => ({ ok: true }),
+            selectThread: async () => {},
+            setView: () => {},
+            showToast: () => {},
+          });
+        };
+        renderModalHost();
+        const nameIn = document.getElementById("m-bot-name");
+        nameIn.value = "防重测试搭子";
+        const saveBtn = document.getElementById("btn-b-save");
+        saveBtn.click();
+        saveBtn.click();
+        saveBtn.click();
+        assert.equal(createCallCount, 1, "连续快速点击保存按钮只允许触发 1 次创建请求");
+        resolveCreate({ structuredContent: { ok: true, bot: { id: "b-new", name: "防重测试搭子" } } });
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      // (D) 日历非法年月 / 年份参数严格校验
+      await assert.rejects(
+        () => getCalendarMonthData({ yearMonth: "invalid-ym" }),
+        /非法年月格式/
+      );
+      await assert.rejects(
+        () => getCalendarYearData({ year: "20x6", workspaceDir: ws.dir }),
+        /非法年份格式/
+      );
+
+      // (E) 未打包 ESM 直接启动 src/server-src.mjs（不传 GEMINIBOT_APP_HTML）不应抛 __dirname ReferenceError
+      const srv = spawn(process.execPath, [path.join(ROOT_DIR, "src/server-src.mjs")], {
+        env: {
+          ...process.env,
+          GEMINIBOT_WORKSPACE: ws.dir,
+          GEMINIBOT_DISABLE_HOST_LOG_SCAN: "1",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      try {
+        const initReply = await new Promise((resolve, reject) => {
+          let outBuf = "";
+          let errBuf = "";
+          const timer = setTimeout(() => reject(new Error(`server-src init timeout: ${errBuf}`)), 8000);
+          srv.stderr.on("data", (d) => {
+            errBuf += d.toString("utf8");
+          });
+          srv.stdout.on("data", (d) => {
+            outBuf += d.toString("utf8");
+            for (const line of outBuf.split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              try {
+                const msg = JSON.parse(line);
+                if (msg.id === 1) {
+                  clearTimeout(timer);
+                  resolve(msg);
+                }
+              } catch {}
+            }
+          });
+          srv.on("exit", (code) => {
+            clearTimeout(timer);
+            reject(new Error(`server-src exited early (${code}): ${errBuf}`));
+          });
+          srv.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "p13", version: "1.0" } },
+            }) + "\n"
+          );
+        });
+        assert.ok(initReply?.result?.serverInfo?.name, "未打包 src/server-src.mjs 应能正常完成 MCP 握手");
+      } finally {
+        srv.kill("SIGTERM");
+      }
+    } finally {
+      await ws.cleanup();
+    }
   });
 });

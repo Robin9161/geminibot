@@ -205,6 +205,41 @@ function putParsedFileCache(key, entry) {
   parsedFileBucketsCache.set(key, entry);
 }
 
+function forEachBufferLine(buf, cb) {
+  const len = buf.length;
+  let start = len >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
+  while (start < len) {
+    let end = buf.indexOf(0x0a, start);
+    if (end === -1) end = len;
+    let lineEnd = end;
+    if (lineEnd > start && buf[lineEnd - 1] === 0x0d) lineEnd -= 1;
+    if (lineEnd > start) {
+      cb(buf.subarray(start, lineEnd));
+    }
+    start = end + 1;
+  }
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const n = items.length;
+  if (!n) return [];
+  const results = new Array(n);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(concurrency, n) }, async () => {
+    while (cursor < n) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+const AGY_MARKER_USER = Buffer.from('"USER_INPUT"');
+const AGY_MARKER_PLANNER = Buffer.from('"PLANNER_RESPONSE"');
+const AGY_MARKER_ERR1 = Buffer.from('"status":"ERROR"');
+const AGY_MARKER_ERR2 = Buffer.from('"status": "ERROR"');
+
 function forEachLine(raw, cb) {
   const len = raw.length;
   let start = 0;
@@ -340,9 +375,9 @@ async function parseAntigravityFileBuckets(logPath, sessionName, st, timezone) {
     return hit.byDate;
   }
 
-  const raw = await fs.readFile(logPath, "utf-8").catch(() => "");
+  const buf = await fs.readFile(logPath).catch(() => null);
   const byDate = new Map();
-  if (!raw.trim()) {
+  if (!buf || buf.length === 0) {
     putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
     return byDate;
   }
@@ -368,19 +403,18 @@ async function parseAntigravityFileBuckets(logPath, sessionName, st, timezone) {
     return b;
   };
 
-  forEachLine(raw, (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
+  forEachBufferLine(buf, (lineBuf) => {
     if (
-      !trimmed.includes('"USER_INPUT"') &&
-      !trimmed.includes('"PLANNER_RESPONSE"') &&
-      !trimmed.includes('"ERROR"')
+      !lineBuf.includes(AGY_MARKER_USER) &&
+      !lineBuf.includes(AGY_MARKER_PLANNER) &&
+      !lineBuf.includes(AGY_MARKER_ERR1) &&
+      !lineBuf.includes(AGY_MARKER_ERR2)
     ) {
       return;
     }
     let entry;
     try {
-      entry = JSON.parse(trimmed);
+      entry = JSON.parse(lineBuf.toString("utf8"));
     } catch {
       return;
     }
@@ -492,9 +526,11 @@ async function collectAntigravityByDates({
     }
   }
 
-  for (const { sessionName, logPath, st } of agyLogs) {
-    if (minMtimeMs > 0 && st.mtimeMs < minMtimeMs) continue;
-    const byDate = await parseAntigravityFileBuckets(logPath, sessionName, st, timezone);
+  const eligibleLogs = agyLogs.filter(({ st }) => !(minMtimeMs > 0 && st.mtimeMs < minMtimeMs));
+  const parsedMaps = await mapWithConcurrency(eligibleLogs, 8, ({ sessionName, logPath, st }) =>
+    parseAntigravityFileBuckets(logPath, sessionName, st, timezone)
+  );
+  for (const byDate of parsedMaps) {
     for (const d of dates) {
       const s = byDate.get(d);
       if (s) out.get(d).push(cloneCachedSession(s));
@@ -696,8 +732,10 @@ async function collectCodexByDates({
     useHostCache: !rootDir && !envRoot,
   });
 
-  for (const { filePath, st } of files) {
-    const byDate = await parseCodexFileBuckets(filePath, st, timezone);
+  const parsedMaps = await mapWithConcurrency(files, 8, ({ filePath, st }) =>
+    parseCodexFileBuckets(filePath, st, timezone)
+  );
+  for (const byDate of parsedMaps) {
     for (const d of dates) {
       const s = byDate.get(d);
       if (s) out.get(d).push(cloneCachedSession(s));
@@ -892,8 +930,10 @@ async function collectClaudeCodeByDates({
     useHostCache: !rootDir && !envRoot,
   });
 
-  for (const { filePath, st } of files) {
-    const byDate = await parseClaudeCodeFileBuckets(filePath, st, timezone);
+  const parsedMaps = await mapWithConcurrency(files, 8, ({ filePath, st }) =>
+    parseClaudeCodeFileBuckets(filePath, st, timezone)
+  );
+  for (const byDate of parsedMaps) {
     for (const d of dates) {
       const s = byDate.get(d);
       if (s) out.get(d).push(cloneCachedSession(s));

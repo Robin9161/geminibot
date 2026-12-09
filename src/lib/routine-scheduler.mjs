@@ -8,6 +8,15 @@ import { isPidAlive } from "./writer-lease.mjs";
 export const MAX_ROUTINE_AUTO_FAILURES = 3;
 export const DEFAULT_ROUTINE_RETRY_MS = 15 * 60_000;
 
+function safeCallAsync(fn, ...args) {
+  if (typeof fn !== "function") return Promise.resolve(undefined);
+  try {
+    return Promise.resolve(fn(...args));
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
 export function getRoutineLockPath(workspaceDir = getWorkspaceDir()) {
   return path.join(workspaceDir, "state", ".routine.lock");
 }
@@ -139,7 +148,7 @@ export function createRoutineScheduler({
       clusterDailyUsage,
     });
     if (budgetSync.changed) {
-      await persistStore?.().catch(() => {});
+      await safeCallAsync(persistStore).catch(() => {});
     }
     if (!budgetSync.check.allowed) {
       return {
@@ -152,7 +161,7 @@ export function createRoutineScheduler({
     }
 
     if (auto && typeof canExecuteAutoRoutineFn === "function") {
-      const allowedHost = await canExecuteAutoRoutineFn(bot, { date }).catch(() => false);
+      const allowedHost = Boolean(await safeCallAsync(canExecuteAutoRoutineFn, bot, { date }).catch(() => false));
       if (!allowedHost) {
         return { ok: false, skipped: true, reason: "NOT_CLUSTER_HOST" };
       }
@@ -218,7 +227,10 @@ export function createRoutineScheduler({
       }
 
       if (auto && typeof claimClusterRunFn === "function") {
-        const clusterClaim = await claimClusterRunFn({ kind: "routine", key: bot.id, date });
+        const clusterClaim = await safeCallAsync(claimClusterRunFn, { kind: "routine", key: bot.id, date }).catch(() => ({
+          claimed: false,
+          reason: "CLAIM_ERROR",
+        }));
         if (!clusterClaim?.claimed) {
           await withFileLock(lockPath, async () => {
             const lockDoc = await readJsonStrict(lockPath, { fallback: () => ({ runs: {} }) }).catch(() => ({ runs: {} }));
@@ -266,7 +278,7 @@ export function createRoutineScheduler({
               });
               if (pushRes?.ok === true && speaker.routine) {
                 speaker.routine.lastBriefPushedDate = date;
-                await persistStore?.().catch(() => {});
+                await safeCallAsync(persistStore).catch(() => {});
               }
             }
           },
@@ -280,7 +292,7 @@ export function createRoutineScheduler({
 
       const endMs = nowFn();
       if (auto && typeof completeClusterRunFn === "function") {
-        await completeClusterRunFn({
+        await safeCallAsync(completeClusterRunFn, {
           kind: "routine",
           key: bot.id,
           date,
@@ -321,7 +333,7 @@ export function createRoutineScheduler({
           bot.routine.failedToday = false;
           bot.routine.lastError = "";
           routineRetryAfter.delete(bot.id);
-          await persistStore?.().catch(() => {});
+          await safeCallAsync(persistStore).catch(() => {});
         } else if (auto) {
           if (bot.routine.failDate !== date) {
             bot.routine.failCountToday = 0;
@@ -336,10 +348,10 @@ export function createRoutineScheduler({
           } else {
             routineRetryAfter.set(bot.id, endMs + retryDelayMs);
           }
-          await persistStore?.().catch(() => {});
+          await safeCallAsync(persistStore).catch(() => {});
         } else {
           bot.routine.lastError = runErrMsg;
-          await persistStore?.().catch(() => {});
+          await safeCallAsync(persistStore).catch(() => {});
         }
       }
 
@@ -371,7 +383,7 @@ export function createRoutineScheduler({
       clusterDailyUsage: cachedClusterDailyUsage,
     });
     if (budgetSync.changed) {
-      persistStore?.().catch(() => {});
+      safeCallAsync(persistStore).catch(() => {});
     }
     if (!budgetSync.check.allowed) {
       return [];

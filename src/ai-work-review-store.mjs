@@ -1292,7 +1292,7 @@ export async function checkAndRunNightlyAiWorkReview({
       { lastAutoRunDate: date, lastAutoStatus: "done_existing", lastAutoError: "" },
       cfg
     );
-    await persistStoreFn?.().catch(() => {});
+    await Promise.resolve(persistStoreFn?.()).catch(() => {});
     return { ok: true, skipped: true, reason: "REVIEW_ALREADY_EXISTS", relPath: reviewRel };
   }
 
@@ -1307,7 +1307,10 @@ export async function checkAndRunNightlyAiWorkReview({
 
     const clusterClaim =
       typeof claimClusterRunFn === "function"
-        ? await claimClusterRunFn({ kind: "ai_work_review", key: "nightly", date })
+        ? await Promise.resolve(claimClusterRunFn({ kind: "ai_work_review", key: "nightly", date })).catch(() => ({
+            claimed: false,
+            reason: "CLAIM_ERROR",
+          }))
         : { claimed: true };
     if (!clusterClaim?.claimed) {
       if (clusterClaim?.reason === "ALREADY_DONE") {
@@ -1317,7 +1320,7 @@ export async function checkAndRunNightlyAiWorkReview({
           { lastAutoRunDate: date, lastAutoStatus: "done_cluster", lastAutoError: "" },
           cfg
         );
-        await persistStoreFn?.().catch(() => {});
+        await Promise.resolve(persistStoreFn?.()).catch(() => {});
       }
       return { ok: true, skipped: true, reason: clusterClaim?.reason || "CLUSTER_CLAIMED" };
     }
@@ -1336,25 +1339,25 @@ export async function checkAndRunNightlyAiWorkReview({
 
       if (genRes?.empty) {
         await atomicWriteJson(lockAbs, { date, status: "empty", updatedAt: Date.now() });
-        await completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "done" });
+        await Promise.resolve(completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "done" })).catch(() => {});
         store.studio ||= {};
         store.studio.aiWorkReview = normalizeAiWorkReviewConfig(
           { lastAutoRunDate: date, lastAutoStatus: "empty", lastAutoError: "" },
           cfg
         );
-        await persistStoreFn?.().catch(() => {});
+        await Promise.resolve(persistStoreFn?.()).catch(() => {});
         return { ok: true, skipped: true, empty: true, date };
       }
 
       if (!genRes?.ok) {
         const errMsg = genRes?.error || genRes?.reason || "NIGHTLY_FAILED";
-        await completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "failed", error: errMsg });
+        await Promise.resolve(completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "failed", error: errMsg })).catch(() => {});
         store.studio ||= {};
         store.studio.aiWorkReview = normalizeAiWorkReviewConfig(
           { lastAutoStatus: "failed", lastAutoError: errMsg },
           cfg
         );
-        await persistStoreFn?.().catch(() => {});
+        await Promise.resolve(persistStoreFn?.()).catch(() => {});
         return genRes;
       }
 
@@ -1369,13 +1372,13 @@ export async function checkAndRunNightlyAiWorkReview({
       }
 
       await atomicWriteJson(lockAbs, { date, status: "done", updatedAt: Date.now(), relPath: genRes.relPath });
-      await completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "done" });
+      await Promise.resolve(completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "done" })).catch(() => {});
       store.studio ||= {};
       store.studio.aiWorkReview = normalizeAiWorkReviewConfig(
         { lastAutoRunDate: date, lastAutoStatus: "done", lastAutoError: "" },
         cfg
       );
-      await persistStoreFn?.().catch(() => {});
+      await Promise.resolve(persistStoreFn?.()).catch(() => {});
 
       return {
         ok: true,
@@ -1387,13 +1390,13 @@ export async function checkAndRunNightlyAiWorkReview({
       };
     } catch (err) {
       const msg = err?.message || "NIGHTLY_EXCEPTION";
-      await completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "failed", error: msg }).catch(() => {});
+      await Promise.resolve(completeClusterRunFn?.({ kind: "ai_work_review", key: "nightly", date, status: "failed", error: msg })).catch(() => {});
       store.studio ||= {};
       store.studio.aiWorkReview = normalizeAiWorkReviewConfig(
         { lastAutoStatus: "failed", lastAutoError: msg },
         cfg
       );
-      await persistStoreFn?.().catch(() => {});
+      await Promise.resolve(persistStoreFn?.()).catch(() => {});
       return { ok: false, degraded: true, date, error: msg };
     }
   });

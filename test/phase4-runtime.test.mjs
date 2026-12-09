@@ -598,7 +598,7 @@ describe("Phase 4 · 运行时与跨平台改造", () => {
           FAKE_AGY_DELAY_MS: "25000",
         }),
         cwd: ws.dir,
-        timeoutMs: 220,
+        timeoutMs: 650,
       });
       assert.equal(partialRes.partial, true);
       assert.equal(partialRes.timedOut, true);
@@ -642,7 +642,7 @@ describe("Phase 4 · 运行时与跨平台改造", () => {
           botId: "bot-partial",
           userText: "你好",
           userMsgId: "u-1",
-          timeoutMs: 220,
+          timeoutMs: 650,
         });
         assert.equal(okRun, true);
         const savedBotMsg = threads["bot-partial"].at(-1);

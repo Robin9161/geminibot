@@ -30,7 +30,7 @@ if (!testFiles.length) {
 const relFiles = testFiles.map((f) => path.relative(ROOT_DIR, f));
 console.log(`🧪 运行测试文件 (${relFiles.length} 个): ${relFiles.join(", ")}`);
 
-const res = spawnSync(process.execPath, ["--test", ...testFiles], {
+const res = spawnSync(process.execPath, ["--test", "--test-concurrency=4", ...testFiles], {
   cwd: ROOT_DIR,
   stdio: "inherit",
 });

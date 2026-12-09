@@ -1372,11 +1372,19 @@ export async function appendTimelineEntry(entry, { workspaceDir = getWorkspaceDi
 }
 
 export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
+  const rawYm = yearMonth !== undefined && yearMonth !== null ? String(yearMonth).trim() : "";
+  if (rawYm && !/^\d{4}-(0[1-9]|1[0-2])$/.test(rawYm)) {
+    throw new Error(`非法年月格式（需为 YYYY-MM）：${rawYm}`);
+  }
   const [all, diaries] = await Promise.all([loadTimeline(), listMdFiles("diaries/entries", true)]);
-  const ym = yearMonth || getLocalNow().yearMonth;
-  const monthsSet = new Set(all.map((x) => String(x.date || "").slice(0, 7)).filter(Boolean));
+  const ym = rawYm || getLocalNow().yearMonth;
+  const monthsSet = new Set(
+    all
+      .map((x) => String(x.date || "").slice(0, 7))
+      .filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m))
+  );
   for (const d of diaries) {
-    if (d.date && /^\d{4}-\d{2}/.test(d.date)) monthsSet.add(d.date.slice(0, 7));
+    if (d.date && /^\d{4}-(0[1-9]|1[0-2])/.test(d.date)) monthsSet.add(d.date.slice(0, 7));
   }
   monthsSet.add(ym);
   const availableMonths = [...monthsSet].sort((a, b) => b.localeCompare(a));
@@ -1426,13 +1434,15 @@ export async function getCalendarMonthData({ yearMonth, domain = "all" } = {}) {
 }
 
 export async function getCalendarYearData({ year, domain = "all", workspaceDir = getWorkspaceDir() } = {}) {
+  const rawYear = year !== undefined && year !== null ? String(year).trim() : "";
+  if (rawYear && !/^\d{4}$/.test(rawYear)) {
+    throw new Error(`非法年份格式（需为 YYYY）：${rawYear}`);
+  }
   const [all, diaries] = await Promise.all([
     loadTimeline({ workspaceDir }),
     listMdFiles("diaries/entries", true, { workspaceDir }),
   ]);
-  const targetYear = /^\d{4}$/.test(String(year || "").trim())
-    ? String(year).trim()
-    : getLocalNow().year;
+  const targetYear = rawYear || getLocalNow().year;
 
   const yearsSet = new Set([targetYear]);
   for (const it of all) {

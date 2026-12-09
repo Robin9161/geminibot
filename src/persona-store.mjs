@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { listDecisionRecords } from "./decision-store.mjs";
 import { parseDigestFrontmatter } from "./digest-store.mjs";
+import { extractFirstJsonObject } from "./lib/ai-playability.mjs";
 import { listAuthorizedKbDocs, searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { recordModelUsage, resolveBackgroundModel, syncBudgetPauseState } from "./lib/quota.mjs";
@@ -559,15 +560,14 @@ ${digestCtx}
       });
     }
     const rawResp = String(res?.response || "").trim();
-    const cleanedResp = rawResp.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-    const match = cleanedResp.match(/\{[\s\S]*\}/);
-    if (!match) {
+    const parsed =
+      extractFirstJsonObject(rawResp, (o) => Array.isArray(o.changes)) ||
+      extractFirstJsonObject(rawResp);
+    if (!parsed) {
       failureReason = "模型未返回有效的 JSON 画像建议";
+    } else if (!Array.isArray(parsed.changes)) {
+      failureReason = "模型返回的 JSON 缺少 changes 数组";
     } else {
-      const parsed = JSON.parse(match[0]);
-      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.changes)) {
-        failureReason = "模型返回的 JSON 缺少 changes 数组";
-      } else {
         const verifiedChanges = await Promise.all(
           parsed.changes.map(async (c, idx) => {
             const rawEvs = Array.isArray(c.evidence) ? c.evidence : [];
@@ -588,7 +588,6 @@ ${digestCtx}
           summary: parsed.summary || "",
           changes: verifiedChanges,
         };
-      }
     }
   } catch (err) {
     failureReason = err?.message || "整理画像建议失败";

@@ -34,6 +34,64 @@ function sanitizeColor(c, fallback = "#E87D3E") {
   return HEX_COLOR_RE.test(s) ? s : fallback;
 }
 
+/**
+ * 从可能带有前后自然语言说明、代码块围栏或尾部附加标签的 LLM 回复中，
+ * 安全提取第一个括号平衡且合法的 JSON 对象（避免贪婪正则跨越多个大括号导致解析退化）。
+ */
+export function extractFirstJsonObject(rawText, predicate = null) {
+  const text = String(rawText ?? "").trim();
+  if (!text) return null;
+
+  const scanBalanced = (src) => {
+    const n = src.length;
+    for (let start = src.indexOf("{"); start !== -1 && start < n; start = src.indexOf("{", start + 1)) {
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      for (let i = start; i < n; i++) {
+        const ch = src[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            try {
+              const parsed = JSON.parse(src.slice(start, i + 1));
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                if (typeof predicate !== "function" || predicate(parsed)) {
+                  return parsed;
+                }
+              }
+            } catch {
+              // 该大括号块不是合法 JSON（如自然语言中的 {变量}），继续向后扫描
+            }
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  for (const fenceMatch of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const found = scanBalanced(fenceMatch[1] || "");
+    if (found) return found;
+  }
+  return scanBalanced(text);
+}
+
 function detectPoolSetFromModels(modelCounts = {}) {
   const pools = new Set();
   for (const m of Object.keys(modelCounts || {})) {
@@ -638,11 +696,12 @@ export async function synthesizePersonaFromWish({
     const modelId = store?.studio?.modelRouting?.backgroundModel || "gemini-4-neon-medium";
     const res = await runAgyStreamFn({ prompt, modelId, cwd, timeoutMs: 60_000 });
     const raw = String(res?.response || "").trim();
-    const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-    const match = cleaned.match(/\{[\s\S]*\}/);
-    if (!match) return { ok: true, draft: fallbackDraft, fallback: true };
-    const parsed = JSON.parse(match[0]);
-    if (!parsed || typeof parsed !== "object") return { ok: true, draft: fallbackDraft, fallback: true };
+    const parsed =
+      extractFirstJsonObject(
+        raw,
+        (o) => typeof o.name === "string" || typeof o.systemPrompt === "string"
+      ) || extractFirstJsonObject(raw);
+    if (!parsed) return { ok: true, draft: fallbackDraft, fallback: true };
 
     const avatarId = VALID_AVATAR_IDS.has(parsed.avatarId) ? parsed.avatarId : fallbackDraft.avatarId;
     const draft = {

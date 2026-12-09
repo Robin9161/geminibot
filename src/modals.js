@@ -711,7 +711,7 @@ export function renderModal(state) {
           </div>
           <div style="display:flex;gap:6px;">
             <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
-            <button type="button" id="btn-b-save" class="gb-btn gb-btn-primary">${isEdit ? "保存设定" : "领养并创建"}</button>
+            <button type="button" id="btn-b-save" class="gb-btn gb-btn-primary" ${state.modal.saving || state.modal.generatingPersona || state.modal.importingCard ? "disabled" : ""}>${state.modal.saving ? "保存中…" : isEdit ? "保存设定" : "领养并创建"}</button>
           </div>
         </div>
       </div>
@@ -792,7 +792,7 @@ export function renderModal(state) {
           <div>${isEdit ? `<button type="button" id="btn-g-del" class="gb-btn gb-btn-danger">${icon("trash", 13)}<span>解散群聊</span></button>` : ""}</div>
           <div style="display:flex;gap:6px;">
             <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
-            <button type="button" id="btn-g-save" class="gb-btn gb-btn-primary">${isEdit ? "保存" : "创建群聊"}</button>
+            <button type="button" id="btn-g-save" class="gb-btn gb-btn-primary" ${state.modal.saving || state.modal.creatingArena ? "disabled" : ""}>${state.modal.saving ? "保存中…" : isEdit ? "保存" : "创建群聊"}</button>
           </div>
         </div>
       </div>
@@ -844,7 +844,7 @@ export function renderModal(state) {
           <span></span>
           <div style="display:flex;gap:6px;">
             <button type="button" id="btn-m-cancel" class="gb-btn">取消</button>
-            <button type="button" id="btn-sec-save" class="gb-btn gb-btn-primary">创建板块</button>
+            <button type="button" id="btn-sec-save" class="gb-btn gb-btn-primary" ${state.modal.saving ? "disabled" : ""}>${state.modal.saving ? "创建中…" : "创建板块"}</button>
           </div>
         </div>
       </div>
@@ -1497,10 +1497,13 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       showToast("⏰ 已触发立即执行例行任务！");
     });
 
-    host.querySelector("#btn-b-save")?.addEventListener("click", async () => {
+    host.querySelector("#btn-b-save")?.addEventListener("click", async (ev) => {
+      if (state.modal?.saving || state.modal?.generatingPersona || state.modal?.importingCard) return;
       syncDraft();
       const d = state.modal.draft;
       if (!d.name.trim()) return showToast("请输入职能名称");
+      state.modal.saving = true;
+      if (ev.currentTarget) ev.currentTarget.disabled = true;
       const isEdit = Boolean(state.modal.botId);
       const orig = (state.bots || []).find((x) => x.id === state.modal.botId);
       const quickCapsules = d.capsulesText
@@ -1522,18 +1525,25 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         quickCapsules,
         routine,
       };
-      const res = await callTool(
-        app,
-        "app_manage_bot",
-        { action: isEdit ? "update" : "create", ...(isEdit ? { botId: state.modal.botId } : {}), data: payload },
-        { actionLabel: "保存角色设定", showToast }
-      );
-      if (!res.ok) return;
-      closeModal();
-      await refreshBootstrap();
-      renderAll();
-      if (!isEdit && res.data?.bot?.id) await selectThread(res.data.bot.id, false, true);
-      showToast(isEdit ? "档案设定已保存" : `已领养「${d.name}」`);
+      try {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          { action: isEdit ? "update" : "create", ...(isEdit ? { botId: state.modal.botId } : {}), data: payload },
+          { actionLabel: "保存角色设定", showToast }
+        );
+        if (!res.ok) return;
+        closeModal();
+        await refreshBootstrap();
+        renderAll();
+        if (!isEdit && res.data?.bot?.id) await selectThread(res.data.bot.id, false, true);
+        showToast(isEdit ? "档案设定已保存" : `已领养「${d.name}」`);
+      } finally {
+        if (state.modal && state.modal.kind === "bot") {
+          state.modal.saving = false;
+          renderModalHost();
+        }
+      }
     });
 
     for (const [id, act, msg] of [
@@ -1604,10 +1614,13 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       });
     });
 
-    host.querySelector("#btn-g-save")?.addEventListener("click", async () => {
+    host.querySelector("#btn-g-save")?.addEventListener("click", async (ev) => {
+      if (state.modal?.saving || state.modal?.creatingArena) return;
       const memberIds = [...host.querySelectorAll(".m-g-mem:checked")].map((x) => x.value);
       const name = host.querySelector("#m-g-name")?.value.trim() || "";
       if (!name || !memberIds.length) return showToast("请填写群名并至少勾选1名成员");
+      state.modal.saving = true;
+      if (ev.currentTarget) ev.currentTarget.disabled = true;
       const data = {
         name,
         mode: host.querySelector("#m-g-mode")?.value || "discuss",
@@ -1615,18 +1628,25 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         memberIds,
       };
       const isEdit = Boolean(state.modal.groupId);
-      const res = await callTool(
-        app,
-        "app_manage_group",
-        { action: isEdit ? "update" : "create", ...(isEdit ? { groupId: state.modal.groupId } : {}), data },
-        { actionLabel: "保存群聊", showToast }
-      );
-      if (!res.ok) return;
-      closeModal();
-      await refreshBootstrap();
-      renderAll();
-      if (!isEdit && res.data?.group?.id) await selectThread(res.data.group.id, true, true);
-      showToast("群聊已保存");
+      try {
+        const res = await callTool(
+          app,
+          "app_manage_group",
+          { action: isEdit ? "update" : "create", ...(isEdit ? { groupId: state.modal.groupId } : {}), data },
+          { actionLabel: "保存群聊", showToast }
+        );
+        if (!res.ok) return;
+        closeModal();
+        await refreshBootstrap();
+        renderAll();
+        if (!isEdit && res.data?.group?.id) await selectThread(res.data.group.id, true, true);
+        showToast("群聊已保存");
+      } finally {
+        if (state.modal && state.modal.kind === "group") {
+          state.modal.saving = false;
+          renderModalHost();
+        }
+      }
     });
 
     host.querySelector("#btn-g-del")?.addEventListener("click", () => {
@@ -1652,35 +1672,55 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   if (state.modal.kind === "forward") {
     host.querySelectorAll("[data-fwd-target]").forEach((b) => {
       b.addEventListener("click", async () => {
+        if (state.modal?.forwarding) return;
+        state.modal.forwarding = true;
+        b.disabled = true;
         const note = host.querySelector("#m-fwd-note")?.value.trim();
         const tid = b.dataset.fwdTarget;
         const isG = b.dataset.isg === "1";
         const full = note ? `${note}\n\n---\n转发内容：\n${state.modal.text}` : state.modal.text;
-        const res = await callTool(
-          app,
-          "app_msg_action",
-          { action: "forward", targetId: tid, targetIsGroup: isG, text: full },
-          { actionLabel: "转发消息", showToast }
-        );
-        if (!res.ok) return;
-        closeModal();
-        await selectThread(tid, isG, true);
-        showToast("已转发并开始处理！");
+        try {
+          const res = await callTool(
+            app,
+            "app_msg_action",
+            { action: "forward", targetId: tid, targetIsGroup: isG, text: full },
+            { actionLabel: "转发消息", showToast }
+          );
+          if (!res.ok) return;
+          closeModal();
+          await selectThread(tid, isG, true);
+          showToast("已转发并开始处理！");
+        } finally {
+          if (state.modal && state.modal.kind === "forward") {
+            state.modal.forwarding = false;
+            if (b.isConnected) b.disabled = false;
+          }
+        }
       });
     });
   }
 
   if (state.modal.kind === "section") {
-    host.querySelector("#btn-sec-save")?.addEventListener("click", async () => {
+    host.querySelector("#btn-sec-save")?.addEventListener("click", async (ev) => {
+      if (state.modal?.saving) return;
       const name = host.querySelector("#m-sec-name")?.value.trim();
       const secIcon = host.querySelector("#m-sec-icon")?.value.trim() || "📂";
       if (!name) return showToast("请输入板块名称");
-      const res = await callTool(app, "app_manage_section", { action: "create", data: { name, icon: secIcon } }, { actionLabel: "创建板块", showToast });
-      if (!res.ok) return;
-      closeModal();
-      await refreshBootstrap();
-      renderAll();
-      showToast(`已创建板块「${name}」`);
+      state.modal.saving = true;
+      if (ev.currentTarget) ev.currentTarget.disabled = true;
+      try {
+        const res = await callTool(app, "app_manage_section", { action: "create", data: { name, icon: secIcon } }, { actionLabel: "创建板块", showToast });
+        if (!res.ok) return;
+        closeModal();
+        await refreshBootstrap();
+        renderAll();
+        showToast(`已创建板块「${name}」`);
+      } finally {
+        if (state.modal && state.modal.kind === "section") {
+          state.modal.saving = false;
+          renderModalHost();
+        }
+      }
     });
   }
 
