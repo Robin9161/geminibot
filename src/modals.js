@@ -1,5 +1,6 @@
 import { AVATAR_GALLERY, renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
+import { ARENA_GROUP_PRESETS, buildRadarSvgMarkup, TIER_RADAR_AXES } from "./lib/arena-presets.mjs";
 import { detectModelPool } from "./lib/quota-core.mjs";
 import { callTool } from "./ui/api.js";
 import {
@@ -10,6 +11,7 @@ import {
   openConfirmDialog,
 } from "./ui/common.js";
 import { escapeHtml, sanitizeHexColor } from "./ui/markdown.js";
+import { setThreadDraft } from "./ui/state.js";
 
 const MODEL_POOL_LABELS = { gemini: "Gemini", claude: "Claude", gpt: "GPT", other: "Custom" };
 
@@ -43,10 +45,242 @@ function compressUploadToJpeg(file) {
   });
 }
 
+export async function openTierCardModal({ app, state, renderModalHost, showToast, days = 7 } = {}) {
+  const safeDays = days === 30 ? 30 : 7;
+  const cached = state.aiWorkTierCard && state.aiWorkTierCard.days === safeDays ? state.aiWorkTierCard : null;
+  state.modal = {
+    kind: "tier_card",
+    days: safeDays,
+    loading: true,
+    error: "",
+    card: cached,
+  };
+  renderModalHost?.();
+  const res = await callTool(
+    app,
+    "app_insights",
+    { action: "ai_work_tier_card", days: safeDays },
+    { silent: true }
+  );
+  if (!state.modal || state.modal.kind !== "tier_card" || state.modal.days !== safeDays) return;
+  state.modal.loading = false;
+  if (!res.ok || !res.data?.tierCard) {
+    state.modal.error = res.error || "生成 AI 协作段位卡失败";
+    showToast?.(`⚠️ ${state.modal.error}`);
+  } else {
+    state.aiWorkTierCard = res.data.tierCard;
+    state.modal.card = res.data.tierCard;
+  }
+  renderModalHost?.();
+}
+
+function drawRoundRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function wrapCanvasLines(ctx, text, maxWidth, maxLines = 3) {
+  const chars = [...String(text || "")];
+  const lines = [];
+  let cur = "";
+  for (const ch of chars) {
+    const test = cur + ch;
+    if (ctx.measureText(test).width > maxWidth && cur) {
+      lines.push(cur);
+      cur = ch;
+      if (lines.length >= maxLines) break;
+    } else {
+      cur = test;
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  return lines;
+}
+
+function renderTierCardPosterCanvas(card) {
+  const W = 920;
+  const H = 520;
+  const scale = 2;
+  const c = document.createElement("canvas");
+  c.width = W * scale;
+  c.height = H * scale;
+  const ctx = c.getContext("2d");
+  ctx.scale(scale, scale);
+
+  const accent = sanitizeHexColor(card?.accentColor, "#E87D3E");
+  const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+  bgGrad.addColorStop(0, "#0B1120");
+  bgGrad.addColorStop(0.55, "#131C34");
+  bgGrad.addColorStop(1, "#1A1432");
+  drawRoundRectPath(ctx, 0, 0, W, H, 24);
+  ctx.fillStyle = bgGrad;
+  ctx.fill();
+
+  // 边框高光
+  drawRoundRectPath(ctx, 1.5, 1.5, W - 3, H - 3, 22.5);
+  ctx.strokeStyle = accent;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  const fontSans = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+
+  // 顶部栏
+  ctx.fillStyle = "#94A3B8";
+  ctx.font = `600 13px ${fontSans}`;
+  ctx.fillText(`GEMINI BOT · AI 协作流派与五维段位鉴定卡（近 ${card?.days || 7} 天脱敏实测）`, 38, 44);
+  ctx.textAlign = "right";
+  ctx.fillText(String(card?.generatedDate || ""), W - 38, 44);
+  ctx.textAlign = "left";
+
+  // 玩家与段位徽章
+  drawRoundRectPath(ctx, 38, 66, 170, 34, 17);
+  ctx.fillStyle = "rgba(255,255,255,0.08)";
+  ctx.fill();
+  ctx.fillStyle = accent;
+  ctx.font = `800 14px ${fontSans}`;
+  ctx.fillText(`🏆 ${card?.tierTitle || "A · 稳健推进派"}`, 52, 88);
+
+  ctx.fillStyle = "#E2E8F0";
+  ctx.font = `600 15px ${fontSans}`;
+  ctx.fillText(`玩家：${String(card?.ownerNick || "你").slice(0, 18)}  ·  综合战力 ${card?.overallScore ?? 50} 分`, 222, 88);
+
+  // 流派主标题
+  ctx.fillStyle = "#FFFFFF";
+  ctx.font = `800 32px ${fontSans}`;
+  ctx.fillText(String(card?.archetype || "🎯 一杆进洞架构师"), 38, 144);
+
+  // 战绩四宫格
+  const st = card?.stats || {};
+  const statBoxes = [
+    ["活跃战局", `${st.sessionCount || 0} 场`, `跨 ${st.deviceCount || 1} 台设备`],
+    ["驱动工具", `${st.toolCalls || 0} 次`, `每轮杠杆 ${st.toolsPerTurn || 0}x`],
+    ["报错控制", `${st.errorRatePct ?? 0}%`, `累计报错 ${st.errors || 0} 次`],
+    ["武器矩阵", `${(st.distinctTools || []).length || 1} 款工具`, (st.distinctTools || ["Antigravity"]).slice(0, 2).join(" / ")],
+  ];
+  statBoxes.forEach(([lbl, big, sub], idx) => {
+    const bx = 38 + (idx % 2) * 262;
+    const by = 172 + Math.floor(idx / 2) * 92;
+    drawRoundRectPath(ctx, bx, by, 248, 80, 14);
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.09)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = "#94A3B8";
+    ctx.font = `600 12px ${fontSans}`;
+    ctx.fillText(lbl, bx + 16, by + 24);
+    ctx.fillStyle = "#F8FAFC";
+    ctx.font = `800 22px ${fontSans}`;
+    ctx.fillText(big, bx + 16, by + 51);
+    ctx.fillStyle = accent;
+    ctx.font = `600 11.5px ${fontSans}`;
+    ctx.fillText(String(sub || "").slice(0, 18), bx + 16, by + 69);
+  });
+
+  // 旁观老友毒舌锐评框
+  drawRoundRectPath(ctx, 38, 366, 510, 96, 14);
+  ctx.fillStyle = "rgba(232,125,62,0.10)";
+  ctx.fill();
+  ctx.strokeStyle = accent;
+  ctx.globalAlpha = 0.4;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = accent;
+  ctx.font = `700 12.5px ${fontSans}`;
+  ctx.fillText("💬 旁观者老友锐评（100% 本地脱敏计算，零业务代码外泄）", 54, 390);
+  ctx.fillStyle = "#F1F5F9";
+  ctx.font = `500 14px ${fontSans}`;
+  const roastLines = wrapCanvasLines(ctx, `「${card?.roastLine || ""}」`, 476, 2);
+  roastLines.forEach((ln, i) => {
+    ctx.fillText(ln, 54, 416 + i * 22);
+  });
+
+  // 右侧五维雷达图
+  const rcx = 735;
+  const rcy = 258;
+  const rMax = 112;
+  const axes = TIER_RADAR_AXES;
+  const ptAt = (i, ratio) => {
+    const ang = -Math.PI / 2 + (i * 2 * Math.PI) / axes.length;
+    return [rcx + rMax * ratio * Math.cos(ang), rcy + rMax * ratio * Math.sin(ang)];
+  };
+
+  for (const r of [0.25, 0.5, 0.75, 1]) {
+    ctx.beginPath();
+    axes.forEach((_, i) => {
+      const [px, py] = ptAt(i, r);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  axes.forEach((_, i) => {
+    const [px, py] = ptAt(i, 1);
+    ctx.beginPath();
+    ctx.moveTo(rcx, rcy);
+    ctx.lineTo(px, py);
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.stroke();
+  });
+
+  const vals = axes.map((a) => Math.max(12, Math.min(100, Math.round(Number(card?.radar?.[a.key] ?? 50)))));
+  ctx.beginPath();
+  vals.forEach((v, i) => {
+    const [px, py] = ptAt(i, v / 100);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.closePath();
+  ctx.fillStyle = accent;
+  ctx.globalAlpha = 0.28;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2.6;
+  ctx.stroke();
+
+  vals.forEach((v, i) => {
+    const [px, py] = ptAt(i, v / 100);
+    ctx.beginPath();
+    ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+
+    const [lx, ly] = ptAt(i, 1.26);
+    ctx.font = `600 12.5px ${fontSans}`;
+    ctx.textAlign = Math.abs(lx - rcx) < 12 ? "center" : lx > rcx ? "left" : "right";
+    ctx.fillStyle = "#CBD5E1";
+    ctx.fillText(`${axes[i].label} ${v}`, lx, ly + 4);
+  });
+  ctx.textAlign = "left";
+
+  // 底部水印
+  ctx.fillStyle = "#64748B";
+  ctx.font = `500 12px ${fontSans}`;
+  ctx.fillText("GeminiBot Studio · 装进 Antigravity 侧边栏的多角色协作与 AI 复盘工作台", 38, 494);
+
+  return c;
+}
+
 export function getCmdEntries(state, query = "") {
   const q = String(query || "").trim().toLowerCase();
   return [
     { iconName: "sun", title: "回到「今日」", sub: "随手记 · 我的伙伴 · 最近记录", act: "view:today" },
+    { iconName: "sparkles", title: "生成「AI 协作流派段位卡」", sub: "近 7 天多工具五维雷达 · 毒舌锐评 · 一键复制海报发群", act: "modal:tier_card" },
+    { iconName: "users", title: "开启「红蓝军修罗场 / 接力工坊」", sub: "一键组建3角色方案攻防评审团或周报脱水流水线", act: "modal:group" },
     { iconName: "user", title: "打开「我的画像」", sub: "整理的个人特点 · 手动修改 · 出处核对", act: "view:atlas" },
     { iconName: "calendar", title: "打开「阅历」", sub: "按天翻看 · 跨天总结 · 月度统计", act: "view:calendar" },
     { iconName: "sliders", title: "打开「DIY 设置」", sub: "外观皮肤 · 我的资料 · 连飞书 · NAS 备份", act: "view:diy" },
@@ -184,14 +418,46 @@ export function renderModal(state) {
                 <button type="button" id="m-avatar-upload-btn" class="gb-mini-btn">📤 上传头像图</button>
                 <input type="file" id="m-avatar-file" accept="image/*" style="display:none;" />
                 ${d.avatarDataUrl ? `<button type="button" id="m-avatar-reset" class="gb-mini-btn">恢复默认头像</button>` : ""}
+                ${isEdit ? `<button type="button" id="btn-b-share-card" class="gb-mini-btn" style="color:var(--accent);font-weight:700;">🪪 生成灵魂分享卡</button>` : ""}
               </div>
             </div>
           </div>
 
           ${
+            isEdit && state.modal.exportedRoleCard
+              ? `<div style="padding:11px 13px;border-radius:12px;background:var(--accent-soft);border:1px solid var(--accent);display:flex;flex-direction:column;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-weight:700;font-size:12.5px;color:var(--accent);">🪪 角色灵魂分享卡已生成（已自动剥离私人记忆与本机目录）</span>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button type="button" id="btn-copy-role-snippet" class="gb-mini-btn" style="color:var(--accent);font-weight:700;">📋 复制推荐文案+口令</button>
+                      <button type="button" id="btn-copy-role-token" class="gb-mini-btn">🔑 仅复制口令</button>
+                    </div>
+                  </div>
+                  <input class="gb-input" readonly value="${escapeHtml(state.modal.exportedRoleCard.token || "")}" aria-label="角色分享口令" style="font-family:monospace;font-size:11.5px;padding:6px 8px;" />
+                </div>`
+              : ""
+          }
+
+          ${
             !isEdit
-              ? `<div>
-                  <span class="gb-field-label">从现成模板快速创建（创建后可自由修改）</span>
+              ? `<div class="gb-form-2col" style="gap:10px;">
+                  <div style="padding:10px 12px;border-radius:12px;background:linear-gradient(135deg,var(--accent-soft),var(--bg-1));border:1px solid var(--accent);display:flex;flex-direction:column;gap:7px;">
+                    <span style="font-size:12px;font-weight:700;color:var(--fg-0);">🎲 一句话 AI 抽卡捏搭子（免手写长提示词）</span>
+                    <div style="display:flex;gap:6px;">
+                      <input id="m-ai-wish-in" class="gb-input" style="padding:6px 9px;font-size:12px;flex:1;min-width:0;" value="${escapeHtml(state.modal.wishText || "")}" placeholder="如：说话像罗永浩、专门挑PPT漏洞的总监" />
+                      <button type="button" id="m-ai-wish-btn" class="gb-btn gb-btn-primary" style="padding:0 10px;flex-shrink:0;" ${state.modal.generatingPersona ? "disabled" : ""}>${state.modal.generatingPersona ? "抽卡中…" : "✨ 生成"}</button>
+                    </div>
+                  </div>
+                  <div style="padding:10px 12px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:7px;">
+                    <span style="font-size:12px;font-weight:700;color:var(--fg-0);">📥 粘贴同事分享的 GBROLE1 灵魂口令</span>
+                    <div style="display:flex;gap:6px;">
+                      <input id="m-role-token-in" class="gb-input" style="padding:6px 9px;font-size:12px;flex:1;min-width:0;" value="${escapeHtml(state.modal.importTokenText || "")}" placeholder="粘贴 GBROLE1.xxx 一键增量领养" />
+                      <button type="button" id="m-role-token-btn" class="gb-btn" style="padding:0 10px;flex-shrink:0;color:var(--accent);border-color:var(--accent);" ${state.modal.importingCard ? "disabled" : ""}>${state.modal.importingCard ? "领养中…" : "⚡ 领养"}</button>
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <span class="gb-field-label">或从现成模板快速创建（创建后可自由修改）</span>
                   <div class="gb-preset-grid" style="max-height:175px;overflow-y:auto;">
                     ${(state.presets || [])
                       .map(
@@ -369,23 +635,50 @@ export function renderModal(state) {
       ? (state.groups || []).find((g) => g.id === state.modal.groupId) || {}
       : { name: "", mode: "discuss", description: "", memberIds: [] };
     const sel = new Set(grp.memberIds || []);
+    const arenaList = Array.isArray(state.arenaPresets) && state.arenaPresets.length ? state.arenaPresets : ARENA_GROUP_PRESETS;
     modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
       <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title">
         <div class="gb-modal-head">
-          <span id="gb-modal-title">${isEdit ? `👥 群设置：${escapeHtml(grp.name)}` : "👥 拉群协作"}</span>
+          <span id="gb-modal-title">${isEdit ? `👥 群设置：${escapeHtml(grp.name)}` : "👥 拉群协作 / 开启多人修罗场"}</span>
           <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
         </div>
         <div class="gb-modal-body">
+          ${
+            !isEdit
+              ? `<div style="padding:11px 13px;border-radius:12px;background:linear-gradient(135deg,rgba(239,68,68,0.09),var(--accent-soft));border:1px solid var(--bd);display:flex;flex-direction:column;gap:9px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-weight:800;font-size:12.5px;">🎭 开箱即玩 · 多角色修罗场与接力工坊（自动配齐专职搭子并建群）</span>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:7px;">
+                    ${arenaList
+                      .map(
+                        (ap) => `<div style="padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                          <div style="flex:1 1 220px;min-width:0;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                              <strong style="font-size:13px;">${escapeHtml(ap.name)}</strong>
+                              <span class="gb-badge-sm" style="color:${sanitizeHexColor(ap.color, "#E87D3E")};">${escapeHtml(ap.badge || "")}</span>
+                            </div>
+                            <div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;line-height:1.45;">${escapeHtml(ap.description)}</div>
+                          </div>
+                          <button type="button" class="gb-btn gb-btn-primary" data-arena-preset="${escapeHtml(ap.id)}" ${state.modal.creatingArena ? "disabled" : ""} style="flex-shrink:0;">⚡ 一键开局</button>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
           <div class="gb-form-row">
             <div style="flex:1;min-width:0;">
-              <span class="gb-field-label">群名称</span>
+              <span class="gb-field-label">或手动自定义群名称</span>
               <input id="m-g-name" class="gb-input" value="${escapeHtml(grp.name)}" placeholder="如：核心生产流水线群" />
             </div>
             <div class="gb-col-fixed-sm">
               <span class="gb-field-label">群协作秩序模式</span>
               <select id="m-g-mode" class="gb-input">
-                <option value="discuss" ${grp.mode !== "pipeline" ? "selected" : ""}>💬 自由讨论（挑1-2人精炼答）</option>
+                <option value="discuss" ${grp.mode !== "pipeline" && grp.mode !== "arena" ? "selected" : ""}>💬 自由讨论（挑1-2人精炼答）</option>
                 <option value="pipeline" ${grp.mode === "pipeline" ? "selected" : ""}>⛓️ 流水线接力（可视化分步成稿）</option>
+                <option value="arena" ${grp.mode === "arena" ? "selected" : ""}>🔥 红蓝修罗场（全员轮番攻防终审）</option>
               </select>
             </div>
           </div>
@@ -548,6 +841,88 @@ export function renderModal(state) {
         </div>
       </div>
     </div>`;
+  } else if (state.modal.kind === "tier_card") {
+    const card = state.modal.card || null;
+    const curDays = state.modal.days === 30 ? 30 : 7;
+    const accent = sanitizeHexColor(card?.accentColor, "#E87D3E");
+    const st = card?.stats || {};
+    modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+      <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(680px, 100%);">
+        <div class="gb-modal-head">
+          <span id="gb-modal-title" class="gb-row-inline">${icon("sparkles", 15)}<span>AI 协作流派与五维段位鉴定卡（100% 本地脱敏）</span></span>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button type="button" class="gb-mini-btn ${curDays === 7 ? "active" : ""}" data-tier-days="7" style="${curDays === 7 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 7 天</button>
+            <button type="button" class="gb-mini-btn ${curDays === 30 ? "active" : ""}" data-tier-days="30" style="${curDays === 30 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 30 天</button>
+            <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
+          </div>
+        </div>
+        <div class="gb-modal-body">
+          ${
+            state.modal.loading && !card
+              ? `<div class="gb-state-card" role="status" style="padding:26px;"><div class="gb-shimmer" style="margin:0 auto 10px;"></div><div style="font-size:12.5px;color:var(--fg-2);">正在扫描近 ${curDays} 天多工具实战轨迹并测算五维能力…</div></div>`
+              : state.modal.error && !card
+              ? `<div role="alert" style="padding:12px;border-radius:10px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.4);color:#FCA5A5;font-size:12.5px;">⚠️ ${escapeHtml(state.modal.error)}</div>`
+              : card
+              ? `<div id="gb-tier-card-poster" style="padding:18px 20px;border-radius:16px;background:linear-gradient(135deg,#0B1120 0%,#151E36 60%,#1B1433 100%);border:1.5px solid ${accent};color:#F8FAFC;display:flex;flex-direction:column;gap:14px;box-shadow:0 12px 32px rgba(0,0,0,0.32);">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span style="padding:3px 10px;border-radius:99px;background:rgba(255,255,255,0.1);color:${accent};font-weight:800;font-size:12.5px;">🏆 ${escapeHtml(card.tierTitle)}</span>
+                      <span style="font-size:12.5px;color:#CBD5E1;">玩家：<strong>${escapeHtml(card.ownerNick || "你")}</strong> · 综合战力 <strong>${card.overallScore}</strong> 分</span>
+                    </div>
+                    <span style="font-size:11px;color:#94A3B8;">${escapeHtml(card.generatedDate || "")} · 近 ${card.days} 天实测</span>
+                  </div>
+
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+                    <div style="flex:1 1 280px;min-width:0;display:flex;flex-direction:column;gap:12px;">
+                      <div style="font-size:24px;font-weight:900;letter-spacing:-0.01em;color:#FFFFFF;">${escapeHtml(card.archetype)}</div>
+                      <div class="gb-form-2col" style="gap:8px;">
+                        <div style="padding:9px 11px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);">
+                          <div style="font-size:11px;color:#94A3B8;">活跃战局 / 设备</div>
+                          <div style="font-size:17px;font-weight:800;margin-top:2px;">${st.sessionCount || 0} 场 <span style="font-size:11.5px;font-weight:600;color:${accent};">· ${st.deviceCount || 1} 台</span></div>
+                        </div>
+                        <div style="padding:9px 11px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);">
+                          <div style="font-size:11px;color:#94A3B8;">驱动工具 / 杠杆</div>
+                          <div style="font-size:17px;font-weight:800;margin-top:2px;">${st.toolCalls || 0} 次 <span style="font-size:11.5px;font-weight:600;color:${accent};">· ${st.toolsPerTurn || 0}x/轮</span></div>
+                        </div>
+                        <div style="padding:9px 11px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);">
+                          <div style="font-size:11px;color:#94A3B8;">报错控制率</div>
+                          <div style="font-size:17px;font-weight:800;margin-top:2px;">${st.errorRatePct ?? 0}% <span style="font-size:11.5px;font-weight:600;color:#10B981;">· ${st.errors || 0} 错</span></div>
+                        </div>
+                        <div style="padding:9px 11px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);">
+                          <div style="font-size:11px;color:#94A3B8;">主力 AI 阵营</div>
+                          <div style="font-size:12.5px;font-weight:700;margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${accent};">${escapeHtml((st.distinctTools || []).join(" / ") || "待破冰实战")}</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div style="flex:0 0 auto;margin:0 auto;display:flex;align-items:center;justify-content:center;">
+                      ${buildRadarSvgMarkup(card.radar, { size: 226, accent, darkBg: true })}
+                    </div>
+                  </div>
+
+                  <div style="padding:10px 13px;border-radius:11px;background:rgba(255,255,255,0.06);border-left:3px solid ${accent};font-size:12.5px;line-height:1.6;color:#F1F5F9;">
+                    <strong style="color:${accent};">💬 旁观老友锐评：</strong>「${escapeHtml(card.roastLine)}」
+                  </div>
+                </div>
+                <div style="font-size:11.5px;color:var(--fg-3);line-height:1.5;">
+                  🔒 隐私说明：鉴定卡仅统计本地会话频次与工具调用比例，<strong>绝不包含任何项目路径、代码片段或对话原文</strong>，可放心晒到团队飞书群。
+                </div>`
+              : ""
+          }
+        </div>
+        <div class="gb-modal-foot" style="flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${
+              card
+                ? `<button type="button" id="btn-tier-copy-img" class="gb-btn gb-btn-primary">🖼️ 复制高清海报图（直粘飞书）</button>
+                   <button type="button" id="btn-tier-dl-png" class="gb-btn">💾 下载 PNG</button>
+                   <button type="button" id="btn-tier-copy-txt" class="gb-btn">📋 复制战报文案</button>`
+                : ""
+            }
+          </div>
+          <button type="button" id="btn-m-cancel" class="gb-btn">关闭</button>
+        </div>
+      </div>
+    </div>`;
   }
 
   return modalHtml + confirmHtml;
@@ -633,14 +1008,26 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
     const inp = host.querySelector("#m-cmd-in");
     const resultsEl = host.querySelector("#cmd-results");
 
+    const execCmdAct = async (act) => {
+      if (act === "modal:tier_card") {
+        await openTierCardModal({ app, state, renderModalHost, showToast, days: 7 });
+        return;
+      }
+      if (act === "modal:group") {
+        state.modal = { kind: "group", groupId: null };
+        renderModalHost();
+        return;
+      }
+      closeModal();
+      if (act.startsWith("view:")) setView(act.slice(5));
+      else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
+      else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
+    };
+
     const bindResultItems = () => {
       resultsEl?.querySelectorAll("[data-cmd-act]").forEach((b) => {
         b.addEventListener("click", async () => {
-          const act = b.dataset.cmdAct;
-          closeModal();
-          if (act.startsWith("view:")) setView(act.slice(5));
-          else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
-          else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
+          await execCmdAct(b.dataset.cmdAct);
         });
       });
     };
@@ -710,11 +1097,7 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         if (!entries.length) return;
         const chosen = entries[Math.max(0, Math.min(state.modal.selIdx || 0, entries.length - 1))];
         if (!chosen) return;
-        const act = chosen.act;
-        closeModal();
-        if (act.startsWith("view:")) setView(act.slice(5));
-        else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
-        else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
+        await execCmdAct(chosen.act);
       }
     });
     bindResultItems();
@@ -737,7 +1120,134 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       d.routineEnabled = Boolean(host.querySelector("#m-rt-on")?.checked);
       d.routineTime = host.querySelector("#m-rt-time")?.value || "22:00";
       d.routinePrompt = host.querySelector("#m-rt-prompt")?.value || "";
+      if (host.querySelector("#m-ai-wish-in")) {
+        state.modal.wishText = host.querySelector("#m-ai-wish-in").value;
+      }
+      if (host.querySelector("#m-role-token-in")) {
+        state.modal.importTokenText = host.querySelector("#m-role-token-in").value;
+      }
     };
+
+    const runAiWishGen = async () => {
+      syncDraft();
+      const wish = String(host.querySelector("#m-ai-wish-in")?.value || state.modal.wishText || "").trim();
+      if (!wish) return showToast("请先输入一句话描述你想捏个什么样的搭子");
+      state.modal.wishText = wish;
+      state.modal.generatingPersona = true;
+      renderModalHost();
+      try {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          { action: "generate_persona", wish },
+          { actionLabel: "AI 抽卡捏人", showToast }
+        );
+        if (!res.ok || !res.data?.draft) return;
+        if (!state.modal || state.modal.kind !== "bot") return;
+        const gen = res.data.draft;
+        Object.assign(state.modal.draft, {
+          name: gen.name || state.modal.draft.name,
+          avatarId: gen.avatarId || state.modal.draft.avatarId,
+          avatarDataUrl: null,
+          speciesLabel: gen.speciesLabel || "定制 AI 伙伴",
+          statusQuote: gen.statusQuote || state.modal.draft.statusQuote,
+          color: gen.color || state.modal.draft.color,
+          tagline: gen.tagline || state.modal.draft.tagline,
+          drawerKind: gen.drawerKind || "none",
+          permissionTier: gen.permissionTier || "note",
+          concise: Number.isFinite(Number(gen.concise)) ? Number(gen.concise) : 65,
+          blunt: Number.isFinite(Number(gen.blunt)) ? Number(gen.blunt) : 65,
+          capsulesText: Array.isArray(gen.quickCapsules) ? gen.quickCapsules.join("\n") : "",
+          systemPrompt: gen.systemPrompt || "",
+        });
+        showToast("🎲 已生成全套灵魂人设！可微调后点右下角「领养并创建」");
+      } finally {
+        if (state.modal && state.modal.kind === "bot") {
+          state.modal.generatingPersona = false;
+          renderModalHost();
+        }
+      }
+    };
+    host.querySelector("#m-ai-wish-btn")?.addEventListener("click", runAiWishGen);
+    host.querySelector("#m-ai-wish-in")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        void runAiWishGen();
+      }
+    });
+
+    const runImportRoleCard = async () => {
+      syncDraft();
+      const cardToken = String(host.querySelector("#m-role-token-in")?.value || state.modal.importTokenText || "").trim();
+      if (!cardToken) return showToast("请先粘贴同事分享的 GBROLE1. 角色口令");
+      state.modal.importTokenText = cardToken;
+      state.modal.importingCard = true;
+      renderModalHost();
+      try {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          { action: "import_card", cardToken, sectionId: state.modal.draft?.sectionId || "" },
+          { actionLabel: "领养角色口令", showToast }
+        );
+        if (!res.ok || !res.data?.bot) return;
+        const adopted = res.data.bot;
+        closeModal();
+        await refreshBootstrap();
+        renderAll();
+        await selectThread(adopted.id, false, true);
+        showToast(`🎉 已增量领养「${adopted.name}」（原有伙伴毫发无损）！`);
+      } finally {
+        if (state.modal && state.modal.kind === "bot") {
+          state.modal.importingCard = false;
+          renderModalHost();
+        }
+      }
+    };
+    host.querySelector("#m-role-token-btn")?.addEventListener("click", runImportRoleCard);
+
+    host.querySelector("#btn-b-share-card")?.addEventListener("click", async () => {
+      syncDraft();
+      const bid = state.modal.botId;
+      const res = await callTool(
+        app,
+        "app_manage_bot",
+        { action: "export_card", botId: bid },
+        { actionLabel: "生成角色分享卡", showToast }
+      );
+      if (!res.ok) return;
+      state.modal.exportedRoleCard = {
+        token: res.data?.token || "",
+        shareSnippet: res.data?.shareSnippet || res.data?.token || "",
+      };
+      try {
+        await navigator.clipboard?.writeText(state.modal.exportedRoleCard.shareSnippet);
+        showToast("🪪 已生成灵魂分享卡并复制推荐文案+口令到剪贴板！");
+      } catch {
+        showToast("🪪 已生成灵魂分享卡，可复制下方口令发给同事！");
+      }
+      renderModalHost();
+    });
+    host.querySelector("#btn-copy-role-snippet")?.addEventListener("click", async () => {
+      const txt = state.modal.exportedRoleCard?.shareSnippet || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard?.writeText(txt);
+        showToast("📋 已复制推荐文案+灵魂口令，直接粘贴到飞书群即可！");
+      } catch {
+        showToast("⚠️ 剪贴板写入受限，请手动全选框内口令复制");
+      }
+    });
+    host.querySelector("#btn-copy-role-token")?.addEventListener("click", async () => {
+      const txt = state.modal.exportedRoleCard?.token || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard?.writeText(txt);
+        showToast("🔑 已复制纯角色口令！");
+      } catch {
+        showToast("⚠️ 剪贴板写入受限，请手动全选框内口令复制");
+      }
+    });
 
     host.querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -937,6 +1447,38 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   }
 
   if (state.modal.kind === "group") {
+    host.querySelectorAll("[data-arena-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const presetId = btn.dataset.arenaPreset;
+        if (!presetId || state.modal.creatingArena) return;
+        state.modal.creatingArena = true;
+        renderModalHost();
+        try {
+          const res = await callTool(
+            app,
+            "app_manage_group",
+            { action: "create_preset", presetId },
+            { actionLabel: "一键组建修罗场/工坊", showToast }
+          );
+          if (!res.ok || !res.data?.group) return;
+          const newGrp = res.data.group;
+          if (res.data.starterPrompt) {
+            setThreadDraft(state, newGrp.id, res.data.starterPrompt);
+          }
+          closeModal();
+          await refreshBootstrap();
+          renderAll();
+          await selectThread(newGrp.id, true, true);
+          showToast(`🎭 已集结「${newGrp.name}」，开场引导词已填入输入框！`);
+        } finally {
+          if (state.modal && state.modal.kind === "group") {
+            state.modal.creatingArena = false;
+            renderModalHost();
+          }
+        }
+      });
+    });
+
     host.querySelector("#btn-g-save")?.addEventListener("click", async () => {
       const memberIds = [...host.querySelectorAll(".m-g-mem:checked")].map((x) => x.value);
       const name = host.querySelector("#m-g-name")?.value.trim() || "";
@@ -1063,6 +1605,72 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       await refreshBootstrap();
       renderAll();
       showToast(`⏰ 已后台补跑：${(res.data?.started || []).join("、")}`);
+    });
+  }
+
+  if (state.modal.kind === "tier_card") {
+    host.querySelectorAll("[data-tier-days]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextDays = Number(btn.dataset.tierDays || 7);
+        void openTierCardModal({ app, state, renderModalHost, showToast, days: nextDays });
+      });
+    });
+
+    const triggerDownloadPng = (canvas, card) => {
+      const dataUrl = canvas.toDataURL("image/png");
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = `AI协作流派卡-${card?.ownerNick || "玩家"}-${card?.generatedDate || "today"}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+
+    host.querySelector("#btn-tier-dl-png")?.addEventListener("click", () => {
+      const card = state.modal?.card;
+      if (!card) return;
+      try {
+        const canvas = renderTierCardPosterCanvas(card);
+        triggerDownloadPng(canvas, card);
+        showToast("💾 已导出高清 PNG 海报卡！");
+      } catch (err) {
+        showToast(`⚠️ 导出 PNG 失败：${err?.message || "画布不可用"}`);
+      }
+    });
+
+    host.querySelector("#btn-tier-copy-img")?.addEventListener("click", async () => {
+      const card = state.modal?.card;
+      if (!card) return;
+      try {
+        const canvas = renderTierCardPosterCanvas(card);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (blob && typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          showToast("🖼️ 高清海报图已写入剪贴板，去飞书群直接 Cmd+V / Ctrl+V 粘贴晒卡！");
+          return;
+        }
+        triggerDownloadPng(canvas, card);
+        showToast("💾 当前环境限制直接写图片剪贴板，已为你自动下载高清 PNG 海报！");
+      } catch {
+        try {
+          const canvas = renderTierCardPosterCanvas(card);
+          triggerDownloadPng(canvas, card);
+          showToast("💾 已自动下载高清 PNG 海报，可直接拖进飞书群分享！");
+        } catch {
+          showToast("⚠️ 图片导出受限，可点击「复制战报文案」分享");
+        }
+      }
+    });
+
+    host.querySelector("#btn-tier-copy-txt")?.addEventListener("click", async () => {
+      const txt = state.modal?.card?.shareText || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard?.writeText(txt);
+        showToast("📋 已复制脱敏战报文案，可直接粘贴发群！");
+      } catch {
+        showToast("⚠️ 剪贴板写入失败");
+      }
     });
   }
 }

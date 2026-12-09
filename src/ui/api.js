@@ -61,10 +61,12 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   state.groups = d.groups || [];
   state.sections = d.sections || [];
   state.presets = d.presets || [];
+  if (Array.isArray(d.arenaPresets)) state.arenaPresets = d.arenaPresets;
   state.industryPacks = d.industryPacks || {};
   if (Array.isArray(d.rolePacks)) state.rolePacks = d.rolePacks;
   state.models = d.models || [];
   if (d.quotaSummary !== undefined) state.quotaSummary = d.quotaSummary;
+  if (d.blindPkStats !== undefined) state.blindPkStats = d.blindPkStats;
   state.studio = d.studio || {};
   state.activeJobs = d.activeJobs || {};
   if (d.counts) state.counts = d.counts;

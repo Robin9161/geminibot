@@ -18,6 +18,7 @@ import {
   normalizeAiWorkReviewConfig,
   summarizeAiWorkMetrics,
 } from "./lib/ai-work-collectors.mjs";
+import { evaluateAiWorkTierCard } from "./lib/ai-playability.mjs";
 import { loadOrCreateDeviceIdentity } from "./lib/device-identity.mjs";
 import { syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
@@ -1036,6 +1037,79 @@ export async function computeAiWorkTrend({
       oneLineSummary: r.oneLineSummary,
     })),
   };
+}
+
+/**
+ * 生成近 N 天（默认 7 天）100% 脱敏的「AI 协作流派与五维段位鉴定卡」。
+ * 首日刚装好插件时，会自动回溯扫描本机近 N 天已有 AI 工具日志，开箱即出卡。
+ */
+export async function computeAiWorkTierCard({
+  days = 7,
+  date = null,
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+  timezone = null,
+  roots = {},
+  skipLocalScan = false,
+} = {}) {
+  const tz = timezone || store?.studio?.timezone || getConfiguredTimezone();
+  const targetDate = normalizeValidDateStr(date || getLocalDate(Date.now(), tz));
+  const safeDays = Math.min(30, Math.max(1, Math.round(Number(days) || 7)));
+  const startDate = addCalendarDays(targetDate, -(safeDays - 1));
+
+  const allSessions = [];
+  const deviceMap = new Map();
+  let totalDupes = 0;
+
+  for (let i = 0; i < safeDays; i++) {
+    const curDate = addCalendarDays(startDate, i);
+    const daySnap = await loadDaySnapshots({
+      date: curDate,
+      workspaceDir,
+      store,
+      timezone: tz,
+    });
+
+    let daySessions = Array.isArray(daySnap.sessions) ? [...daySnap.sessions] : [];
+    for (const dev of daySnap.devices || []) {
+      if (dev?.deviceId) deviceMap.set(dev.deviceId, dev);
+    }
+    totalDupes += Number(daySnap.metrics?.crossToolDuplicateCount || 0);
+
+    // 若该日尚未落盘本机快照（如同事刚装插件第 1 天），内存回扫本机外部工具日志实现零门槛破冰
+    if ((daySnap.devices || []).length === 0 && !skipLocalScan && i >= safeDays - 7) {
+      const liveLocal = await collectLocalDeviceAiWork({
+        date: curDate,
+        timezone: tz,
+        workspaceDir,
+        store,
+        roots,
+        includeGeminiBot: false,
+      }).catch(() => null);
+      if (liveLocal && Array.isArray(liveLocal.sessions) && liveLocal.sessions.length) {
+        daySessions.push(...liveLocal.sessions);
+        totalDupes += Number(liveLocal.crossToolDuplicates?.length || 0);
+      }
+    }
+
+    for (const s of daySessions) {
+      allSessions.push({ ...s, date: curDate });
+    }
+  }
+
+  const archived = await listAiWorkReviews({ workspaceDir, limit: 90 }).catch(() => []);
+  const inWindowReviews = archived.filter((r) => r.date >= startDate && r.date <= targetDate);
+  const ownerNick = store?.studio?.userProfile?.nickname || "你";
+
+  return evaluateAiWorkTierCard({
+    days: safeDays,
+    sessions: allSessions,
+    archivedReviews: inWindowReviews,
+    devices: [...deviceMap.values()],
+    crossToolDuplicateCount: totalDupes,
+    ownerNick,
+    generatedDate: targetDate,
+  });
 }
 
 /**

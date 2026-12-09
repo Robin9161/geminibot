@@ -270,6 +270,7 @@ export function renderMainView(ctx) {
       state,
       setView,
       renderMain,
+      renderModalHost,
       renderSidebarDOM,
       selectThread,
       showToast,
@@ -278,6 +279,10 @@ export function renderMainView(ctx) {
       openBotArchiveCard,
       openNewBotModal: () => {
         state.modal = { kind: "bot", botId: null };
+        renderModalHost();
+      },
+      openNewGroupModal: () => {
+        state.modal = { kind: "group", groupId: null };
         renderModalHost();
       },
       openCmd: () => {
@@ -291,7 +296,7 @@ export function renderMainView(ctx) {
     bindAtlasView({ app, state, renderMain, renderSidebarDOM, showToast, openDrawerFor, selectThread, refreshBootstrap });
   } else if (state.view === "calendar") {
     sc.innerHTML = renderCalendarView(state);
-    bindCalendarView({ app, state, renderMain, renderSidebarDOM, selectThread, showToast, refreshBootstrap, openDrawerFor });
+    bindCalendarView({ app, state, renderMain, renderModalHost, renderSidebarDOM, selectThread, showToast, refreshBootstrap, openDrawerFor });
   } else if (state.view === "diy") {
     sc.innerHTML = renderDiyView(state);
     bindDiyView({

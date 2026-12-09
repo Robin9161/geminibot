@@ -33,6 +33,7 @@ import {
   getDeviceIdentityPath,
   loadOrCreateDeviceIdentity,
 } from "./lib/device-identity.mjs";
+import { pickBlindPkChallengerModel } from "./lib/ai-playability.mjs";
 import {
   checkDailyBudgetLimit,
   fetchAgyUsage,
@@ -773,6 +774,7 @@ export function selectGroupQueue(group, allBots, userText) {
     if (target && !mentioned.some((x) => x.id === target.id)) mentioned.push(target);
   }
   if (mentioned.length) return mentioned;
+  if (group.mode === "arena") return memberBots.slice(0, 4);
 
   const { exactWords, bigrams, lower } = extractChineseQueryTokens(userText);
   const scored = memberBots.map((b, idx) => {
@@ -817,11 +819,12 @@ async function executeGroupQueueSteps({
     await persistStore();
   };
   const isPipeline = group.mode === "pipeline";
-  const maxReplies = isPipeline ? Math.max(totalStepsCount, 8) : 3;
+  const isArena = group.mode === "arena";
+  const maxReplies = isPipeline ? Math.max(totalStepsCount, 8) : isArena ? Math.max(totalStepsCount, 4) : 3;
   let idx = 0;
 
   let prevStepOutput = null;
-  if (isPipeline && spokenIds.size > 0) {
+  if ((isPipeline || isArena) && spokenIds.size > 0) {
     const grpMsgs = threadMap[group.id] || [];
     for (let i = grpMsgs.length - 1; i >= 0; i--) {
       if (grpMsgs[i]?.sender === "bot" && grpMsgs[i]?.text) {
@@ -849,6 +852,8 @@ async function executeGroupQueueSteps({
     job.streamText = "";
     job.phaseLabel = isPipeline
       ? `⛓️ 工序 ${spokenIds.size}/${totalStepsCount} · ${bot.name} 接力中…`
+      : isArena
+      ? `🔥 修罗场交锋 ${spokenIds.size}/${totalStepsCount} · ${bot.name} 出场攻防…`
       : "💭 正在构思…";
     job.queueNames = queue.slice(idx - 1).map((b) => b.name);
 
@@ -868,16 +873,25 @@ async function executeGroupQueueSteps({
     const attsCtx = formatAttachmentsBlock(curAttachments);
     const memberList = memberBots.map((m, i) => `${i + 1}. @${m.name}（${m.tagline}）`).join("；");
     const isLastPipelineStep = isPipeline && idx >= queue.length;
+    const isLastArenaStep = isArena && idx >= queue.length && totalStepsCount >= 2;
 
     const prevStepCtx =
       isPipeline && spokenIds.size > 1 && prevStepOutput?.text
         ? `【上一棒（${prevStepOutput.botName}）完整产出】\n${String(prevStepOutput.text).slice(0, 6000)}`
+        : isArena && spokenIds.size > 1 && prevStepOutput?.text
+        ? `【上一位出场成员（${prevStepOutput.botName}）刚才的发言】\n${String(prevStepOutput.text).slice(0, 6000)}`
         : "";
 
     const modeRule = isPipeline
       ? `当前群为【⛓️ 流水线接力模式】，你是第 ${spokenIds.size}/${totalStepsCount} 棒（${bot.name}）。请直接承接上一棒的产出完成你这一环的专业工作${
           isLastPipelineStep ? "，并在结尾用 `### 📄 本轮流水线成稿汇总` 整合出一份用户可直接拿去用的最终定稿" : ""
         }。`
+      : isArena
+      ? spokenIds.size === 1
+        ? `当前群为【🔥 红蓝修罗场攻防模式】，你是首轮亮剑方（${bot.name}）。请鲜明亮出你的核心立场、犀利论据或挑刺靶点（3~5条干货要点），严禁和稀泥，给后面出场的对手留出明确交锋靶点。`
+        : isLastArenaStep
+        ? `当前群为【🔥 红蓝修罗场攻防模式】，你是压轴终审方（${bot.name}）。请先直指前面红蓝双方交锋中最致命的核心矛盾，结尾必须附带 \`### ⚖️ 修罗场终审漏洞与行动清单\`（列出必改漏洞 Top 3 与最小验证动作）。`
+        : `当前群为【🔥 红蓝修罗场攻防模式】，你是第 ${spokenIds.size}/${totalStepsCount} 位交锋方（${bot.name}）。请直接点名反驳或压力测试前面发言成员的乐观假设与盲区，亮出你的反方证据与风险边界，严禁附和复读。`
       : `当前群为【💬 自由讨论模式】。请只补充「${bot.name}」视角的独特增量判断（控制在 2~4 句话或精炼要点），绝不重复前面同事说过的废话；如需某位同事接手可写 \`@成员名\`。`;
 
     const prompt = buildBudgetedPrompt(
@@ -971,6 +985,10 @@ async function executeGroupQueueSteps({
       ? result?.partial
         ? `工序 ${spokenIds.size}/${totalStepsCount} · ⏱️ 超时已保留部分输出`
         : `工序 ${spokenIds.size}/${totalStepsCount}`
+      : isArena
+      ? result?.partial
+        ? `交锋 ${spokenIds.size}/${totalStepsCount} · ⏱️ 超时已保留部分输出`
+        : `🔥 交锋 ${spokenIds.size}/${totalStepsCount}`
       : result?.partial
       ? "⏱️ 超时已保留部分输出"
       : "";
@@ -986,7 +1004,7 @@ async function executeGroupQueueSteps({
       ...(activeDevMeta?.deviceId ? { deviceId: activeDevMeta.deviceId } : {}),
       ...(activeDevMeta?.deviceName ? { deviceName: activeDevMeta.deviceName } : {}),
       ...(stepBadge ? { badge: stepBadge } : {}),
-      ...(isPipeline ? { isDeliverable: isLastPipelineStep } : {}),
+      ...(isPipeline ? { isDeliverable: isLastPipelineStep } : isArena ? { isDeliverable: isLastArenaStep } : {}),
       ...(result?.partial ? { partial: true } : {}),
       ...(cards.length ? { cards } : {}),
       ...(learnedMemories.length ? { learnedMemories } : {}),
@@ -1605,6 +1623,71 @@ export async function runAltModelCompare({ store, threads = null, persistStore, 
   if (persistThreadFn) await persistThreadFn(threadId);
   await persistStore();
   return targetMsg.altReply;
+}
+
+/* ---------- #9B Anonymous Dual-Model Blind Box PK ---------- */
+export async function runBlindPkCompare({
+  store,
+  threads = null,
+  persistStore,
+  persistThreadFn = null,
+  threadId,
+  msgId,
+  altModelId = null,
+  runAgyStreamFn = runAgyStream,
+}) {
+  const threadMap = threads || store.threads || (store.threads = {});
+  const list = threadMap[threadId] || [];
+  const msgIdx = list.findIndex((m) => m.id === msgId);
+  if (msgIdx === -1) throw new Error("未找到对应消息");
+  const targetMsg = list[msgIdx];
+  const bot = store.bots.find((b) => b.id === (targetMsg.botId || threadId)) || store.bots[0];
+  if (!bot) throw new Error("未找到对应角色");
+
+  let promptUserMsg = "";
+  for (let i = msgIdx - 1; i >= 0; i--) {
+    if (list[i].sender === "user") {
+      promptUserMsg = list[i].text;
+      break;
+    }
+  }
+
+  const runtime = await resolveBotRuntime(bot, false);
+  const [atlas, styleKbBlock] = await Promise.all([
+    loadPersonaAtlas(store),
+    retrieveBotStyleAndKb(bot, promptUserMsg || targetMsg.text),
+  ]);
+  const sysCtx = buildBotSystemContext(bot, store.studio, { atlas, styleKbBlock });
+  const history = formatHistoryContext(list.slice(0, msgIdx), 8);
+  const prompt = `${sysCtx}\n\n---\n[最近上下文]\n${history}\n\n---\n[用户刚才的问题]：\n${promptUserMsg || "请按你的专业视角再给出一个独立版本"}\n\n请以「${bot.name}」的身份重新独立作答一版（直接输出正文，不要附带任何 XML 标签）。`;
+
+  const origModelId = targetMsg.modelUsed || bot.modelId || store.studio?.defaultModel || "gemini-4-neon-medium";
+  const challengerModel = altModelId || pickBlindPkChallengerModel(origModelId, store);
+  const res = await runAgyStreamFn({ prompt, modelId: challengerModel, cwd: runtime.cwd, addDirs: runtime.addDirs });
+  recordUsageWithDevice({ store, bot, modelId: challengerModel, taskType: "compare", isBackground: false });
+
+  const rawResp = String(res?.response || "").trim();
+  const strippedAlt = stripStructuredXml(rawResp);
+  const cleanText = strippedAlt || (strippedAlt !== rawResp ? "（已完成）" : rawResp);
+  const slotOrder = crypto.randomInt(0, 2) === 0 ? ["orig", "alt"] : ["alt", "orig"];
+
+  targetMsg.blindPk = {
+    id: `pk-${Date.now()}`,
+    status: "voting",
+    slotOrder,
+    origModelId,
+    altModelId: challengerModel,
+    altText: cleanText,
+    voted: null,
+    winnerSlot: null,
+    winnerSide: null,
+    winnerModelId: null,
+    winnerPool: null,
+    ts: Date.now(),
+  };
+  if (persistThreadFn) await persistThreadFn(threadId);
+  await persistStore();
+  return targetMsg.blindPk;
 }
 
 /* ---------- #3 Canvas Selection / Partial Rewrite ---------- */

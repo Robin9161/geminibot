@@ -16,6 +16,7 @@ import {
   appendCraftMemory,
   appendTimelineEntry,
   deleteArtifact,
+  ensureSystemWorkDir,
   fetchUrlSummary,
   getCalendarMonthData,
   getCalendarYearData,
@@ -100,6 +101,7 @@ import {
 import { generatePeriodDigest, listDigests, readDigest } from "./digest-store.mjs";
 import {
   checkAndRunNightlyAiWorkReview,
+  computeAiWorkTierCard,
   computeAiWorkTrend,
   exportLocalAiWorkSnapshot,
   generateAiWorkReview,
@@ -110,6 +112,16 @@ import {
   pushAiWorkSummaryToFeishu,
   readAiWorkReview,
 } from "./ai-work-review-store.mjs";
+import {
+  adoptRoleCardIntoStore,
+  decodeRoleCard,
+  encodeRoleCard,
+  materializeArenaGroupPreset,
+  normalizeBlindPkStats,
+  recordBlindPkVote,
+  synthesizePersonaFromWish,
+} from "./lib/ai-playability.mjs";
+import { ARENA_GROUP_PRESETS } from "./lib/arena-presets.mjs";
 import { createClusterRuntime } from "./lib/cluster-runtime.mjs";
 import { closeAllIndexDbs } from "./lib/index-db.mjs";
 import { importMarkdownFolderReadOnly } from "./lib/markdown-import.mjs";
@@ -119,6 +131,7 @@ import {
   getEffectiveModelCatalog,
   isLowTierModel,
   loadClusterDailyUsage,
+  recordModelUsage,
   resolveBackgroundModel,
   summarizeQuotaBreakdown,
   syncBudgetPauseState,
@@ -133,6 +146,7 @@ import {
   routeQuickCapture,
   runAgyStream,
   runAltModelCompare,
+  runBlindPkCompare,
   runBotDmTurn,
   runCanvasRewrite,
   runGroupChatTurn,
@@ -1138,10 +1152,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       groups: store.groups,
       sections: store.sections,
       presets: PRESET_TEMPLATES,
+      arenaPresets: ARENA_GROUP_PRESETS,
       industryPacks: INDUSTRY_PACKS,
       rolePacks: ROLE_PACKS,
       models: getEffectiveModelCatalog(store),
       quotaSummary: summarizeQuotaBreakdown(store, { days: 14, clusterDailyUsage }),
+      blindPkStats: normalizeBlindPkStats(store.studio?.modelRouting?.blindPkStats),
       studio: store.studio || {},
       activeJobs: serializeActiveJobs(),
       counts: { ...(idx.counts || {}), canvasDocs: canvasDocs.length },
@@ -1387,6 +1403,84 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       await persistStore();
       return ok({ ok: true, msg: m });
     }
+    if (action === "blind_pk_start") {
+      assertWritableMode();
+      if (!Array.isArray(threads[threadId]) || !threads[threadId].some((x) => x && x.id === msgId)) {
+        const loaded = await readThread(threadId, { limit: 300 }).catch(() => ({ messages: [] }));
+        if (Array.isArray(loaded.messages) && loaded.messages.length) {
+          threads[threadId] = loaded.messages;
+        }
+      }
+      const blindPk = await runBlindPkCompare({
+        store,
+        threads,
+        persistStore,
+        persistThreadFn: persistThread,
+        threadId,
+        msgId,
+        altModelId,
+      });
+      clusterRuntime.markDirtyRelPaths(["state/store.json", `state/threads/${threadId}.jsonl`]);
+      return ok({ ok: true, blindPk });
+    }
+    if (action === "blind_pk_vote") {
+      assertWritableMode();
+      if (!Array.isArray(threads[threadId]) || !threads[threadId].some((x) => x && x.id === msgId)) {
+        const loaded = await readThread(threadId, { limit: 300 }).catch(() => ({ messages: [] }));
+        if (Array.isArray(loaded.messages) && loaded.messages.length) {
+          threads[threadId] = loaded.messages;
+        }
+      }
+      const list = threads[threadId] || [];
+      const m = list.find((x) => x && x.id === msgId);
+      if (!m?.blindPk) {
+        return ok({ ok: false, error: "BLIND_PK_NOT_FOUND", message: "未找到对应的盲盒擂台记录" });
+      }
+      if (m.blindPk.status === "revealed") {
+        return ok({
+          ok: true,
+          alreadyVoted: true,
+          blindPk: m.blindPk,
+          blindPkStats: normalizeBlindPkStats(store.studio?.modelRouting?.blindPkStats),
+          msg: m,
+        });
+      }
+      const voteRes = recordBlindPkVote(store, {
+        slotOrder: m.blindPk.slotOrder,
+        origModelId: m.blindPk.origModelId,
+        altModelId: m.blindPk.altModelId,
+        vote: args.vote,
+      });
+      m.blindPk = {
+        ...m.blindPk,
+        status: "revealed",
+        voted: voteRes.voted,
+        winnerSlot: voteRes.winnerSlot,
+        winnerSide: voteRes.winnerSide,
+        winnerModelId: voteRes.winnerModelId,
+        winnerPool: voteRes.winnerPool,
+        revealed: voteRes.revealed,
+        votedAt: Date.now(),
+      };
+      await patchThreadMessage(threadId, msgId, { blindPk: m.blindPk });
+      await persistStore();
+      clusterRuntime.markDirtyRelPaths(["state/store.json", `state/threads/${threadId}.jsonl`]);
+      return ok({ ok: true, blindPk: m.blindPk, blindPkStats: voteRes.stats, msg: m });
+    }
+    if (action === "adopt_blind_pk") {
+      assertWritableMode();
+      const list = threads[threadId] || [];
+      const m = list.find((x) => x && x.id === msgId);
+      if (!m?.blindPk?.altText) return ok({ ok: false });
+      m.text = m.blindPk.altText;
+      m.modelUsed = m.blindPk.altModelId || m.modelUsed;
+      m.badge = "🏆 盲测胜出采纳";
+      m.blindPk = { ...m.blindPk, adoptedAlt: true };
+      await persistThread(threadId);
+      await persistStore();
+      clusterRuntime.markDirtyRelPaths(["state/store.json", `state/threads/${threadId}.jsonl`]);
+      return ok({ ok: true, msg: m });
+    }
     if (action === "craft_feedback") {
       assertWritableMode();
       const b = store.bots.find((x) => x.id === (sourceRoleId || threadId));
@@ -1459,8 +1553,50 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === "app_manage_bot") {
-    assertWritableMode();
     const { action, botId, data = {} } = args;
+    if (action !== "export_card") assertWritableMode();
+    if (action === "export_card") {
+      const target = store.bots.find((b) => b.id === botId);
+      if (!target) throw new Error("Bot not found");
+      const exported = encodeRoleCard(target, {
+        authorNickname: store.studio?.userProfile?.nickname || "",
+        includeStyleSamples: Boolean(args.includeStyleSamples),
+      });
+      return ok({ ok: true, ...exported });
+    }
+    if (action === "import_card") {
+      const decoded = decodeRoleCard(args.cardToken, {
+        defaultModelId: store.studio?.defaultModel || "gemini-4-neon-medium",
+      });
+      const adopted = adoptRoleCardIntoStore(store, decoded, {
+        sectionId: String(args.sectionId || data.sectionId || ""),
+      });
+      threads[adopted.bot.id] = [adopted.welcomeMsg];
+      await persistThread(adopted.bot.id);
+      await persistStore();
+      clusterRuntime.markDirtyRelPaths(["state/store.json", `state/threads/${adopted.bot.id}.jsonl`]);
+      return ok({ ok: true, bot: adopted.bot, sharedBy: decoded.sharedBy || "" });
+    }
+    if (action === "generate_persona") {
+      const sysCwd = await ensureSystemWorkDir();
+      const gen = await synthesizePersonaFromWish({
+        wish: args.wish,
+        store,
+        runAgyStreamFn: runAgyStream,
+        cwd: sysCwd,
+      });
+      if (!gen.fallback && gen.modelUsed) {
+        recordModelUsage(store, {
+          botId: "_system",
+          botName: "AI捏人抽卡",
+          modelId: gen.modelUsed,
+          taskType: "other",
+          isBackground: false,
+        });
+        await persistStore().catch(() => {});
+      }
+      return ok({ ok: true, draft: gen.draft, fallback: Boolean(gen.fallback) });
+    }
     if (action === "create") {
       const id = `bot-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
@@ -1602,18 +1738,47 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   if (name === "app_manage_group") {
     assertWritableMode();
     const { action, groupId, data = {} } = args;
+    if (action === "create_preset") {
+      const res = materializeArenaGroupPreset(store, args.presetId);
+      const dirtyPaths = ["state/store.json", `state/threads/${res.group.id}.jsonl`];
+      for (const cb of res.createdBots) {
+        threads[cb.id] = [{
+          id: `welcome-${cb.id}`,
+          sender: "bot",
+          botId: cb.id,
+          senderName: cb.name,
+          text: `你好，我是「${cb.name}」（${cb.speciesLabel}）。${cb.tagline}。`,
+          ts: Date.now(),
+        }];
+        await persistThread(cb.id);
+        dirtyPaths.push(`state/threads/${cb.id}.jsonl`);
+      }
+      threads[res.group.id] = [res.welcomeMsg];
+      await persistThread(res.group.id);
+      await persistStore();
+      clusterRuntime.markDirtyRelPaths(dirtyPaths);
+      return ok({
+        ok: true,
+        group: res.group,
+        createdBots: res.createdBots,
+        starterPrompt: res.starterPrompt,
+      });
+    }
     if (action === "create") {
       const id = `group-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const memberIds = Array.isArray(data.memberIds) ? data.memberIds : [];
       const mNames = memberIds.map((m) => store.bots.find((b) => b.id === m)?.name).filter(Boolean);
+      const grpMode = ["pipeline", "arena", "discuss"].includes(data.mode) ? data.mode : "discuss";
+      const grpModeLabel =
+        grpMode === "pipeline" ? "⛓️ 流水线接力" : grpMode === "arena" ? "🔥 红蓝修罗场攻防" : "💬 自由讨论";
       const grp = {
         id,
         name: String(data.name || "协作群聊").trim(),
         avatarId: data.avatarId || "topic",
         avatarShape: data.avatarShape || "sparkle",
         color: data.color || "#8b5cf6",
-        mode: data.mode || "discuss",
+        mode: grpMode,
         pinned: Boolean(data.pinned),
         unreadCount: 0,
         description: String(data.description || "").trim(),
@@ -1629,7 +1794,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         sender: "bot",
         botId: memberIds[0] || null,
         senderName: mNames[0] || grp.name,
-        text: `群聊「${grp.name}」已建好（当前模式：${grp.mode === "pipeline" ? "⛓️ 流水线接力" : "💬 自由讨论"}），成员：${mNames.join("、")}。`,
+        text: `群聊「${grp.name}」已建好（当前模式：${grpModeLabel}），成员：${mNames.join("、")}。`,
         ts: now,
       }];
       await persistThread(id);
@@ -1663,7 +1828,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       return ok({ ok: true, group: grp });
     }
-    if (action === "toggle_mode") { grp.mode = grp.mode === "pipeline" ? "discuss" : "pipeline"; grp.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, group: grp }); }
+    if (action === "toggle_mode") {
+      grp.mode = grp.mode === "discuss" ? "pipeline" : grp.mode === "pipeline" ? "arena" : "discuss";
+      grp.updatedAt = Date.now();
+      await persistStore();
+      return ok({ ok: true, group: grp });
+    }
     if (action === "toggle_pin") { grp.pinned = !grp.pinned; grp.updatedAt = Date.now(); await persistStore(); return ok({ ok: true, group: grp }); }
     if (action === "delete") {
       stopThreadJob(activeJobs, groupId);
@@ -2087,6 +2257,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ...usage,
         breakdown,
         budget: breakdown.budget,
+        blindPkStats: normalizeBlindPkStats(store.studio?.modelRouting?.blindPkStats),
         customModels: Array.isArray(store.studio?.customModels) ? store.studio.customModels : [],
         models: getEffectiveModelCatalog(store),
       });
@@ -2318,6 +2489,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (action === "ai_work_trend") {
       return ok({ ok: true, trend: await computeAiWorkTrend({ days: args.days || 30 }) });
+    }
+    if (action === "ai_work_tier_card") {
+      const tierCard = await computeAiWorkTierCard({
+        days: args.days || 7,
+        date: date || null,
+        store,
+        skipLocalScan: Boolean(args.skipLocalExport),
+      });
+      return ok({ ok: true, tierCard });
     }
     if (action === "ai_work_push_feishu") {
       try {

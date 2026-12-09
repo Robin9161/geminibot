@@ -100,7 +100,7 @@ export function renderSidebarHtml(state) {
                   : `<span class="gb-item-body">
                       <span class="gb-item-row">
                         <span class="gb-item-name">${escapeHtml(g.name)}</span>
-                        <span class="gb-badge-sm" style="flex-shrink:0;">${icon(g.mode === "pipeline" ? "gitBranch" : "users", 11)}${(g.memberIds || []).length}</span>
+                        <span class="gb-badge-sm" style="flex-shrink:0;">${icon(g.mode === "pipeline" ? "gitBranch" : g.mode === "arena" ? "zap" : "users", 11)}${(g.memberIds || []).length}</span>
                       </span>
                       <span class="gb-item-sub">${escapeHtml(g.lastPreview || g.description || "")}</span>
                     </span>`

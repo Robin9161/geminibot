@@ -42,9 +42,11 @@ function buildCommittedSig(state) {
         m.badge || "",
         m.craftFeedback || "",
         m.altReply ? `${m.altReply.modelId}:${(m.altReply.text || "").length}` : "",
+        m.blindPk ? `${m.blindPk.status}:${m.blindPk.voted || ""}:${m.blindPk.adoptedAlt ? "1" : "0"}:${(m.blindPk.altText || "").length}` : "",
         m.screenPreview || "",
         state.expandedMagIds?.has(m.id) ? "E" : "",
         state.altComparingIds?.has(m.id) ? "C" : "",
+        state.blindPkRunningIds?.has(m.id) ? "BPK" : "",
         pmCount,
         decSig,
         i >= msgs.length - 2 ? "R" : "",
@@ -213,7 +215,7 @@ export function renderHeaderDOM(ctx) {
           <span>${escapeHtml(ent.name)}</span>
           ${
             state.activeIsGroup
-              ? `<button type="button" id="btn-grp-mode" class="gb-routine-pill ${ent.mode === "pipeline" ? "on" : ""}"><span class="gb-row-inline">${icon(ent.mode === "pipeline" ? "gitBranch" : "message", 12)}<span>${ent.mode === "pipeline" ? "按顺序接力" : "自由讨论"}</span></span></button>`
+              ? `<button type="button" id="btn-grp-mode" class="gb-routine-pill ${ent.mode === "pipeline" || ent.mode === "arena" ? "on" : ""}"><span class="gb-row-inline">${icon(ent.mode === "pipeline" ? "gitBranch" : ent.mode === "arena" ? "zap" : "message", 12)}<span>${ent.mode === "pipeline" ? "按顺序接力" : ent.mode === "arena" ? "🔥 红蓝修罗场" : "自由讨论"}</span></span></button>`
               : `${ent.speciesLabel ? `<span class="gb-badge-sm">${escapeHtml(ent.speciesLabel)}</span>` : ""}
                  ${ent.routine ? `<button type="button" id="btn-rt-quick" class="gb-routine-pill ${ent.routine.enabled ? "on" : ""}"><span class="gb-row-inline">${icon("clock", 12)}<span>${ent.routine.enabled ? escapeHtml(ent.routine.time) : "定时关"}</span></span></button>` : ""}`
           }
@@ -290,10 +292,11 @@ export function renderPipeRailDOM(ctx) {
   const host = document.getElementById("gb-pipe-host");
   const ent = getActiveEntity(state);
   if (!host || !ent) return;
-  if (!state.activeIsGroup || ent.mode !== "pipeline") {
+  if (!state.activeIsGroup || (ent.mode !== "pipeline" && ent.mode !== "arena")) {
     host.innerHTML = "";
     return;
   }
+  const isArenaMode = ent.mode === "arena";
   const steps = state.activeJob?.pipelineSteps?.length
     ? state.activeJob.pipelineSteps
     : (ent.memberIds || []).map((id, i) => {
@@ -308,7 +311,7 @@ export function renderPipeRailDOM(ctx) {
         };
       });
   const pauseSet = new Set(ent.pauseAfterBotIds || []);
-  const paused = state.activeJob?.status === "paused_approval" ? state.activeJob.pausedState : null;
+  const paused = !isArenaMode && state.activeJob?.status === "paused_approval" ? state.activeJob.pausedState : null;
 
   host.innerHTML = `<div class="gb-pipe-rail"><div class="gb-pipe-track">
     ${steps
@@ -318,9 +321,9 @@ export function renderPipeRailDOM(ctx) {
         return `<div class="gb-pipe-step ${st.status}">
           ${renderAvatarHtml({ avatarId: st.avatarId, color: st.color, id: st.botId }, 24, st.status === "running")}
           <div style="min-width:0;flex:1;">
-            <div style="font-weight:700;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${st.status === "done" ? "✓" : st.status === "running" ? "●" : st.status === "paused" ? "✋" : "○"} ${st.step}. ${escapeHtml(st.botName)}</div>
+            <div style="font-weight:700;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${st.status === "done" ? "✓" : st.status === "running" ? (isArenaMode ? "🔥" : "●") : st.status === "paused" ? "✋" : "○"} ${st.step}. ${escapeHtml(st.botName)}</div>
           </div>
-          ${!isLast ? `<button type="button" class="gb-mini-btn" style="padding:1px 5px;font-size:10px;opacity:${hasBp ? 1 : 0.4};${hasBp ? "border-color:var(--accent);color:var(--accent);" : ""}" data-pipe-bp="${escapeHtml(st.botId)}" title="点击设置/取消：本棒结束后暂停待我拍板">${hasBp ? "✋断点" : "⏸"}</button>` : ""}
+          ${!isArenaMode && !isLast ? `<button type="button" class="gb-mini-btn" style="padding:1px 5px;font-size:10px;opacity:${hasBp ? 1 : 0.4};${hasBp ? "border-color:var(--accent);color:var(--accent);" : ""}" data-pipe-bp="${escapeHtml(st.botId)}" title="点击设置/取消：本棒结束后暂停待我拍板">${hasBp ? "✋断点" : "⏸"}</button>` : ""}
         </div>`;
       })
       .join("")}
@@ -516,6 +519,9 @@ export function renderMessagesDOM(ctx) {
         const isMag = Boolean(m.magazine) && !state.expandedMagIds?.has(m.id);
         const isTopicBot = isTopicEntity(sBot || ent, state);
         const isComparing = state.altComparingIds?.has(m.id);
+        const isBlindPkRunning = state.blindPkRunningIds?.has(m.id);
+        const pk = m.blindPk && typeof m.blindPk === "object" ? m.blindPk : null;
+        const isBlindVoting = Boolean(pk && pk.status === "voting");
 
         const attHtml = msgAtts.length
           ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">${msgAtts
@@ -579,6 +585,87 @@ export function renderMessagesDOM(ctx) {
           ? `<div class="gb-widget-box">${m.widget.options.map((o) => `<button type="button" class="gb-widget-opt" data-wval="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`).join("")}</div>`
           : "";
 
+        const blindPkHtml = (() => {
+          if (isBlindPkRunning) {
+            return `<div class="gb-alt-compare" style="font-size:12px;color:var(--accent);">🎲 正在召唤另一模型池的神秘挑战者匿名同台作答，准备开启盲盒擂台…</div>`;
+          }
+          if (!pk) return "";
+          const slotOrder = Array.isArray(pk.slotOrder) && pk.slotOrder.length === 2 ? pk.slotOrder : ["orig", "alt"];
+          const textA = slotOrder[0] === "alt" ? pk.altText || "" : m.text || "";
+          const textB = slotOrder[1] === "alt" ? pk.altText || "" : m.text || "";
+          const modelA = slotOrder[0] === "alt" ? pk.altModelId || "挑战模型" : pk.origModelId || m.modelUsed || "当前模型";
+          const modelB = slotOrder[1] === "alt" ? pk.altModelId || "挑战模型" : pk.origModelId || m.modelUsed || "当前模型";
+
+          if (isBlindVoting) {
+            return `<div class="gb-alt-compare" data-blind-pk-box="${escapeHtml(m.id || "")}" style="border-color:var(--accent);background:var(--bg-1);display:flex;flex-direction:column;gap:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="gb-badge-sm" style="color:var(--accent);font-weight:800;">🎲 双模型匿名盲盒擂台 · 盲选谁更对胃口再揭晓真身</span>
+                <span style="font-size:11px;color:var(--fg-3);">左右顺序已随机打乱，消除先入为主偏见</span>
+              </div>
+              <div class="gb-form-2col" style="align-items:stretch;gap:10px;">
+                <div style="padding:10px 12px;border-radius:11px;background:var(--bg-2);border:1px solid var(--bd);display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:800;font-size:12px;color:var(--accent);">🅰️ 神秘选手甲</div>
+                  <div class="gb-bubble" style="max-width:none;padding:0;border:none;background:transparent;">${renderMdCached(
+                    `pkA:${m.id || i}:${textA.length}`,
+                    textA,
+                    globalThis.window,
+                    { loadedRemoteUrls: state.loadedRemoteImages }
+                  )}</div>
+                </div>
+                <div style="padding:10px 12px;border-radius:11px;background:var(--bg-2);border:1px solid var(--bd);display:flex;flex-direction:column;gap:8px;">
+                  <div style="font-weight:800;font-size:12px;color:#8B5CF6;">🅱️ 神秘选手乙</div>
+                  <div class="gb-bubble" style="max-width:none;padding:0;border:none;background:transparent;">${renderMdCached(
+                    `pkB:${m.id || i}:${textB.length}`,
+                    textB,
+                    globalThis.window,
+                    { loadedRemoteUrls: state.loadedRemoteImages }
+                  )}</div>
+                </div>
+              </div>
+              <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;padding-top:4px;">
+                <button type="button" class="gb-btn gb-btn-primary" data-blind-vote="${i}" data-vote="A">🏆 投给选手甲</button>
+                <button type="button" class="gb-btn" data-blind-vote="${i}" data-vote="tie">🤝 旗鼓相当</button>
+                <button type="button" class="gb-btn gb-btn-primary" style="background:#8B5CF6;border-color:#8B5CF6;" data-blind-vote="${i}" data-vote="B">🏆 投给选手乙</button>
+              </div>
+            </div>`;
+          }
+
+          const pkStats = state.blindPkStats || state.studio?.modelRouting?.blindPkStats || null;
+          const statsNote =
+            pkStats && pkStats.totalBattles > 0
+              ? `你的盲测口味累计（${pkStats.totalBattles} 场）：Claude 胜 ${pkStats.winsByPool?.claude || 0} · Gemini 胜 ${pkStats.winsByPool?.gemini || 0} · 平局 ${pkStats.tieCount || 0}`
+              : "";
+          return `<div class="gb-alt-compare" data-blind-pk-revealed="${escapeHtml(m.id || "")}" style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <span class="gb-badge-sm" style="color:#10B981;font-weight:700;">🎉 盲盒已揭晓</span>
+                <span class="gb-badge-sm" style="${pk.voted === "A" ? "border-color:var(--accent);color:var(--accent);font-weight:700;" : ""}">🅰️ 甲 = ${escapeHtml(modelA)}${pk.voted === "A" ? " 🏆胜" : ""}</span>
+                <span class="gb-badge-sm" style="${pk.voted === "B" ? "border-color:#8B5CF6;color:#8B5CF6;font-weight:700;" : ""}">🅱️ 乙 = ${escapeHtml(modelB)}${pk.voted === "B" ? " 🏆胜" : ""}</span>
+                ${pk.voted === "tie" ? `<span class="gb-badge-sm">🤝 平局</span>` : ""}
+              </div>
+              ${
+                !pk.adoptedAlt && pk.altText
+                  ? `<button type="button" class="gb-mini-btn" style="color:#10B981;font-weight:700;" data-adopt-blind="${i}">${icon("check", 12)}<span>采纳挑战版 (${escapeHtml(pk.altModelId || "")}) 替换正文</span></button>`
+                  : ""
+              }
+            </div>
+            ${statsNote ? `<div style="font-size:11.5px;color:var(--fg-2);">📊 ${escapeHtml(statsNote)}</div>` : ""}
+            ${
+              !pk.adoptedAlt && pk.altText
+                ? `<details style="font-size:12px;color:var(--fg-2);">
+                    <summary style="cursor:pointer;font-weight:600;">展开查看挑战模型（${escapeHtml(pk.altModelId || "")}）完整作答</summary>
+                    <div class="gb-bubble" style="max-width:none;margin-top:6px;background:var(--bg-2);">${renderMdCached(
+                      `pkAltRev:${m.id || i}:${pk.altModelId || ""}`,
+                      pk.altText,
+                      globalThis.window,
+                      { loadedRemoteUrls: state.loadedRemoteImages }
+                    )}</div>
+                  </details>`
+                : ""
+            }
+          </div>`;
+        })();
+
         return `
           ${showDate ? `<div class="gb-date-sep"><span>${escapeHtml(dKey)}</span></div>` : ""}
           <div class="gb-msg ${isUser ? "user" : "bot"} ${grouped ? "grouped" : ""}" data-msg-id="${escapeHtml(m.id || `m-${i}`)}">
@@ -590,7 +677,7 @@ export function renderMessagesDOM(ctx) {
                   : `<div class="gb-msg-meta">
                       <strong style="color:var(--fg-0);">${escapeHtml(isUser ? state.studio?.userProfile?.nickname || "你" : m.senderName || ent.name)}</strong>
                       ${m.badge ? `<span class="gb-badge-sm">${escapeHtml(m.badge)}</span>` : ""}
-                      ${m.autoSwitchedFrom ? `<span class="gb-badge-sm" title="由于主池配额低于阈值自动平移">${icon("zap", 11)}<span>自动兜底至 ${escapeHtml(m.modelUsed)}</span></span>` : ""}
+                      ${!isBlindVoting && m.autoSwitchedFrom ? `<span class="gb-badge-sm" title="由于主池配额低于阈值自动平移">${icon("zap", 11)}<span>自动兜底至 ${escapeHtml(m.modelUsed)}</span></span>` : ""}
                       <span>${fmtHM(m.ts, state)}</span>
                     </div>`
               }
@@ -600,12 +687,14 @@ export function renderMessagesDOM(ctx) {
                   <button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-pin="${i}">${icon("pin", 11)}<span>看板</span></button>
                   ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-cvs="${i}">${icon("fileText", 11)}<span>画布</span></button>` : ""}
                   ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-alt="${i}">${icon("brain", 11)}<span>对比</span></button>` : ""}
+                  ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;color:var(--accent);" data-act-blind="${i}">${icon("sparkles", 11)}<span>盲盒PK</span></button>` : ""}
                   ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-art="${i}">${icon("star", 11)}<span>存成品</span></button>` : ""}
                   <button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-copy="${i}">${icon("copy", 11)}<span>复制</span></button>
                   ${i >= msgs.length - 2 ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-regen="${i}">${icon("refresh", 11)}<span>重说</span></button>` : ""}
                 </div>
-                ${contentBox}
+                ${isBlindVoting ? "" : contentBox}
               </div>
+              ${blindPkHtml}
               ${altHtml}
               ${craftFbHtml}
               ${m.isDeliverable ? `<div><button type="button" class="gb-btn gb-btn-primary" data-act-art="${i}">${icon("check", 14)}<span>一键采纳存入成品库</span></button></div>` : ""}
@@ -844,6 +933,66 @@ export function renderMessagesDOM(ctx) {
       state.forceFullPoll = true;
       renderMessagesDOM(ctx);
       showToast("✅ 已采纳对比版作为正式回复");
+    })
+  );
+  inner.querySelectorAll("[data-act-blind]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const m = msgs[Number(b.dataset.actBlind)];
+      if (!m) return;
+      state.blindPkRunningIds ||= new Set();
+      state.blindPkRunningIds.add(m.id);
+      renderMessagesDOM(ctx);
+      try {
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          { action: "blind_pk_start", threadId: state.activeThreadId, msgId: m.id },
+          { actionLabel: "启动双模型盲盒 PK", showToast }
+        );
+        if (res.ok && res.data?.blindPk) {
+          m.blindPk = res.data.blindPk;
+          showToast("🎲 盲盒擂台已就绪！请盲选甲或乙揭晓模型真身");
+        }
+      } finally {
+        state.blindPkRunningIds.delete(m.id);
+        renderMessagesDOM(ctx);
+      }
+    })
+  );
+  inner.querySelectorAll("[data-blind-vote]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const m = msgs[Number(b.dataset.blindVote)];
+      const vote = b.dataset.vote;
+      if (!m || !vote) return;
+      const res = await callTool(
+        app,
+        "app_msg_action",
+        { action: "blind_pk_vote", threadId: state.activeThreadId, msgId: m.id, vote },
+        { actionLabel: "盲盒投票揭晓", showToast }
+      );
+      if (!res.ok) return;
+      if (res.data?.blindPk) m.blindPk = res.data.blindPk;
+      if (res.data?.blindPkStats) state.blindPkStats = res.data.blindPkStats;
+      renderMessagesDOM(ctx);
+      const winModel = res.data?.blindPk?.winnerModelId;
+      showToast(winModel ? `🎉 揭晓！你盲选胜出的是 ${winModel}` : "🤝 揭晓！本局记为旗鼓相当");
+    })
+  );
+  inner.querySelectorAll("[data-adopt-blind]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const m = msgs[Number(b.dataset.adoptBlind)];
+      if (!m?.blindPk) return;
+      const res = await callTool(
+        app,
+        "app_msg_action",
+        { action: "adopt_blind_pk", threadId: state.activeThreadId, msgId: m.id },
+        { actionLabel: "采纳盲测挑战版", showToast }
+      );
+      if (!res.ok) return;
+      if (res.data?.msg) Object.assign(m, res.data.msg);
+      state.forceFullPoll = true;
+      renderMessagesDOM(ctx);
+      showToast("🏆 已采纳盲测挑战版作为正式回复！");
     })
   );
   inner.querySelectorAll("[data-craft-fb]").forEach((b) =>

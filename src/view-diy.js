@@ -483,6 +483,42 @@ export function renderDiyView(state) {
                   </div>
                 </div>
 
+                ${(() => {
+                  const pkStats =
+                    usage?.blindPkStats ||
+                    state.blindPkStats ||
+                    studio.modelRouting?.blindPkStats ||
+                    null;
+                  const totalPk = Number(pkStats?.totalBattles || 0);
+                  const cWins = Number(pkStats?.winsByPool?.claude || 0);
+                  const gWins = Number(pkStats?.winsByPool?.gemini || 0);
+                  const ties = Number(pkStats?.tieCount || 0);
+                  return `<div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                      <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("sparkles", 14)}<span>双模型匿名盲盒擂台 · 你的真实口味胜率榜</span></div>
+                      <span class="gb-badge-sm" style="color:var(--accent);">累计盲测 ${totalPk} 场</span>
+                    </div>
+                    ${
+                      totalPk > 0
+                        ? `<div class="gb-form-3col" style="gap:8px;">
+                            <div style="padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                              <div style="font-size:11px;color:var(--fg-3);">Claude 盲选胜出</div>
+                              <div style="font-size:18px;font-weight:800;color:var(--accent);margin-top:2px;">${cWins} 场</div>
+                            </div>
+                            <div style="padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                              <div style="font-size:11px;color:var(--fg-3);">Gemini 盲选胜出</div>
+                              <div style="font-size:18px;font-weight:800;color:#8B5CF6;margin-top:2px;">${gWins} 场</div>
+                            </div>
+                            <div style="padding:9px 11px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
+                              <div style="font-size:11px;color:var(--fg-3);">旗鼓相当（平局）</div>
+                              <div style="font-size:18px;font-weight:800;color:#10B981;margin-top:2px;">${ties} 场</div>
+                            </div>
+                          </div>`
+                        : `<div style="font-size:12px;color:var(--fg-3);">在任意伙伴回复气泡上点击「🎲 盲盒PK」，即可开启双模型匿名左右盲测，统计你最吃哪家模型的文风与推理。</div>`
+                    }
+                  </div>`;
+                })()}
+
                 <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
                   <div style="font-weight:700;font-size:13px;">自定义可用模型列表（不再受内置清单限制）</div>
                   ${
@@ -977,6 +1013,7 @@ export async function loadDiyTabData({ app, state, renderMain, showToast = defau
         showToast?.(`⚠️ ${state.diyErrors.models}`);
       } else {
         state.quotaUsage = res.data;
+        if (res.data?.blindPkStats) state.blindPkStats = res.data.blindPkStats;
         state.diyErrors.models = "";
       }
     } finally {

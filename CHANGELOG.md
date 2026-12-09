@@ -4,6 +4,21 @@
 
 ---
 
+## [6.3.0] - 2026-12-08
+
+### 团队分享与高可玩性协作套件（Playability & Team Sharing Suite）
+- **AI 协作段位与五维流派鉴定卡（`src/lib/ai-playability.mjs` & `src/ai-work-review-store.mjs`）**：
+  - 首日零门槛破冰：自动回溯本机近 7 / 30 天多工具（Antigravity / Claude Code / Codex / Cursor / GeminiBot）协作快照，100% 本地脱敏（零代码路径或对话原文外泄）测算五维能力雷达（指令清晰度、首轮稳定度、工具杠杆率、抗错韧性、多模调度力）、综合段位（`SSS` ~ `B`）、8 大实战流派称号及旁观老友锐评。
+  - 弹窗内置纯矢量 SVG 五维雷达与 2x HiDPI Canvas 海报渲染器，支持一键复制高清 PNG 海报直粘飞书群、下载 `.png` 海报以及复制脱敏战报文案。
+- **单角色 `GBROLE1.` 灵魂卡互传 & 一句话 AI 抽卡捏人（`src/modals.js` & `src/server-src.mjs`）**：
+  - `export_card` / `import_card`：支持将任意调教成熟的单角色导出为 `GBROLE1.<deflate+base64url>` 紧凑分享口令（自动剥离私人 `memories`、本机挂载目录并将权限收敛至安全笔记/联网级）；同事粘贴口令即可**增量非破坏领养**（重名自动区分，绝不覆盖现有角色）。
+  - `generate_persona`：新建伙伴弹窗支持输入一句话愿望，由宿主模型自动合成角色名、动物形象、口头禅、凝练/犀利滑块、快捷胶囊与结构化 System Prompt（离线或预算受限时自动走规则合成兜底）。
+- **多角色红蓝修罗场预设 & 双模型匿名盲盒 PK 擂台（`src/lib/arena-presets.mjs`、`src/runner.mjs` & `src/ui/chat.js`）**：
+  - 新增第 3 种群聊协作秩序模式 `arena`（🔥 红蓝修罗场攻防：首轮亮剑 → 中场狙击反驳 → 压轴终审输出必改漏洞与行动清单），并内置 3 套一键组队开局工作坊（**🔥 红蓝军方案修罗场**、**⛓️ 碎碎念转汇报流水线**、**🎬 爆款选题脚本工坊**，幂等复用专职搭子并自动预填开场引导词）。
+  - 消息级 **「🎲 盲盒PK」**（`blind_pk_start` / `blind_pk_vote` / `adopt_blind_pk`）：自动挑选异构模型池同档位挑战者，随机打乱左右位置以「🅰️ 神秘选手甲 vs 🅱️ 神秘选手乙」匿名同台盲测，投票后揭晓真身、支持一键采纳挑战版，并在「DIY → 额度与模型」沉淀个人双模型盲测口味胜率榜。
+
+---
+
 ## [6.2.0] - 2026-12-08
 
 ### 每日 AI 协作复盘（Multi-Tool + Multi-Device Map-Reduce）

@@ -50,6 +50,9 @@ export const TOOL_SCHEMAS = {
         "regenerate",
         "alt_compare",
         "adopt_alt",
+        "blind_pk_start",
+        "blind_pk_vote",
+        "adopt_blind_pk",
         "craft_feedback",
         "confirm_decision",
         "dismiss_decision",
@@ -71,6 +74,7 @@ export const TOOL_SCHEMAS = {
       confidencePct: z.number().min(0).max(100).nullish(),
       reviewAt: z.string().nullish(),
       rationale: z.string().nullish(),
+      vote: z.enum(["A", "B", "tie"]).nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -80,6 +84,9 @@ export const TOOL_SCHEMAS = {
           "regenerate",
           "alt_compare",
           "adopt_alt",
+          "blind_pk_start",
+          "blind_pk_vote",
+          "adopt_blind_pk",
           "craft_feedback",
           "confirm_decision",
           "dismiss_decision",
@@ -93,13 +100,29 @@ export const TOOL_SCHEMAS = {
         });
       }
       if (
-        ["alt_compare", "adopt_alt", "craft_feedback", "confirm_decision", "dismiss_decision"].includes(val.action) &&
+        [
+          "alt_compare",
+          "adopt_alt",
+          "blind_pk_start",
+          "blind_pk_vote",
+          "adopt_blind_pk",
+          "craft_feedback",
+          "confirm_decision",
+          "dismiss_decision",
+        ].includes(val.action) &&
         !String(val.msgId || "").trim()
       ) {
         ctx.addIssue({
           code: "custom",
           path: ["msgId"],
           message: `action=${val.action} 需要 msgId`,
+        });
+      }
+      if (val.action === "blind_pk_vote" && !val.vote) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["vote"],
+          message: "blind_pk_vote 需要 vote (A/B/tie)",
         });
       }
       if (["confirm_decision", "dismiss_decision"].includes(val.action) && !String(val.decisionId || "").trim()) {
@@ -137,20 +160,44 @@ export const TOOL_SCHEMAS = {
         "reject_memory",
         "update_routine",
         "run_routine_now",
+        "export_card",
+        "import_card",
+        "generate_persona",
         "delete",
       ]),
       botId: z.string().nullish(),
       memoryId: z.string().nullish(),
       text: z.string().nullish(),
+      cardToken: z.string().nullish(),
+      includeStyleSamples: z.boolean().nullish(),
+      wish: z.string().nullish(),
+      sectionId: z.string().nullish(),
       data: openObject.optional(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
-      if (val.action !== "create" && !String(val.botId || "").trim()) {
+      if (
+        !["create", "import_card", "generate_persona"].includes(val.action) &&
+        !String(val.botId || "").trim()
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["botId"],
           message: `action=${val.action} 需要 botId`,
+        });
+      }
+      if (val.action === "import_card" && !String(val.cardToken || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["cardToken"],
+          message: "import_card 需要非空 cardToken",
+        });
+      }
+      if (val.action === "generate_persona" && !String(val.wish || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["wish"],
+          message: "generate_persona 需要非空 wish",
         });
       }
     }),
@@ -159,6 +206,7 @@ export const TOOL_SCHEMAS = {
     .object({
       action: z.enum([
         "create",
+        "create_preset",
         "update",
         "toggle_pause_node",
         "toggle_mode",
@@ -167,15 +215,23 @@ export const TOOL_SCHEMAS = {
       ]),
       groupId: z.string().nullish(),
       botId: z.string().nullish(),
+      presetId: z.string().nullish(),
       data: openObject.optional(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
-      if (val.action !== "create" && !String(val.groupId || "").trim()) {
+      if (!["create", "create_preset"].includes(val.action) && !String(val.groupId || "").trim()) {
         ctx.addIssue({
           code: "custom",
           path: ["groupId"],
           message: `action=${val.action} 需要 groupId`,
+        });
+      }
+      if (val.action === "create_preset" && !String(val.presetId || "").trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["presetId"],
+          message: "create_preset 需要非空 presetId",
         });
       }
     }),
@@ -520,6 +576,7 @@ export const TOOL_SCHEMAS = {
         "ai_work_read",
         "ai_work_generate",
         "ai_work_trend",
+        "ai_work_tier_card",
         "ai_work_push_feishu",
       ]),
       yearMonth: z.string().nullish(),

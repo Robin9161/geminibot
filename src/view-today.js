@@ -1,6 +1,7 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
 import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
+import { openTierCardModal } from "./modals.js";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
 import {
   findBotByRole,
@@ -37,6 +38,9 @@ function renderTodayAiWorkCard(state) {
           ${stale ? `<span class="gb-badge-sm" style="color:#F59E0B;">⚠️ 有新设备日志待合并</span>` : ""}
         </div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          <button type="button" id="today-aiw-tier" class="gb-btn" style="border-color:var(--accent);color:var(--accent);">
+            <span>🪪 协作段位卡</span>
+          </button>
           ${
             stale
               ? `<button type="button" id="today-aiw-merge" class="gb-btn" ${busy ? "disabled" : ""} style="border-color:rgba(245,158,11,0.55);color:#F59E0B;">${icon("refresh", 13)}<span>${busy ? "合并中…" : "合并重生成"}</span></button>`
@@ -352,8 +356,11 @@ export function renderTodayView(state) {
         cardsCfg.roster !== false
           ? `<div>
               <div style="font-size:12.5px;font-weight:600;color:var(--fg-2);margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-                <span class="gb-row-inline">${icon("users", 14)}<span>我的伙伴（点头像改设定，点名字直接聊）</span></span>
-                <button type="button" id="today-new-bot" class="gb-mini-btn">${icon("plus", 13)}<span>新建伙伴</span></button>
+                <span class="gb-row-inline">${icon("users", 14)}<span>我的伙伴（点头像改设定/生成分享卡，点名字直接聊）</span></span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button type="button" id="today-new-arena" class="gb-mini-btn" style="color:var(--accent);">🔥 红蓝修罗场 / 工坊</button>
+                  <button type="button" id="today-new-bot" class="gb-mini-btn">${icon("plus", 13)}<span>捏人 / 领养口令</span></button>
+                </div>
               </div>
               ${
                 activeBots.length
@@ -634,9 +641,13 @@ export function bindTodayView(ctx) {
     }
   };
   host.querySelector("#today-aiw-open")?.addEventListener("click", openAiWorkView);
+  host.querySelector("#today-aiw-tier")?.addEventListener("click", () => {
+    void openTierCardModal({ app, state, renderModalHost: ctx.renderModalHost, showToast, days: 7 });
+  });
   host.querySelector("#today-aiw-gen")?.addEventListener("click", (e) => void runTodayAiWorkGen(e.currentTarget));
   host.querySelector("#today-aiw-merge")?.addEventListener("click", (e) => void runTodayAiWorkGen(e.currentTarget));
   host.querySelector("#today-new-bot")?.addEventListener("click", () => ctx.openNewBotModal?.());
+  host.querySelector("#today-new-arena")?.addEventListener("click", () => ctx.openNewGroupModal?.());
 
   const capIn = host.querySelector("#today-cap-in");
   const sendCapture = async (targetBotId = null) => {

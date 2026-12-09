@@ -1,6 +1,7 @@
 import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
 import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
+import { openTierCardModal } from "./modals.js";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
 import { getFrontendTz, renderViewFeedback, showToast as defaultShowToast, startFollowupChatForAiWorkReview } from "./ui/common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached, sanitizeHexColor } from "./ui/markdown.js";
@@ -674,6 +675,7 @@ function renderAiWorkPanel(state) {
           </select>
         </div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          <button type="button" id="aiw-open-tier-card" class="gb-btn" style="border-color:var(--accent);color:var(--accent);"><span>🪪 协作段位卡</span></button>
           <button type="button" id="aiw-sync-snap" class="gb-btn" ${state.aiWorkSyncing ? "disabled" : ""}>${icon("refresh", 13)}<span>${state.aiWorkSyncing ? "采集中…" : "同步本机日志"}</span></button>
           <button type="button" id="aiw-generate" class="gb-btn gb-btn-primary" ${state.aiWorkGenerating ? "disabled" : ""}>${icon("sparkles", 13)}<span>${state.aiWorkGenerating ? "生成中…" : doc ? "重新生成" : "生成当天复盘"}</span></button>
           ${doc ? `<button type="button" id="aiw-push-feishu" class="gb-btn">${icon("send", 13)}<span>推飞书摘要</span></button>` : ""}
@@ -1121,6 +1123,9 @@ export function bindCalendarView(ctx) {
     });
   }
   host.querySelector("#aiw-load-retry")?.addEventListener("click", () => void loadAiWorkReviewData(ctx));
+  host.querySelector("#aiw-open-tier-card")?.addEventListener("click", () => {
+    void openTierCardModal({ app, state, renderModalHost: ctx.renderModalHost, showToast, days: 7 });
+  });
   host.querySelector("#aiw-date-input")?.addEventListener("change", (e) => {
     const picked = String(e.target.value || "").trim();
     if (picked) {

@@ -1026,7 +1026,7 @@ describe("Phase 10 · Batch 2 飞书单机器人 @设备 派单、多设备协�
           GEMINIBOT_SECRETS_FILE: path.join(cfg1, "secrets.json"),
         }),
       });
-      assert.equal(mcp1.initResp.result.serverInfo.version, "6.2.0");
+      assert.equal(mcp1.initResp.result.serverInfo.version, "6.3.0");
       const listRes = await mcp1.listTools();
       assert.equal(listRes.result.tools.length, 24);
       assert.equal(

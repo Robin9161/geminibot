@@ -219,7 +219,7 @@ function sanitizeGroup(raw) {
     avatarId: String(raw.avatarId || "topic").slice(0, 32),
     avatarShape: String(raw.avatarShape || "sparkle").slice(0, 24),
     color: sanitizeColor(raw.color, "#8b5cf6"),
-    mode: raw.mode === "pipeline" ? "pipeline" : "discuss",
+    mode: raw.mode === "pipeline" ? "pipeline" : raw.mode === "arena" ? "arena" : "discuss",
     pinned: Boolean(raw.pinned),
     unreadCount: 0,
     description: String(raw.description || "").slice(0, 400),

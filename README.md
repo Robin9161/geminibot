@@ -2,13 +2,13 @@
 
 <img src="./assets/logo.svg" width="84" height="84" alt="GeminiBot Logo" />
 
-# GeminiBot v6.1.0
+# GeminiBot v6.3.0
 
-**装进 Antigravity 侧边栏的本地「Grok Bot」型多角色协作、长期自我认知与多设备协同工作台**
+**装进 Antigravity 侧边栏的本地「Grok Bot」型多角色协作、长期自我认知、AI 协作复盘与团队高可玩性工作台**
 
-复用软件内置模型额度（免额外订阅费用） · 本地 Markdown 优先 · 跨记录自我剖析 · 决策预测与 Brier 校准 · NAS 异构双向同步 · 单飞书机器人 `@设备` 派单
+复用软件内置模型额度（免额外订阅费用） · 本地 Markdown 优先 · 每日多工具 AI 协作复盘与五维段位卡 · 单角色 `GBROLE1.` 口令互传 · 红蓝军修罗场 & 双模型盲盒 PK · NAS 异构双向同步 · 单飞书机器人 `@设备` 派单
 
-[![Version](https://img.shields.io/badge/version-6.1.0-E87D3E.svg)](#)
+[![Version](https://img.shields.io/badge/version-6.3.0-E87D3E.svg)](#)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.5.0-10B981.svg)](#)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-6366F1.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-64748B.svg)](#)

@@ -33,6 +33,7 @@ import {
   stripToolWrappers,
 } from "../src/lib/ai-work-collectors.mjs";
 import { createStarterStore } from "../src/lib/store-manager.mjs";
+import { getLocalDate } from "../src/lib/time.mjs";
 import { TOOL_SCHEMAS, validateToolArgs } from "../src/lib/tool-schema.mjs";
 import { TOOLS_MANIFEST } from "../src/lib/tools-manifest.mjs";
 import { collectSyncFiles, shouldSkipSyncPath } from "../src/nas-sync.mjs";
@@ -719,6 +720,7 @@ describe("Phase 11 · 每日 AI 协作复盘（多工具 + 多设备 + 闭环）
       assert.equal(validateToolArgs("app_insights", { action: act }).ok, true);
     }
 
+    const shanghaiToday = getLocalDate(Date.now(), "Asia/Shanghai");
     const ws = await createTmpWorkspace({ prefix: "gb-p11-mcp-" });
     const fakeAgyDir = path.join(ws.dir, "_fake_agy");
     const brainDir = path.join(ws.dir, "_mcp_ag_brain");
@@ -727,14 +729,14 @@ describe("Phase 11 · 每日 AI 协作复盘（多工具 + 多设备 + 闭环）
     await fs.writeFile(
       path.join(sessDir, "transcript.jsonl"),
       [
-        JSON.stringify({ source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-12-08T10:00:00Z", content: "MCP 闭环生成测试" }),
-        JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-08T10:01:00Z", model: "gemini-4-neon-medium", tool_calls: [{ name: "read_file" }] }),
+        JSON.stringify({ source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: `${shanghaiToday}T04:00:00Z`, content: "MCP 闭环生成测试" }),
+        JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: `${shanghaiToday}T04:01:00Z`, model: "gemini-4-neon-medium", tool_calls: [{ name: "read_file" }] }),
       ].join("\n"),
       "utf-8"
     );
 
     const fakeResponse =
-      "# 每日 AI 协作复盘（2026-12-08）\n\n## 一、干了什么\n跑通 MCP。\n\n## 二、做的好的部分\n1. 快。\n\n## 三、存在的问题\n### 1、问题一：样本少\n- **存在的问题**：仅1会话\n- **证据**：mcp-s1\n- **第一性原理拆解**：样少\n- **正确思路应该是怎么样的**：多积累\n\n## 四、总结\n- 继续保持\n<ai-work-meta>{\"oneLineSummary\":\"MCP全链路闭环通过\",\"problemTitles\":[\"样本少\"],\"problemTags\":[\"测试标签\"],\"actionItems\":[\"继续积累真实样本\"]}</ai-work-meta>";
+      `# 每日 AI 协作复盘（${shanghaiToday}）\n\n## 一、干了什么\n跑通 MCP。\n\n## 二、做的好的部分\n1. 快。\n\n## 三、存在的问题\n### 1、问题一：样本少\n- **存在的问题**：仅1会话\n- **证据**：mcp-s1\n- **第一性原理拆解**：样少\n- **正确思路应该是怎么样的**：多积累\n\n## 四、总结\n- 继续保持\n<ai-work-meta>{"oneLineSummary":"MCP全链路闭环通过","problemTitles":["样本少"],"problemTags":["测试标签"],"actionItems":["继续积累真实样本"]}</ai-work-meta>`;
 
     const fake = await createFakeAgy({ dir: fakeAgyDir, config: { responseText: fakeResponse } });
     let mcp = null;
@@ -755,23 +757,23 @@ describe("Phase 11 · 每日 AI 协作复盘（多工具 + 多设备 + 闭环）
       });
 
       const syncRes = (
-        await mcp.callTool("app_insights", { action: "ai_work_sync_snapshot", date: "2026-12-08", force: true })
+        await mcp.callTool("app_insights", { action: "ai_work_sync_snapshot", date: shanghaiToday, force: true })
       ).result.structuredContent;
       assert.equal(syncRes.ok, true);
       assert.equal(syncRes.empty, false);
 
       const genRes = (
-        await mcp.callTool("app_insights", { action: "ai_work_generate", date: "2026-12-08" })
+        await mcp.callTool("app_insights", { action: "ai_work_generate", date: shanghaiToday })
       ).result.structuredContent;
       assert.equal(genRes.ok, true);
-      assert.equal(genRes.relPath, "reviews/ai-work/2026-12-08.md");
+      assert.equal(genRes.relPath, `reviews/ai-work/${shanghaiToday}.md`);
       assert.equal(genRes.review.frontmatter.oneLineSummary, "MCP全链路闭环通过");
 
       const listRes = (await mcp.callTool("app_insights", { action: "ai_work_list" })).result.structuredContent;
       assert.equal(listRes.ok, true);
       assert.equal(listRes.reviews.length, 1);
 
-      const readRes = (await mcp.callTool("app_insights", { action: "ai_work_read", date: "2026-12-08" })).result.structuredContent;
+      const readRes = (await mcp.callTool("app_insights", { action: "ai_work_read", date: shanghaiToday })).result.structuredContent;
       assert.equal(readRes.ok, true);
       assert.ok(readRes.review.body.includes("MCP"));
 
