@@ -5,8 +5,10 @@ import { bindModalDOM, renderModal } from "./modals.js";
 import {
   callTool,
   createPollController,
+  mergeMessagesById,
   refreshBootstrap as apiRefreshBootstrap,
   refreshDrawerIndex as apiRefreshDrawerIndex,
+  warmTopThreadsInIdle,
 } from "./ui/api.js";
 import { renderHeaderDOM, renderMessagesDOM, renderPipeRailDOM, renderPollBannerDOM } from "./ui/chat.js";
 import {
@@ -30,7 +32,12 @@ import {
   renderOnboardingHost,
 } from "./ui/shell.js";
 import { renderSidebarDOM } from "./ui/sidebar.js";
-import { createInitialState, setThreadDraft } from "./ui/state.js";
+import {
+  createInitialState,
+  getCachedThreadSnapshot,
+  setCachedThreadSnapshot,
+  setThreadDraft,
+} from "./ui/state.js";
 import { loadAtlasData, loadAtlasDecisionsData } from "./view-atlas.js";
 import { loadAiWorkReviewData, loadCalendarData } from "./view-calendar.js";
 import { loadDiyTabData } from "./view-diy.js";
@@ -121,6 +128,15 @@ const pollController = createPollController({
       }
     }
 
+    if (state.activeThreadId) {
+      setCachedThreadSnapshot(state, state.activeThreadId, {
+        messages: state.messages,
+        hasMore: state.threadHasMore,
+        totalCount: state.threadTotalCount,
+        activeJob: state.activeJob,
+      });
+    }
+
     renderSidebar();
     renderPollBannerDOM(getChatCtx());
     renderPipeRailDOM(getChatCtx());
@@ -174,8 +190,20 @@ async function selectThread(threadId, isGroup, forceScroll = true) {
   if (prevInput && state.activeThreadId) {
     setThreadDraft(state, state.activeThreadId, prevInput.value);
   }
+  if (state.activeThreadId && state.messages?.length) {
+    setCachedThreadSnapshot(state, state.activeThreadId, {
+      messages: state.messages,
+      hasMore: state.threadHasMore,
+      totalCount: state.threadTotalCount,
+      activeJob: state.activeJob,
+    });
+  }
 
   pollController.stop();
+  const reqSeq = (state.selectThreadSeq = (state.selectThreadSeq || 0) + 1);
+  const mustFull = Boolean(state.forceFullPoll);
+  if (mustFull) state.forceFullPoll = false;
+
   state.view = "chat";
   state.activeThreadId = threadId;
   state.activeIsGroup = Boolean(isGroup);
@@ -183,15 +211,92 @@ async function selectThread(threadId, isGroup, forceScroll = true) {
   state.hasUnreadBelow = false;
   state.pollErrorCount = 0;
   state.pollError = "";
+  state.loadingOlderMessages = false;
+  state.viewErrors.chat = "";
+
+  const ent = getActiveEntity(state);
+  if (ent && ent.unreadCount) ent.unreadCount = 0;
+
+  const cached = !mustFull ? getCachedThreadSnapshot(state, threadId) : null;
+  if (cached) {
+    state.messages = cached.messages;
+    state.threadHasMore = cached.hasMore;
+    state.threadTotalCount = cached.totalCount;
+    state.activeJob = state.activeJobs?.[threadId] || cached.activeJob || null;
+    state.viewLoading.chat = false;
+    renderAll();
+    if (forceScroll) scrollToBottom();
+
+    const lastRealMsg = [...state.messages].reverse().find((m) => m?.id && !m.optimistic);
+    const sinceId = lastRealMsg?.id || null;
+    let res = await callTool(
+      app,
+      "app_get_thread",
+      { threadId, markRead: true, ...(sinceId ? { sinceId } : {}) },
+      { silent: true }
+    );
+    if (state.selectThreadSeq !== reqSeq || state.activeThreadId !== threadId || state.view !== "chat") return;
+
+    if (res.ok) {
+      let d = res.data || {};
+      const realPrevCount = state.messages.filter((m) => !m?.optimistic).length;
+      let hadNew = false;
+
+      if (sinceId && typeof d.totalCount === "number" && d.totalCount < realPrevCount) {
+        const fullRes = await callTool(app, "app_get_thread", { threadId, markRead: true }, { silent: true });
+        if (state.selectThreadSeq !== reqSeq || state.activeThreadId !== threadId || state.view !== "chat") return;
+        if (fullRes.ok) {
+          d = fullRes.data || {};
+          const optPending = state.messages.filter((m) => m?.optimistic);
+          state.messages = mergeMessagesById(d.messages || [], optPending);
+          state.threadHasMore = Boolean(d.hasMore);
+          hadNew = true;
+        }
+      } else if (!sinceId) {
+        const optPending = state.messages.filter((m) => m?.optimistic);
+        const incoming = d.messages || [];
+        hadNew = incoming.length !== realPrevCount;
+        state.messages = mergeMessagesById(incoming, optPending);
+        state.threadHasMore = Boolean(d.hasMore);
+      } else if (Array.isArray(d.messages) && d.messages.length > 0) {
+        hadNew = true;
+        state.messages = mergeMessagesById(state.messages, d.messages);
+      }
+
+      state.threadTotalCount = Number(d.totalCount ?? state.messages.length);
+      const prevJobKey = `${state.activeJob?.jobId || ""}:${state.activeJob?.status || ""}:${state.activeJob?.streamText?.length || 0}`;
+      state.activeJob = d.activeJob || null;
+      if (d.activeJobs) state.activeJobs = d.activeJobs;
+      const nextJobKey = `${state.activeJob?.jobId || ""}:${state.activeJob?.status || ""}:${state.activeJob?.streamText?.length || 0}`;
+
+      setCachedThreadSnapshot(state, threadId, {
+        messages: state.messages,
+        hasMore: state.threadHasMore,
+        totalCount: state.threadTotalCount,
+        activeJob: state.activeJob,
+      });
+
+      renderSidebar();
+      if (hadNew || prevJobKey !== nextJobKey) {
+        renderHeaderDOM(getChatCtx());
+        renderPipeRailDOM(getChatCtx());
+        renderMessagesDOM(getChatCtx());
+        if (hadNew && forceScroll) scrollToBottom();
+      }
+    }
+    pollController.schedule();
+    return;
+  }
+
+  state.messages = [];
+  state.activeJob = state.activeJobs?.[threadId] || null;
   state.threadHasMore = false;
   state.threadTotalCount = 0;
-  state.loadingOlderMessages = false;
   state.viewLoading.chat = true;
-  state.viewErrors.chat = "";
   renderAll();
 
   const res = await callTool(app, "app_get_thread", { threadId, markRead: true }, { actionLabel: "加载对话记录", showToast });
-  if (state.activeThreadId !== threadId || state.view !== "chat") return;
+  if (state.selectThreadSeq !== reqSeq || state.activeThreadId !== threadId || state.view !== "chat") return;
 
   state.viewLoading.chat = false;
   if (!res.ok) {
@@ -208,9 +313,12 @@ async function selectThread(threadId, isGroup, forceScroll = true) {
   state.threadTotalCount = Number(d.totalCount ?? state.messages.length);
   state.activeJob = d.activeJob || null;
   if (d.activeJobs) state.activeJobs = d.activeJobs;
-
-  const ent = getActiveEntity(state);
-  if (ent) ent.unreadCount = 0;
+  setCachedThreadSnapshot(state, threadId, {
+    messages: state.messages,
+    hasMore: state.threadHasMore,
+    totalCount: state.threadTotalCount,
+    activeJob: state.activeJob,
+  });
 
   renderAll();
   if (forceScroll) scrollToBottom();
@@ -287,11 +395,13 @@ async function boot(initialThreadId) {
     state.view = "today";
     renderAll();
   }
+  warmTopThreadsInIdle({ app, state });
 }
 
 bindGlobalShortcuts({
   app,
   state,
+  setView,
   renderAll,
   renderModalHost,
   renderDrawerDOM,

@@ -530,6 +530,9 @@ export async function createDecisionRecord(
   return record;
 }
 
+const MAX_DECISION_FILE_CACHE = 512;
+const decisionFileRecordCache = new Map();
+
 export async function listDecisionRecords({
   workspaceDir = getWorkspaceDir(),
   kind = null,
@@ -556,16 +559,28 @@ export async function listDecisionRecords({
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith(".md")) {
         try {
           const { absPath } = await resolveDecisionFilePath(rel, workspaceDir);
-          const [raw, st] = await Promise.all([
-            fs.readFile(absPath, "utf-8"),
-            fs.stat(absPath).catch(() => null),
-          ]);
-          const parsed = parseDecisionFrontmatter(raw);
-          const rec = buildRecordFromParsed(parsed, {
-            relPath: rel,
-            fileName: ent.name,
-            mtimeMs: st?.mtimeMs || 0,
-          });
+          const st = await fs.stat(absPath).catch(() => null);
+          if (!st) continue;
+          const cacheKey = `${absPath}::${rel}`;
+          const hit = decisionFileRecordCache.get(cacheKey);
+          let rec;
+          if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+            rec = { ...hit.rec };
+          } else {
+            const raw = await fs.readFile(absPath, "utf-8");
+            const parsed = parseDecisionFrontmatter(raw);
+            rec = buildRecordFromParsed(parsed, {
+              relPath: rel,
+              fileName: ent.name,
+              mtimeMs: st.mtimeMs || 0,
+            });
+            if (decisionFileRecordCache.size >= MAX_DECISION_FILE_CACHE && !decisionFileRecordCache.has(cacheKey)) {
+              const oldest = decisionFileRecordCache.keys().next().value;
+              if (oldest !== undefined) decisionFileRecordCache.delete(oldest);
+            }
+            decisionFileRecordCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, rec });
+            rec = { ...rec };
+          }
           if (kind && rec.kind !== kind) continue;
           if (status && rec.status !== status) continue;
           records.push(rec);

@@ -1,6 +1,55 @@
 import { getLocalNow } from "../lib/time.mjs";
 
 export const DRAFT_KEY_PREFIX = "geminibot:draft:";
+export const MAX_THREAD_CACHE_ENTRIES = 32;
+
+export function getCachedThreadSnapshot(state, threadId) {
+  if (!state?.threadCache || !threadId) return null;
+  const hit = state.threadCache.get(threadId);
+  if (!hit) return null;
+  return {
+    messages: Array.isArray(hit.messages) ? [...hit.messages] : [],
+    hasMore: Boolean(hit.hasMore),
+    totalCount: Number(hit.totalCount ?? (hit.messages || []).length),
+    activeJob: hit.activeJob || null,
+    updatedAt: hit.updatedAt || 0,
+  };
+}
+
+export function setCachedThreadSnapshot(state, threadId, snapshot = {}) {
+  if (!state || !threadId) return;
+  state.threadCache ||= new Map();
+  if (state.threadCache.has(threadId)) {
+    state.threadCache.delete(threadId);
+  } else if (state.threadCache.size >= MAX_THREAD_CACHE_ENTRIES) {
+    const oldestKey = state.threadCache.keys().next().value;
+    if (oldestKey !== undefined) state.threadCache.delete(oldestKey);
+  }
+  const msgs = Array.isArray(snapshot.messages) ? [...snapshot.messages] : [];
+  state.threadCache.set(threadId, {
+    messages: msgs,
+    hasMore: Boolean(snapshot.hasMore),
+    totalCount: Number(snapshot.totalCount ?? msgs.length),
+    activeJob: snapshot.activeJob || null,
+    updatedAt: Date.now(),
+  });
+}
+
+export function removeMessageFromThreadState(state, threadId, msgId) {
+  if (!state || !msgId) return;
+  if (state.activeThreadId === threadId && Array.isArray(state.messages)) {
+    state.messages = state.messages.filter((m) => m?.id !== msgId);
+  }
+  if (threadId && state.threadCache?.has(threadId)) {
+    const snap = state.threadCache.get(threadId);
+    const filtered = (snap.messages || []).filter((m) => m?.id !== msgId);
+    state.threadCache.set(threadId, {
+      ...snap,
+      messages: filtered,
+      totalCount: Math.max(0, Number(snap.totalCount || filtered.length) - (snap.messages.length - filtered.length)),
+    });
+  }
+}
 
 function getSafeStorage(storageOverride = null) {
   if (storageOverride) return storageOverride;
@@ -222,6 +271,8 @@ export function createInitialState() {
     onboardingDraft: null,
     activeThreadId: null,
     activeIsGroup: false,
+    selectThreadSeq: 0,
+    threadCache: new Map(),
     messages: [],
     threadHasMore: false,
     threadTotalCount: 0,

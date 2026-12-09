@@ -1639,39 +1639,60 @@ export async function deleteArtifact(id) {
   });
 }
 
+const MAX_MD_FILE_SUMMARY_CACHE = 1024;
+const mdFileSummaryCache = new Map();
+
 export async function listMdFiles(subDir, sortDesc = true, { workspaceDir = getWorkspaceDir() } = {}) {
   const dir = safeResolve(subDir, workspaceDir);
   const names = await fs.readdir(dir).catch(() => []);
-  const out = [];
-  for (const fn of names) {
-    if (!fn.endsWith(".md")) continue;
-    const fp = path.join(dir, fn);
-    const st = await fs.stat(fp);
-    const raw = await fs.readFile(fp, "utf-8");
-    const { hasFrontmatter, frontmatter, body } = parseDiaryFrontmatter(raw);
-    const firstHeading = (body.match(/^#\s+(.+)$/m)?.[1] || fn.replace(/\.md$/, "")).trim();
-    const inlineTags = parseInlineBodyTags(body);
-    const tags = [...new Set([...(frontmatter.tags || []), ...inlineTags])];
-    const preview = body
-      .replace(/^<!--.*?-->\s*/s, "")
-      .replace(/^#.*$/gm, "")
-      .replace(/[*>`#-]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 120);
-    out.push({
-      relPath: `${subDir}/${fn}`,
-      absPath: fp,
-      fileName: fn,
-      date: fn.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || frontmatter.date || "",
-      title: firstHeading,
-      tags,
-      mood: hasFrontmatter ? frontmatter.mood : null,
-      private: hasFrontmatter ? Boolean(frontmatter.private) : false,
-      preview,
-      mtimeMs: st.mtimeMs,
-    });
-  }
+  const mdNames = names.filter((fn) => fn.endsWith(".md"));
+  if (!mdNames.length) return [];
+
+  const parsedItems = await Promise.all(
+    mdNames.map(async (fn) => {
+      const fp = path.join(dir, fn);
+      const st = await fs.stat(fp).catch(() => null);
+      if (!st) return null;
+      const cacheKey = `${fp}::${subDir}`;
+      const hit = mdFileSummaryCache.get(cacheKey);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        return { ...hit.item, tags: [...hit.item.tags] };
+      }
+      const raw = await fs.readFile(fp, "utf-8").catch(() => null);
+      if (raw === null) return null;
+      const { hasFrontmatter, frontmatter, body } = parseDiaryFrontmatter(raw);
+      const firstHeading = (body.match(/^#\s+(.+)$/m)?.[1] || fn.replace(/\.md$/, "")).trim();
+      const inlineTags = parseInlineBodyTags(body);
+      const tags = [...new Set([...(frontmatter.tags || []), ...inlineTags])];
+      const preview = body
+        .replace(/^<!--.*?-->\s*/s, "")
+        .replace(/^#.*$/gm, "")
+        .replace(/[*>`#-]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+      const item = {
+        relPath: `${subDir}/${fn}`,
+        absPath: fp,
+        fileName: fn,
+        date: fn.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || frontmatter.date || "",
+        title: firstHeading,
+        tags,
+        mood: hasFrontmatter ? frontmatter.mood : null,
+        private: hasFrontmatter ? Boolean(frontmatter.private) : false,
+        preview,
+        mtimeMs: st.mtimeMs,
+      };
+      if (mdFileSummaryCache.size >= MAX_MD_FILE_SUMMARY_CACHE && !mdFileSummaryCache.has(cacheKey)) {
+        const oldestKey = mdFileSummaryCache.keys().next().value;
+        if (oldestKey !== undefined) mdFileSummaryCache.delete(oldestKey);
+      }
+      mdFileSummaryCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, item });
+      return { ...item, tags: [...item.tags] };
+    })
+  );
+
+  const out = parsedItems.filter(Boolean);
   out.sort((a, b) =>
     sortDesc
       ? b.fileName.localeCompare(a.fileName, "zh-CN")

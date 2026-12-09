@@ -1,7 +1,28 @@
 const formatterCache = new Map();
+const validTzCache = new Map();
+let cachedSystemTimezone = null;
+
+function getDateTimeFormatter(timeZone) {
+  let fmt = formatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    if (formatterCache.size > 64) formatterCache.clear();
+    formatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
 
 /**
- * 校验字符串是否为合法 IANA 时区名称。
+ * 校验字符串是否为合法 IANA 时区名称（带内存缓存，避免高频重复实例化 Intl.DateTimeFormat）。
  * @param {unknown} tz
  * @returns {boolean}
  */
@@ -9,12 +30,18 @@ export function isValidTimezone(tz) {
   if (typeof tz !== "string") return false;
   const trimmed = tz.trim();
   if (!trimmed) return false;
+  const cached = validTzCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let valid = false;
   try {
-    new Intl.DateTimeFormat("en-CA", { timeZone: trimmed });
-    return true;
+    getDateTimeFormatter(trimmed);
+    valid = true;
   } catch {
-    return false;
+    valid = false;
   }
+  if (validTzCache.size > 128) validTzCache.clear();
+  validTzCache.set(trimmed, valid);
+  return valid;
 }
 
 /**
@@ -22,11 +49,16 @@ export function isValidTimezone(tz) {
  * @returns {string}
  */
 export function getSystemTimezone() {
+  if (cachedSystemTimezone) return cachedSystemTimezone;
   try {
     const sys = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (sys && isValidTimezone(sys)) return sys;
+    if (sys && isValidTimezone(sys)) {
+      cachedSystemTimezone = sys;
+      return sys;
+    }
   } catch {}
-  return "Asia/Shanghai";
+  cachedSystemTimezone = "Asia/Shanghai";
+  return cachedSystemTimezone;
 }
 
 let configuredTimezone = null;
@@ -36,7 +68,7 @@ let configuredTimezone = null;
  * @returns {string}
  */
 export function getConfiguredTimezone() {
-  if (configuredTimezone && isValidTimezone(configuredTimezone)) {
+  if (configuredTimezone) {
     return configuredTimezone;
   }
   return getSystemTimezone();
@@ -54,25 +86,6 @@ export function setConfiguredTimezone(tz) {
     configuredTimezone = null;
   }
   return getConfiguredTimezone();
-}
-
-function getDateTimeFormatter(timeZone) {
-  let fmt = formatterCache.get(timeZone);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    });
-    if (formatterCache.size > 32) formatterCache.clear();
-    formatterCache.set(timeZone, fmt);
-  }
-  return fmt;
 }
 
 /**

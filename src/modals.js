@@ -4,6 +4,7 @@ import { ARENA_GROUP_PRESETS, buildRadarSvgMarkup, TIER_RADAR_AXES } from "./lib
 import { detectModelPool } from "./lib/quota-core.mjs";
 import { callTool } from "./ui/api.js";
 import {
+  applyStudioTheme,
   attachFocusTrap,
   closeConfirmDialog,
   getFocusableElements,
@@ -277,17 +278,83 @@ function renderTierCardPosterCanvas(card) {
 
 export function getCmdEntries(state, query = "") {
   const q = String(query || "").trim().toLowerCase();
-  return [
-    { iconName: "sun", title: "回到「今日」", sub: "随手记 · 我的伙伴 · 最近记录", act: "view:today" },
-    { iconName: "sparkles", title: "生成「AI 协作流派段位卡」", sub: "近 7 天多工具五维雷达 · 毒舌锐评 · 一键复制海报发群", act: "modal:tier_card" },
-    { iconName: "users", title: "开启「红蓝军修罗场 / 接力工坊」", sub: "一键组建3角色方案攻防评审团或周报脱水流水线", act: "modal:group" },
-    { iconName: "user", title: "打开「我的画像」", sub: "整理的个人特点 · 手动修改 · 出处核对", act: "view:atlas" },
-    { iconName: "calendar", title: "打开「阅历」", sub: "按天翻看 · 跨天总结 · 月度统计", act: "view:calendar" },
-    { iconName: "sliders", title: "打开「DIY 设置」", sub: "外观皮肤 · 我的资料 · 连飞书 · NAS 备份", act: "view:diy" },
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const all = [
+    {
+      iconName: "sun",
+      title: "回到「今日」",
+      sub: "随手记 · 我的伙伴 · 最近记录",
+      keywords: "today home 今日 首页 随手记",
+      act: "view:today",
+    },
+    {
+      iconName: "sparkles",
+      title: "生成「AI 协作流派段位卡」",
+      sub: "近 7 天多工具五维雷达 · 毒舌锐评 · 一键复制海报发群",
+      keywords: "tier card radar 段位 流派 雷达 战报 晒卡",
+      act: "modal:tier_card",
+    },
+    {
+      iconName: "plus",
+      title: "新建 AI 伙伴 / 一句话捏人 / 领养口令",
+      sub: "支持 AI 抽卡生成灵魂人设或粘贴 GBROLE1 口令一键领养",
+      keywords: "new create bot role grole1 新建 角色 伙伴 捏人 抽卡 口令 领养",
+      act: "modal:bot",
+    },
+    {
+      iconName: "users",
+      title: "开启「红蓝军修罗场 / 接力工坊」",
+      sub: "一键组建3角色方案攻防评审团或周报脱水流水线",
+      keywords: "group arena pipeline 群聊 修罗场 红蓝 接力 流水线",
+      act: "modal:group",
+    },
+    {
+      iconName: "compass",
+      title: "打开「每日 AI 协作复盘」",
+      sub: "汇总本机多 AI 工具实战轨迹 · 旁观者第一性原理拆解",
+      keywords: "ai work review 复盘 日志 总结 效率",
+      act: "view:ai_work",
+    },
+    {
+      iconName: "user",
+      title: "打开「我的画像」",
+      sub: "整理的个人特点 · 手动修改 · 出处核对",
+      keywords: "atlas persona profile 画像 人物志 决策 校准",
+      act: "view:atlas",
+    },
+    {
+      iconName: "calendar",
+      title: "打开「阅历」",
+      sub: "按天翻看 · 跨天总结 · 月度统计",
+      keywords: "calendar history insights 阅历 日历 统计 月报",
+      act: "view:calendar",
+    },
+    {
+      iconName: "sliders",
+      title: "打开「DIY 设置」",
+      sub: "外观皮肤 · 我的资料 · 连飞书 · NAS 备份",
+      keywords: "diy settings config feishu nas 设置 配置 飞书 备份 模型",
+      act: "view:diy",
+    },
+    {
+      iconName: state?.studio?.theme === "paper" ? "moon" : "sun",
+      title: state?.studio?.theme === "paper" ? "切换为「深石墨」暗色主题" : "切换为「暖纸白」亮色主题",
+      sub: "零延迟即时切换全局工作台视觉皮肤",
+      keywords: "theme dark light paper graphite 主题 皮肤 暗色 亮色 深色 暖纸白",
+      act: "act:toggle_theme",
+    },
+    {
+      iconName: state?.privacyMode ? "eye" : "eyeOff",
+      title: state?.privacyMode ? "关闭防偷窥隐私遮罩" : "开启防偷窥隐私遮罩",
+      sub: "工位投屏或同事路过时一键模糊私密日记与复盘",
+      keywords: "privacy blur mask 隐私 遮罩 防偷窥 模糊",
+      act: "act:toggle_privacy",
+    },
     ...(state.groups || []).map((g) => ({
       iconName: "users",
       title: `群聊：${g.name}`,
-      sub: g.mode === "pipeline" ? "按顺序接力" : "自由讨论",
+      sub: g.mode === "pipeline" ? "按顺序接力" : g.mode === "arena" ? "🔥 红蓝修罗场" : "自由讨论",
+      keywords: `group 群 ${g.mode || ""} ${g.description || ""}`,
       act: `grp:${g.id}`,
     })),
     ...(state.bots || [])
@@ -296,9 +363,29 @@ export function getCmdEntries(state, query = "") {
         iconName: "message",
         title: `对话：${b.name}`,
         sub: `${b.speciesLabel || ""} · ${b.tagline || ""}`,
+        keywords: `bot chat 伙伴 对话 ${b.id || ""}`,
         act: `bot:${b.id}`,
       })),
-  ].filter((e) => !q || `${e.title} ${e.sub}`.toLowerCase().includes(q));
+  ];
+
+  if (!tokens.length) return all;
+
+  const scored = [];
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    const titleLower = e.title.toLowerCase();
+    const hay = `${titleLower} ${String(e.sub || "").toLowerCase()} ${String(e.keywords || "").toLowerCase()}`;
+    if (!tokens.every((tk) => hay.includes(tk))) continue;
+    let score = 0;
+    for (const tk of tokens) {
+      if (titleLower.startsWith(tk)) score += 6;
+      else if (titleLower.includes(tk)) score += 3;
+      else score += 1;
+    }
+    scored.push({ e, score, idx: i });
+  }
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return scored.map((s) => s.e);
 }
 
 export function renderCmdResultsHtml(entries, selIdx = 0) {
@@ -357,9 +444,9 @@ export function renderModal(state) {
     modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask" style="align-items:flex-start;padding-top:70px;">
       <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(520px, 100%);max-height:76%;">
         <h2 id="gb-modal-title" class="gb-sr-only">搜索伙伴、群聊或跳转页面</h2>
-        <div class="gb-modal-head" style="gap:8px;">
+        <div class="gb-modal-head" style="gap:8px;flex-wrap:nowrap;">
           <span class="gb-ico" style="width:16px;height:16px;color:var(--fg-3);">${icon("search", 15)}</span>
-          <input id="m-cmd-in" class="gb-input" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmd-results" ${entries.length ? `aria-activedescendant="cmd-opt-${selIdx}"` : ""} style="border:none;background:transparent;padding:2px 4px;" value="${escapeHtml(state.modal.query || "")}" placeholder="搜索角色、群聊，或跳转到 今日 / 阅历 / 我的画像 / DIY…" />
+          <input id="m-cmd-in" class="gb-input" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmd-results" ${entries.length ? `aria-activedescendant="cmd-opt-${selIdx}"` : ""} style="flex:1;width:auto;min-width:0;border:none;background:transparent;box-shadow:none;padding:2px 4px;" value="${escapeHtml(state.modal.query || "")}" placeholder="搜索角色、群聊，或跳转到 今日 / 阅历 / 我的画像 / DIY…" />
           <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭搜索面板"><span class="gb-kbd" style="border:none;background:transparent;padding:0;">ESC</span></button>
         </div>
         <div id="cmd-results" class="gb-modal-body" role="listbox" aria-label="搜索结果" style="padding:8px;gap:4px;">
@@ -894,7 +981,7 @@ export function renderModal(state) {
                         </div>
                       </div>
                     </div>
-                    <div style="flex:0 0 auto;margin:0 auto;display:flex;align-items:center;justify-content:center;">
+                    <div style="flex:0 1 302px;max-width:100%;min-width:0;margin:0 auto;display:flex;align-items:center;justify-content:center;">
                       ${buildRadarSvgMarkup(card.radar, { size: 226, accent, darkBg: true })}
                     </div>
                   </div>
@@ -1013,13 +1100,51 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         await openTierCardModal({ app, state, renderModalHost, showToast, days: 7 });
         return;
       }
+      if (act === "modal:bot") {
+        state.modal = { kind: "bot", botId: null };
+        renderModalHost();
+        return;
+      }
       if (act === "modal:group") {
         state.modal = { kind: "group", groupId: null };
         renderModalHost();
         return;
       }
+      if (act === "act:toggle_theme") {
+        closeModal();
+        const prevTheme = state.studio?.theme === "paper" ? "paper" : "graphite";
+        const nextTheme = prevTheme === "paper" ? "graphite" : "paper";
+        state.studio = { ...(state.studio || {}), theme: nextTheme };
+        applyStudioTheme(state);
+        renderAll?.();
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "update_studio", data: { theme: nextTheme } },
+          { actionLabel: "切换主题皮肤", showToast }
+        );
+        if (!res.ok) {
+          state.studio = { ...(state.studio || {}), theme: prevTheme };
+          applyStudioTheme(state);
+          renderAll?.();
+          return;
+        }
+        showToast?.(nextTheme === "paper" ? "☀️ 已切换为暖纸白主题" : "🌙 已切换为深石墨主题");
+        return;
+      }
+      if (act === "act:toggle_privacy") {
+        closeModal();
+        state.privacyMode = !state.privacyMode;
+        applyStudioTheme(state);
+        renderAll?.();
+        showToast?.(state.privacyMode ? "🔒 已开启防偷窥隐私遮罩" : "👁️ 已关闭隐私遮罩");
+        return;
+      }
       closeModal();
-      if (act.startsWith("view:")) setView(act.slice(5));
+      if (act === "view:ai_work") {
+        state.calSubView = "ai_work";
+        setView("calendar");
+      } else if (act.startsWith("view:")) setView(act.slice(5));
       else if (act.startsWith("grp:")) await selectThread(act.slice(4), true, true);
       else if (act.startsWith("bot:")) await selectThread(act.slice(4), false, true);
     };

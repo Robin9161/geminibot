@@ -11,8 +11,10 @@ import {
 } from "./drawer-store.mjs";
 import { buildBudgetedPrompt, runAgyStream } from "./lib/agy.mjs";
 import {
+  collectGeminiBotByDates,
   collectGeminiBotThreads,
   collectLocalDeviceAiWork,
+  collectLocalDeviceAiWorkRange,
   DEFAULT_AI_WORK_REVIEW_CONFIG,
   detectCrossToolDuplicates,
   normalizeAiWorkReviewConfig,
@@ -353,27 +355,34 @@ export async function pruneOldSnapshots({
 }
 
 /**
- * Reduce 阶段前序：加载指定日期来自全集群设备的快照及工作区 GeminiBot 会话并合并指标。
+ * 批量加载多个日期来自全集群设备的快照及工作区 GeminiBot 会话（单遍读取快照与会话目录）。
  */
-export async function loadDaySnapshots({
-  date = null,
+export async function loadDaySnapshotsRange({
+  dates = [],
   workspaceDir = getWorkspaceDir(),
   store = null,
   timezone = null,
 } = {}) {
   const tz = timezone || store?.studio?.timezone || getConfiguredTimezone();
-  const targetDate = normalizeValidDateStr(date || getLocalDate(Date.now(), tz));
+  const validDates = [...new Set((Array.isArray(dates) ? dates : []).map((d) => normalizeValidDateStr(d || getLocalDate(Date.now(), tz))))];
+  const dateSet = new Set(validDates);
+  const out = new Map();
+  for (const d of validDates) {
+    out.set(d, {
+      devices: [],
+      deviceSnapshotHashes: {},
+      mergedSessions: [],
+    });
+  }
+  if (!validDates.length) return new Map();
+
   const dirAbs = path.join(workspaceDir, SNAPSHOTS_DIR_REL);
-
-  const devices = [];
-  const deviceSnapshotHashes = {};
-  const mergedSessions = [];
-
   if (fsSync.existsSync(dirAbs)) {
     const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
       if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".json")) continue;
-      if (!ent.name.startsWith(`${targetDate}--`)) continue;
+      const datePrefix = ent.name.slice(0, 10);
+      if (ent.name.slice(10, 12) !== "--" || !dateSet.has(datePrefix)) continue;
       const relPath = `${SNAPSHOTS_DIR_REL}/${ent.name}`;
       let fileAbs;
       try {
@@ -384,11 +393,12 @@ export async function loadDaySnapshots({
       const doc = await readJsonStrict(fileAbs, { fallback: () => null }).catch(() => null);
       if (!doc || typeof doc !== "object") continue;
 
+      const slot = out.get(datePrefix);
       const devId = String(doc.deviceId || ent.name.replace(/^\d{4}-\d{2}-\d{2}--/, "").replace(/\.json$/, ""));
       const devName = String(doc.deviceName || devId);
       const hash = String(doc.contentHash || "");
 
-      devices.push({
+      slot.devices.push({
         deviceId: devId,
         deviceName: devName,
         platform: String(doc.platform || ""),
@@ -399,12 +409,12 @@ export async function loadDaySnapshots({
         relPath,
       });
       if (hash) {
-        deviceSnapshotHashes[devId] = hash;
+        slot.deviceSnapshotHashes[devId] = hash;
       }
 
       for (const s of Array.isArray(doc.sessions) ? doc.sessions : []) {
         if (!s || typeof s !== "object") continue;
-        mergedSessions.push({
+        slot.mergedSessions.push({
           ...s,
           deviceId: devId,
           deviceName: devName,
@@ -415,38 +425,59 @@ export async function loadDaySnapshots({
 
   const cfg = normalizeAiWorkReviewConfig(store?.studio?.aiWorkReview || {});
   if (cfg.sources?.geminibot !== false) {
-    const gbSessions = await collectGeminiBotThreads({
-      date: targetDate,
+    const gbByDate = await collectGeminiBotByDates({
+      dates: validDates,
       timezone: tz,
       workspaceDir,
       store,
     });
-    for (const gs of gbSessions) {
-      mergedSessions.push({
-        ...gs,
-        deviceId: "geminibot-workspace",
-        deviceName: gs.sourceDevices?.join("、") || "GeminiBot",
-      });
+    for (const d of validDates) {
+      const slot = out.get(d);
+      for (const gs of gbByDate.get(d) || []) {
+        slot.mergedSessions.push({
+          ...gs,
+          deviceId: "geminibot-workspace",
+          deviceName: gs.sourceDevices?.join("、") || "GeminiBot",
+        });
+      }
     }
   }
 
-  mergedSessions.sort(
-    (a, b) =>
-      Number(b.toolCalls || 0) + Number(b.userTurns || 0) - (Number(a.toolCalls || 0) + Number(a.userTurns || 0)) ||
-      (a.spanStart || "").localeCompare(b.spanStart || "")
-  );
+  const finalized = new Map();
+  for (const d of validDates) {
+    const slot = out.get(d);
+    slot.mergedSessions.sort(
+      (a, b) =>
+        Number(b.toolCalls || 0) + Number(b.userTurns || 0) - (Number(a.toolCalls || 0) + Number(a.userTurns || 0)) ||
+        (a.spanStart || "").localeCompare(b.spanStart || "")
+    );
+    const crossToolDuplicates = detectCrossToolDuplicates(slot.mergedSessions);
+    const metrics = summarizeAiWorkMetrics(slot.mergedSessions, crossToolDuplicates);
+    finalized.set(d, {
+      date: d,
+      devices: slot.devices,
+      deviceSnapshotHashes: slot.deviceSnapshotHashes,
+      sessions: slot.mergedSessions,
+      crossToolDuplicates,
+      metrics,
+    });
+  }
+  return finalized;
+}
 
-  const crossToolDuplicates = detectCrossToolDuplicates(mergedSessions);
-  const metrics = summarizeAiWorkMetrics(mergedSessions, crossToolDuplicates);
-
-  return {
-    date: targetDate,
-    devices,
-    deviceSnapshotHashes,
-    sessions: mergedSessions,
-    crossToolDuplicates,
-    metrics,
-  };
+/**
+ * Reduce 阶段前序：加载指定日期来自全集群设备的快照及工作区 GeminiBot 会话并合并指标。
+ */
+export async function loadDaySnapshots({
+  date = null,
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+  timezone = null,
+} = {}) {
+  const tz = timezone || store?.studio?.timezone || getConfiguredTimezone();
+  const targetDate = normalizeValidDateStr(date || getLocalDate(Date.now(), tz));
+  const map = await loadDaySnapshotsRange({ dates: [targetDate], workspaceDir, store, timezone: tz });
+  return map.get(targetDate);
 }
 
 /**
@@ -631,8 +662,11 @@ function buildAiWorkReviewPrompt({ dayData, ownerNick = "你", recentProblemTags
   );
 }
 
+const MAX_REVIEW_META_CACHE = 256;
+const aiWorkReviewMetaCache = new Map();
+
 /**
- * 列出 reviews/ai-work/ 下所有历史 AI 协作复盘文档（倒序）。
+ * 列出 reviews/ai-work/ 下所有历史 AI 协作复盘文档（倒序，带 mtimeMs+size 校验缓存）。
  */
 export async function listAiWorkReviews({
   workspaceDir = getWorkspaceDir(),
@@ -642,46 +676,64 @@ export async function listAiWorkReviews({
   if (!fsSync.existsSync(dirAbs)) return [];
 
   const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
-  const items = [];
+  const mdEntries = entries.filter(
+    (ent) => ent.isFile() && !ent.isSymbolicLink() && ent.name.endsWith(".md") && !ent.name.startsWith(".")
+  );
+  if (!mdEntries.length) return [];
 
-  for (const ent of entries) {
-    if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".md") || ent.name.startsWith(".")) continue;
-    const relPath = `${AI_WORK_REVIEWS_DIR_REL}/${ent.name}`;
-    let absPath;
-    try {
-      absPath = await safeResolveReal(relPath, workspaceDir);
-    } catch {
-      continue;
-    }
-    const raw = await fs.readFile(absPath, "utf-8").catch(() => "");
-    if (!raw.trim()) continue;
-    const { frontmatter, body } = parseAiWorkFrontmatter(raw);
-    const date = frontmatter.date || ent.name.replace(/\.md$/, "");
-    if (!isStrictCalendarDate(date)) continue;
+  const loaded = await Promise.all(
+    mdEntries.map(async (ent) => {
+      const relPath = `${AI_WORK_REVIEWS_DIR_REL}/${ent.name}`;
+      let absPath;
+      try {
+        absPath = await safeResolveReal(relPath, workspaceDir);
+      } catch {
+        return null;
+      }
+      const st = await fs.stat(absPath).catch(() => null);
+      if (!st) return null;
+      const hit = aiWorkReviewMetaCache.get(absPath);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        return { ...hit.item };
+      }
 
-    items.push({
-      date,
-      relPath,
-      generatedAt: frontmatter.generatedAt || "",
-      modelId: frontmatter.modelId || "",
-      oneLineSummary: frontmatter.oneLineSummary || "",
-      sessionCount: Number(frontmatter.sessionCount || 0),
-      userTurns: Number(frontmatter.userTurns || 0),
-      toolCalls: Number(frontmatter.toolCalls || 0),
-      errors: Number(frontmatter.errors || 0),
-      errorRatePct: Number(frontmatter.errorRatePct || 0),
-      crossToolDuplicateCount: Number(frontmatter.crossToolDuplicateCount || 0),
-      includedDevices: frontmatter.includedDevices || [],
-      problemTitles: frontmatter.problemTitles || [],
-      problemTags: frontmatter.problemTags || [],
-      actionItems: frontmatter.actionItems || [],
-      deviceSnapshotHashes: frontmatter.deviceSnapshotHashes || {},
-      preview:
-        frontmatter.oneLineSummary ||
-        body.replace(/^#.*$/gm, "").replace(/[*>`#-]/g, "").replace(/\s+/g, " ").trim().slice(0, 120),
-    });
-  }
+      const raw = await fs.readFile(absPath, "utf-8").catch(() => "");
+      if (!raw.trim()) return null;
+      const { frontmatter, body } = parseAiWorkFrontmatter(raw);
+      const date = frontmatter.date || ent.name.replace(/\.md$/, "");
+      if (!isStrictCalendarDate(date)) return null;
 
+      const item = {
+        date,
+        relPath,
+        generatedAt: frontmatter.generatedAt || "",
+        modelId: frontmatter.modelId || "",
+        oneLineSummary: frontmatter.oneLineSummary || "",
+        sessionCount: Number(frontmatter.sessionCount || 0),
+        userTurns: Number(frontmatter.userTurns || 0),
+        toolCalls: Number(frontmatter.toolCalls || 0),
+        errors: Number(frontmatter.errors || 0),
+        errorRatePct: Number(frontmatter.errorRatePct || 0),
+        crossToolDuplicateCount: Number(frontmatter.crossToolDuplicateCount || 0),
+        includedDevices: frontmatter.includedDevices || [],
+        problemTitles: frontmatter.problemTitles || [],
+        problemTags: frontmatter.problemTags || [],
+        actionItems: frontmatter.actionItems || [],
+        deviceSnapshotHashes: frontmatter.deviceSnapshotHashes || {},
+        preview:
+          frontmatter.oneLineSummary ||
+          body.replace(/^#.*$/gm, "").replace(/[*>`#-]/g, "").replace(/\s+/g, " ").trim().slice(0, 120),
+      };
+      if (aiWorkReviewMetaCache.size >= MAX_REVIEW_META_CACHE && !aiWorkReviewMetaCache.has(absPath)) {
+        const oldest = aiWorkReviewMetaCache.keys().next().value;
+        if (oldest !== undefined) aiWorkReviewMetaCache.delete(oldest);
+      }
+      aiWorkReviewMetaCache.set(absPath, { mtimeMs: st.mtimeMs, size: st.size, item });
+      return { ...item };
+    })
+  );
+
+  const items = loaded.filter(Boolean);
   items.sort((a, b) => b.date.localeCompare(a.date));
   return items.slice(0, Math.max(1, Number(limit || 60)));
 }
@@ -1057,35 +1109,52 @@ export async function computeAiWorkTierCard({
   const safeDays = Math.min(30, Math.max(1, Math.round(Number(days) || 7)));
   const startDate = addCalendarDays(targetDate, -(safeDays - 1));
 
-  const allSessions = [];
-  const deviceMap = new Map();
-  let totalDupes = 0;
-
+  const windowDates = [];
   for (let i = 0; i < safeDays; i++) {
-    const curDate = addCalendarDays(startDate, i);
-    const daySnap = await loadDaySnapshots({
-      date: curDate,
+    windowDates.push(addCalendarDays(startDate, i));
+  }
+
+  const [snapMap, archived] = await Promise.all([
+    loadDaySnapshotsRange({
+      dates: windowDates,
       workspaceDir,
       store,
       timezone: tz,
-    });
+    }),
+    listAiWorkReviews({ workspaceDir, limit: 90 }).catch(() => []),
+  ]);
+  const daySnaps = windowDates.map((d) => snapMap.get(d));
 
-    let daySessions = Array.isArray(daySnap.sessions) ? [...daySnap.sessions] : [];
-    for (const dev of daySnap.devices || []) {
-      if (dev?.deviceId) deviceMap.set(dev.deviceId, dev);
-    }
-    totalDupes += Number(daySnap.metrics?.crossToolDuplicateCount || 0);
+  const missingScanDates = !skipLocalScan
+    ? windowDates.filter((_, idx) => idx >= windowDates.length - 7 && (daySnaps[idx]?.devices || []).length === 0)
+    : [];
 
-    // 若该日尚未落盘本机快照（如同事刚装插件第 1 天），内存回扫本机外部工具日志实现零门槛破冰
-    if ((daySnap.devices || []).length === 0 && !skipLocalScan && i >= safeDays - 7) {
-      const liveLocal = await collectLocalDeviceAiWork({
-        date: curDate,
+  const liveRangeMap = missingScanDates.length
+    ? await collectLocalDeviceAiWorkRange({
+        dates: missingScanDates,
         timezone: tz,
         workspaceDir,
         store,
         roots,
         includeGeminiBot: false,
-      }).catch(() => null);
+      }).catch(() => new Map())
+    : new Map();
+
+  const allSessions = [];
+  const deviceMap = new Map();
+  let totalDupes = 0;
+
+  for (let i = 0; i < windowDates.length; i++) {
+    const curDate = windowDates[i];
+    const daySnap = daySnaps[i];
+    const daySessions = Array.isArray(daySnap?.sessions) ? [...daySnap.sessions] : [];
+    for (const dev of daySnap?.devices || []) {
+      if (dev?.deviceId) deviceMap.set(dev.deviceId, dev);
+    }
+    totalDupes += Number(daySnap?.metrics?.crossToolDuplicateCount || 0);
+
+    if ((daySnap?.devices || []).length === 0 && !skipLocalScan) {
+      const liveLocal = liveRangeMap.get(curDate);
       if (liveLocal && Array.isArray(liveLocal.sessions) && liveLocal.sessions.length) {
         daySessions.push(...liveLocal.sessions);
         totalDupes += Number(liveLocal.crossToolDuplicates?.length || 0);
@@ -1097,7 +1166,6 @@ export async function computeAiWorkTierCard({
     }
   }
 
-  const archived = await listAiWorkReviews({ workspaceDir, limit: 90 }).catch(() => []);
   const inWindowReviews = archived.filter((r) => r.date >= startDate && r.date <= targetDate);
   const ownerNick = store?.studio?.userProfile?.nickname || "你";
 

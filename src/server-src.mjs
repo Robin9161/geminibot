@@ -461,9 +461,9 @@ function validateAndSanitizeStudioUpdate(data, curStudio = {}, tmpStoreForRoutin
   };
 }
 
-async function buildHealthReport({ forceRefreshUsage = false } = {}) {
-  const feishuStatus = getFeishuStatus(store.studio?.feishu);
-  const nasInfo = getNasEnvironmentInfo();
+async function buildHealthReport({ forceRefreshUsage = false, feishuStatus: preFeishu = null, nasInfo: preNas = null } = {}) {
+  const feishuStatus = preFeishu || getFeishuStatus(store.studio?.feishu);
+  const nasInfo = preNas || getNasEnvironmentInfo();
   const base = await checkSystemHealth({
     store,
     feishuStatus,
@@ -1145,7 +1145,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     ]);
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
     const nasInfo = getNasEnvironmentInfo();
-    const health = await buildHealthReport({ forceRefreshUsage: false });
+    const health = await buildHealthReport({ forceRefreshUsage: false, feishuStatus, nasInfo });
     const clusterDailyUsage = await loadClusterDailyUsage({ days: 14 }).catch(() => null);
     return ok({
       bots: store.bots,

@@ -347,11 +347,12 @@ export function renderDrawerHost(ctx) {
 }
 
 /**
- * 注册全局快捷键（隐私遮罩、Cmd/Ctrl+K 命令面板、Escape 逐层关闭浮层）。
+ * 注册全局快捷键（隐私遮罩、Cmd/Ctrl+K 命令面板、Cmd/Ctrl+1~4 视图秒切、Cmd/Ctrl+B 侧栏收折、Escape 逐层关闭浮层）。
  */
 export function bindGlobalShortcuts({
   app = null,
   state,
+  setView = null,
   renderAll,
   renderModalHost,
   renderDrawerDOM,
@@ -369,11 +370,41 @@ export function bindGlobalShortcuts({
       showToast(state.privacyMode ? "🔒 已开启防偷窥隐私遮罩" : "👁️ 已关闭隐私遮罩");
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (shouldShowOnboarding(state)) return;
-      state.modal = { kind: "cmd", query: "", selIdx: 0 };
+      if (state.modal?.kind === "cmd") {
+        state.modal = null;
+      } else {
+        state.modal = { kind: "cmd", query: "", selIdx: 0 };
+      }
       renderModalHost();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+      if (shouldShowOnboarding(state) || state.modal || state.confirmDialog) return;
+      e.preventDefault();
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      renderSidebarDOM?.();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && ["1", "2", "3", "4"].includes(e.key)) {
+      if (shouldShowOnboarding(state) || state.modal || state.confirmDialog) return;
+      if (typeof setView === "function") {
+        e.preventDefault();
+        const navMap = { "1": "today", "2": "atlas", "3": "calendar", "4": "diy" };
+        setView(navMap[e.key]);
+      }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "/") {
+      if (shouldShowOnboarding(state) || state.modal || state.confirmDialog) return;
+      const targetInput =
+        document.getElementById("gb-chat-input") || document.getElementById("today-quick-in");
+      if (targetInput) {
+        e.preventDefault();
+        targetInput.focus();
+      }
       return;
     }
     if (e.key === "Escape") {

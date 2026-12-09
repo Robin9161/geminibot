@@ -175,6 +175,51 @@ function resolveTargetDate(date, timezone) {
   return isStrictCalendarDate(cand) ? cand : getLocalDate(Date.now(), tz);
 }
 
+const MAX_MINUTE_CACHE_ENTRIES = 4096;
+const MAX_PARSED_FILE_CACHE_ENTRIES = 512;
+const HOST_WALK_CACHE_TTL_MS = 3000;
+const minuteLocalCache = new Map();
+const parsedFileBucketsCache = new Map();
+const hostWalkCache = new Map();
+
+/**
+ * 清空采集器内存级时间分桶与文件解析缓存（供测试或强制全量重扫调用）。
+ */
+export function clearAiWorkCollectorCache() {
+  minuteLocalCache.clear();
+  parsedFileBucketsCache.clear();
+  hostWalkCache.clear();
+}
+
+function cloneCachedSession(s, overrides = null) {
+  return overrides ? { ...s, ...overrides } : { ...s };
+}
+
+function putParsedFileCache(key, entry) {
+  if (parsedFileBucketsCache.has(key)) {
+    parsedFileBucketsCache.delete(key);
+  } else if (parsedFileBucketsCache.size >= MAX_PARSED_FILE_CACHE_ENTRIES) {
+    const oldestKey = parsedFileBucketsCache.keys().next().value;
+    if (oldestKey !== undefined) parsedFileBucketsCache.delete(oldestKey);
+  }
+  parsedFileBucketsCache.set(key, entry);
+}
+
+function forEachLine(raw, cb) {
+  const len = raw.length;
+  let start = 0;
+  while (start < len) {
+    let end = raw.indexOf("\n", start);
+    if (end === -1) end = len;
+    let lineEnd = end;
+    if (lineEnd > start && raw.charCodeAt(lineEnd - 1) === 13) lineEnd -= 1;
+    if (lineEnd > start) {
+      cb(raw.slice(start, lineEnd));
+    }
+    start = end + 1;
+  }
+}
+
 function parseTimestampMs(raw) {
   if (raw === null || raw === undefined || raw === "") return null;
   if (typeof raw === "number") {
@@ -182,9 +227,10 @@ function parseTimestampMs(raw) {
     // 兼容秒级时间戳
     return raw < 1e11 ? raw * 1000 : raw;
   }
-  const s = String(raw).trim();
+  const s = typeof raw === "string" ? raw.trim() : String(raw).trim();
   if (!s) return null;
-  if (/^\d{10,13}$/.test(s)) {
+  const firstCode = s.charCodeAt(0);
+  if (firstCode >= 48 && firstCode <= 57 && s.length >= 10 && s.length <= 13 && /^\d{10,13}$/.test(s)) {
     const n = Number(s);
     return n < 1e11 ? n * 1000 : n;
   }
@@ -195,11 +241,22 @@ function parseTimestampMs(raw) {
 function extractDateAndHhmm(tsInput, timezone) {
   const ms = parseTimestampMs(tsInput);
   if (!ms) return null;
-  const local = getLocalNow(ms, timezone);
+  const tz = timezone || getConfiguredTimezone();
+  const minuteBucket = Math.floor(ms / 60_000);
+  const cacheKey = `${tz}:${minuteBucket}`;
+  let cached = minuteLocalCache.get(cacheKey);
+  if (!cached) {
+    const local = getLocalNow(ms, tz);
+    cached = { date: local.date, hhmm: local.hhmm };
+    if (minuteLocalCache.size >= MAX_MINUTE_CACHE_ENTRIES) {
+      minuteLocalCache.clear();
+    }
+    minuteLocalCache.set(cacheKey, cached);
+  }
   return {
     ms,
-    date: local.date,
-    hhmm: local.hhmm,
+    date: cached.date,
+    hhmm: cached.hhmm,
   };
 }
 
@@ -210,10 +267,21 @@ function computeMtimeCutoffMs(dateStr) {
   return baseMs - 2 * 86_400_000;
 }
 
-async function walkJsonlFiles(rootDir, { minMtimeMs = 0, namePredicate = (n) => n.endsWith(".jsonl") } = {}) {
-  const out = [];
-  if (!rootDir || !fsSync.existsSync(rootDir)) return out;
+async function walkJsonlFiles(
+  rootDir,
+  { minMtimeMs = 0, namePredicate = (n) => n.endsWith(".jsonl"), useHostCache = false } = {}
+) {
+  if (!rootDir) return [];
+  const now = Date.now();
+  if (useHostCache) {
+    const cached = hostWalkCache.get(rootDir);
+    if (cached && now - cached.at < HOST_WALK_CACHE_TTL_MS) {
+      return minMtimeMs > 0 ? cached.allFiles.filter((x) => x.st.mtimeMs >= minMtimeMs) : [...cached.allFiles];
+    }
+  }
+  if (!fsSync.existsSync(rootDir)) return [];
 
+  const allFiles = [];
   const visit = async (dir) => {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
@@ -223,17 +291,20 @@ async function walkJsonlFiles(rootDir, { minMtimeMs = 0, namePredicate = (n) => 
       if (ent.isDirectory()) {
         await visit(full);
       } else if (ent.isFile() && namePredicate(ent.name)) {
-        if (minMtimeMs > 0) {
-          const st = await fs.stat(full).catch(() => null);
-          if (!st || st.mtimeMs < minMtimeMs) continue;
-        }
-        out.push(full);
+        const st = await fs.stat(full).catch(() => null);
+        if (!st) continue;
+        if (!useHostCache && minMtimeMs > 0 && st.mtimeMs < minMtimeMs) continue;
+        allFiles.push({ filePath: full, st });
       }
     }
   };
 
   await visit(rootDir);
-  return out;
+  if (useHostCache) {
+    hostWalkCache.set(rootDir, { at: now, allFiles });
+    return minMtimeMs > 0 ? allFiles.filter((x) => x.st.mtimeMs >= minMtimeMs) : allFiles;
+  }
+  return allFiles;
 }
 
 function extractContentText(content) {
@@ -262,6 +333,180 @@ function compactPromptsList(prompts, maxCount = MAX_PROMPTS_PER_SESSION) {
   return [...prompts.slice(0, head), ...prompts.slice(-tail)];
 }
 
+async function parseAntigravityFileBuckets(logPath, sessionName, st, timezone) {
+  const cacheKey = `agy:${logPath}`;
+  const hit = parsedFileBucketsCache.get(cacheKey);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.timezone === timezone) {
+    return hit.byDate;
+  }
+
+  const raw = await fs.readFile(logPath, "utf-8").catch(() => "");
+  const byDate = new Map();
+  if (!raw.trim()) {
+    putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+    return byDate;
+  }
+
+  const buckets = new Map();
+  const getBucket = (d) => {
+    let b = buckets.get(d);
+    if (!b) {
+      b = {
+        userTurns: 0,
+        planTurns: 0,
+        toolCalls: 0,
+        subagents: 0,
+        errors: 0,
+        models: {},
+        tokens: { in: 0, cache: 0, out: 0 },
+        prompts: [],
+        span: { start: "", end: "" },
+        lastOutcome: "",
+      };
+      buckets.set(d, b);
+    }
+    return b;
+  };
+
+  forEachLine(raw, (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (
+      !trimmed.includes('"USER_INPUT"') &&
+      !trimmed.includes('"PLANNER_RESPONSE"') &&
+      !trimmed.includes('"ERROR"')
+    ) {
+      return;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    const tsInfo = extractDateAndHhmm(entry?.created_at || entry?.timestamp, timezone);
+    if (!tsInfo) return;
+    const b = getBucket(tsInfo.date);
+    updateSpan(b.span, tsInfo.hhmm);
+
+    if (entry.status === "ERROR") {
+      b.errors += 1;
+    }
+
+    if (entry.source === "USER_EXPLICIT" && entry.type === "USER_INPUT") {
+      const rawClean = stripToolWrappers(entry.content);
+      if (!rawClean) return;
+      b.userTurns += 1;
+      b.prompts.push({
+        time: tsInfo.hhmm,
+        text: cleanAndTruncateText(rawClean, MAX_PROMPT_CHARS),
+        len: rawClean.length,
+      });
+      return;
+    }
+
+    if (entry.type === "PLANNER_RESPONSE") {
+      b.planTurns += 1;
+      const m = String(entry.model || "").trim();
+      if (m) b.models[m] = Number(b.models[m] || 0) + 1;
+      const tcs = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      b.toolCalls += tcs.length;
+      for (const tc of tcs) {
+        if (tc?.name === "invoke_subagent") b.subagents += 1;
+      }
+      b.tokens.in += Number(entry.input_tokens || 0);
+      b.tokens.cache += Number(entry.cache_read_tokens || 0);
+      b.tokens.out += Number(entry.output_tokens || 0);
+
+      if (typeof entry.content === "string" && entry.content.trim()) {
+        const outText = cleanAndTruncateText(entry.content, MAX_OUTCOME_CHARS);
+        if (outText) b.lastOutcome = outText;
+      }
+    }
+  });
+
+  for (const [d, b] of buckets.entries()) {
+    if (b.userTurns === 0 || b.prompts.length === 0) continue;
+    byDate.set(d, {
+      tool: "Antigravity",
+      sessionId: sessionName,
+      shortId: sessionName.slice(0, 8),
+      userTurns: b.userTurns,
+      planTurns: b.planTurns,
+      toolCalls: b.toolCalls,
+      subagents: b.subagents,
+      errors: b.errors,
+      models: b.models,
+      tokens: b.tokens,
+      spanStart: b.span.start,
+      spanEnd: b.span.end,
+      prompts: compactPromptsList(b.prompts),
+      lastOutcome: b.lastOutcome,
+    });
+  }
+
+  putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+  return byDate;
+}
+
+async function collectAntigravityByDates({
+  dates,
+  timezone = getConfiguredTimezone(),
+  rootDir = null,
+  env = process.env,
+} = {}) {
+  const out = new Map(dates.map((d) => [d, []]));
+  if (!dates.length) return out;
+  const envRoot = String(env?.GEMINIBOT_AGY_BRAIN_DIR || "").trim();
+  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
+    return out;
+  }
+  const useHostCache = !rootDir && !envRoot;
+  const brainDir = rootDir || envRoot || path.join(os.homedir(), ".gemini", "antigravity", "brain");
+  const earliestDate = [...dates].sort()[0];
+  const minMtimeMs = computeMtimeCutoffMs(earliestDate);
+
+  let agyLogs = null;
+  const walkKey = `agy-root:${brainDir}`;
+  const now = Date.now();
+  if (useHostCache) {
+    const cached = hostWalkCache.get(walkKey);
+    if (cached && now - cached.at < HOST_WALK_CACHE_TTL_MS) {
+      agyLogs = cached.allFiles;
+    }
+  }
+  if (!agyLogs) {
+    if (!fsSync.existsSync(brainDir)) return out;
+    const dirs = await fs.readdir(brainDir, { withFileTypes: true }).catch(() => []);
+    const stats = await Promise.all(
+      dirs.map(async (ent) => {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) return null;
+        const logPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+        const st = await fs.stat(logPath).catch(() => null);
+        return st ? { sessionName: ent.name, logPath, st } : null;
+      })
+    );
+    agyLogs = stats.filter(Boolean);
+    if (useHostCache) {
+      hostWalkCache.set(walkKey, { at: now, allFiles: agyLogs });
+    }
+  }
+
+  for (const { sessionName, logPath, st } of agyLogs) {
+    if (minMtimeMs > 0 && st.mtimeMs < minMtimeMs) continue;
+    const byDate = await parseAntigravityFileBuckets(logPath, sessionName, st, timezone);
+    for (const d of dates) {
+      const s = byDate.get(d);
+      if (s) out.get(d).push(cloneCachedSession(s));
+    }
+  }
+
+  for (const list of out.values()) {
+    list.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
+  }
+  return out;
+}
+
 /**
  * 采集本机 Antigravity 对话日志（~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl）。
  */
@@ -272,109 +517,197 @@ export async function collectAntigravitySessions({
   env = process.env,
 } = {}) {
   const targetDate = resolveTargetDate(date, timezone);
-  const envRoot = String(env?.GEMINIBOT_AGY_BRAIN_DIR || "").trim();
-  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
-    return [];
+  const byDate = await collectAntigravityByDates({ dates: [targetDate], timezone, rootDir, env });
+  return byDate.get(targetDate) || [];
+}
+
+async function parseCodexFileBuckets(filePath, st, timezone) {
+  const cacheKey = `codex:${filePath}`;
+  const hit = parsedFileBucketsCache.get(cacheKey);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.timezone === timezone) {
+    return hit.byDate;
   }
-  const brainDir = rootDir || envRoot || path.join(os.homedir(), ".gemini", "antigravity", "brain");
-  if (!fsSync.existsSync(brainDir)) return [];
 
-  const minMtimeMs = computeMtimeCutoffMs(targetDate);
-  const dirs = await fs.readdir(brainDir, { withFileTypes: true }).catch(() => []);
-  const sessions = [];
+  const raw = await fs.readFile(filePath, "utf-8").catch(() => "");
+  const byDate = new Map();
+  if (!raw.trim()) {
+    putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+    return byDate;
+  }
 
-  for (const ent of dirs) {
-    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
-    const logPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-    if (!fsSync.existsSync(logPath)) continue;
-    const st = await fs.stat(logPath).catch(() => null);
-    if (!st || (minMtimeMs > 0 && st.mtimeMs < minMtimeMs)) continue;
+  let metaId = "";
+  let lastModel = "";
+  const buckets = new Map();
+  const getBucket = (d) => {
+    let b = buckets.get(d);
+    if (!b) {
+      b = {
+        userTurns: 0,
+        planTurns: 0,
+        toolCalls: 0,
+        errors: 0,
+        models: {},
+        prompts: [],
+        span: { start: "", end: "" },
+        lastOutcome: "",
+        lastPromptNorm: "",
+        lastPromptMs: 0,
+      };
+      buckets.set(d, b);
+    }
+    return b;
+  };
 
-    const raw = await fs.readFile(logPath, "utf-8").catch(() => "");
-    if (!raw.trim()) continue;
-
-    let userTurns = 0;
-    let planTurns = 0;
-    let toolCalls = 0;
-    let subagents = 0;
-    let errors = 0;
-    const models = {};
-    const tokens = { in: 0, cache: 0, out: 0 };
-    const prompts = [];
-    const span = { start: "", end: "" };
-    let lastOutcome = "";
-
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let entry;
-      try {
-        entry = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      const tsInfo = extractDateAndHhmm(entry?.created_at || entry?.timestamp, timezone);
-      if (!tsInfo || tsInfo.date !== targetDate) continue;
-      updateSpan(span, tsInfo.hhmm);
-
-      if (entry.status === "ERROR") {
-        errors += 1;
-      }
-
-      if (entry.source === "USER_EXPLICIT" && entry.type === "USER_INPUT") {
-        const rawClean = stripToolWrappers(entry.content);
-        if (!rawClean) continue;
-        userTurns += 1;
-        prompts.push({
-          time: tsInfo.hhmm,
-          text: cleanAndTruncateText(rawClean, MAX_PROMPT_CHARS),
-          len: rawClean.length,
-        });
-        continue;
-      }
-
-      if (entry.type === "PLANNER_RESPONSE") {
-        planTurns += 1;
-        const m = String(entry.model || "").trim();
-        if (m) models[m] = Number(models[m] || 0) + 1;
-        const tcs = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
-        toolCalls += tcs.length;
-        for (const tc of tcs) {
-          if (tc?.name === "invoke_subagent") subagents += 1;
-        }
-        tokens.in += Number(entry.input_tokens || 0);
-        tokens.cache += Number(entry.cache_read_tokens || 0);
-        tokens.out += Number(entry.output_tokens || 0);
-
-        if (typeof entry.content === "string" && entry.content.trim()) {
-          const outText = cleanAndTruncateText(entry.content, MAX_OUTCOME_CHARS);
-          if (outText) lastOutcome = outText;
-        }
-      }
+  forEachLine(raw, (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (
+      !trimmed.includes('"session_meta"') &&
+      !trimmed.includes('"turn_context"') &&
+      !trimmed.includes('"user"') &&
+      !trimmed.includes('"assistant"') &&
+      !trimmed.includes('"user_message"') &&
+      !trimmed.includes('"agent_message"') &&
+      !trimmed.includes('"function_call"') &&
+      !trimmed.includes('"custom_tool_call"') &&
+      !trimmed.includes('"local_shell_call"') &&
+      !trimmed.includes('"error"') &&
+      !trimmed.includes('"turn_aborted"')
+    ) {
+      return;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      return;
     }
 
-    if (userTurns === 0 || prompts.length === 0) continue;
+    if (entry.type === "session_meta" && entry.payload?.id) {
+      metaId = String(entry.payload.id);
+    }
+    if (entry.type === "turn_context" && entry.payload?.model) {
+      lastModel = String(entry.payload.model).trim();
+    }
 
-    sessions.push({
-      tool: "Antigravity",
-      sessionId: ent.name,
-      shortId: ent.name.slice(0, 8),
-      userTurns,
-      planTurns,
-      toolCalls,
-      subagents,
-      errors,
-      models,
-      tokens,
-      spanStart: span.start,
-      spanEnd: span.end,
-      prompts: compactPromptsList(prompts),
-      lastOutcome,
+    const tsInfo = extractDateAndHhmm(entry.timestamp || entry.created_at, timezone);
+    if (!tsInfo) return;
+    const b = getBucket(tsInfo.date);
+    updateSpan(b.span, tsInfo.hhmm);
+
+    const p = entry.payload || {};
+    const isRespUser =
+      entry.type === "response_item" &&
+      p.role === "user" &&
+      (!p.type || p.type === "message");
+    const isEvtUser = entry.type === "event_msg" && p.type === "user_message";
+
+    if (isRespUser || isEvtUser) {
+      const rawText = isRespUser ? extractContentText(p.content) : String(p.message || p.text || "");
+      const stripped = stripToolWrappers(rawText);
+      if (!stripped) return;
+      const clean = cleanAndTruncateText(stripped, MAX_PROMPT_CHARS);
+      if (!clean) return;
+      const normKey = clean.toLowerCase();
+      // Codex 同轮经常同时记录 response_item 和 event_msg，5 秒内同文去重
+      if (normKey === b.lastPromptNorm && Math.abs(tsInfo.ms - b.lastPromptMs) <= 5000) {
+        return;
+      }
+      b.lastPromptNorm = normKey;
+      b.lastPromptMs = tsInfo.ms;
+      b.userTurns += 1;
+      b.prompts.push({ time: tsInfo.hhmm, text: clean, len: stripped.length });
+      return;
+    }
+
+    if (
+      (entry.type === "response_item" && p.role === "assistant") ||
+      (entry.type === "event_msg" && p.type === "agent_message")
+    ) {
+      b.planTurns += 1;
+      if (lastModel) b.models[lastModel] = Number(b.models[lastModel] || 0) + 1;
+      const text =
+        entry.type === "response_item"
+          ? extractContentText(p.content)
+          : String(p.message || p.text || "");
+      const cleanOut = cleanAndTruncateText(text, MAX_OUTCOME_CHARS);
+      if (cleanOut) b.lastOutcome = cleanOut;
+      return;
+    }
+
+    if (
+      entry.type === "response_item" &&
+      ["function_call", "custom_tool_call", "local_shell_call"].includes(p.type)
+    ) {
+      b.toolCalls += 1;
+      return;
+    }
+
+    if (
+      (entry.type === "event_msg" && ["error", "turn_aborted"].includes(p.type)) ||
+      p.status === "error"
+    ) {
+      b.errors += 1;
+    }
+  });
+
+  const baseId = metaId || path.basename(filePath, ".jsonl");
+  for (const [d, b] of buckets.entries()) {
+    if (b.userTurns === 0 || b.prompts.length === 0) continue;
+    byDate.set(d, {
+      tool: "Codex",
+      sessionId: baseId,
+      shortId: baseId.slice(0, 12),
+      userTurns: b.userTurns,
+      planTurns: b.planTurns,
+      toolCalls: b.toolCalls,
+      subagents: 0,
+      errors: b.errors,
+      models: b.models,
+      tokens: { in: 0, cache: 0, out: 0 },
+      spanStart: b.span.start,
+      spanEnd: b.span.end,
+      prompts: compactPromptsList(b.prompts),
+      lastOutcome: b.lastOutcome,
     });
   }
 
-  sessions.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
-  return sessions;
+  putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+  return byDate;
+}
+
+async function collectCodexByDates({
+  dates,
+  timezone = getConfiguredTimezone(),
+  rootDir = null,
+  env = process.env,
+} = {}) {
+  const out = new Map(dates.map((d) => [d, []]));
+  if (!dates.length) return out;
+  const envRoot = String(env?.GEMINIBOT_CODEX_SESSIONS_DIR || "").trim();
+  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
+    return out;
+  }
+  const sessionsDir = rootDir || envRoot || path.join(os.homedir(), ".codex", "sessions");
+  const earliestDate = [...dates].sort()[0];
+  const files = await walkJsonlFiles(sessionsDir, {
+    minMtimeMs: computeMtimeCutoffMs(earliestDate),
+    namePredicate: (n) => n.endsWith(".jsonl"),
+    useHostCache: !rootDir && !envRoot,
+  });
+
+  for (const { filePath, st } of files) {
+    const byDate = await parseCodexFileBuckets(filePath, st, timezone);
+    for (const d of dates) {
+      const s = byDate.get(d);
+      if (s) out.get(d).push(cloneCachedSession(s));
+    }
+  }
+
+  for (const list of out.values()) {
+    list.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
+  }
+  return out;
 }
 
 /**
@@ -387,134 +720,190 @@ export async function collectCodexSessions({
   env = process.env,
 } = {}) {
   const targetDate = resolveTargetDate(date, timezone);
-  const envRoot = String(env?.GEMINIBOT_CODEX_SESSIONS_DIR || "").trim();
-  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
-    return [];
+  const byDate = await collectCodexByDates({ dates: [targetDate], timezone, rootDir, env });
+  return byDate.get(targetDate) || [];
+}
+
+async function parseClaudeCodeFileBuckets(filePath, st, timezone) {
+  const cacheKey = `claude:${filePath}`;
+  const hit = parsedFileBucketsCache.get(cacheKey);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.timezone === timezone) {
+    return hit.byDate;
   }
-  const sessionsDir = rootDir || envRoot || path.join(os.homedir(), ".codex", "sessions");
-  const files = await walkJsonlFiles(sessionsDir, {
-    minMtimeMs: computeMtimeCutoffMs(targetDate),
-    namePredicate: (n) => n.endsWith(".jsonl"),
-  });
 
-  const sessions = [];
-  for (const filePath of files) {
-    const raw = await fs.readFile(filePath, "utf-8").catch(() => "");
-    if (!raw.trim()) continue;
+  const raw = await fs.readFile(filePath, "utf-8").catch(() => "");
+  const byDate = new Map();
+  if (!raw.trim()) {
+    putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+    return byDate;
+  }
 
-    let metaId = "";
-    let lastModel = "";
-    let userTurns = 0;
-    let planTurns = 0;
-    let toolCalls = 0;
-    let errors = 0;
-    const models = {};
-    const prompts = [];
-    const span = { start: "", end: "" };
-    let lastOutcome = "";
-    let lastPromptNorm = "";
-    let lastPromptMs = 0;
+  let sessionId = path.basename(filePath, ".jsonl");
+  let sawSessionId = false;
+  const buckets = new Map();
+  const getBucket = (d) => {
+    let b = buckets.get(d);
+    if (!b) {
+      b = {
+        userTurns: 0,
+        planTurns: 0,
+        toolCalls: 0,
+        errors: 0,
+        models: {},
+        tokens: { in: 0, cache: 0, out: 0 },
+        prompts: [],
+        span: { start: "", end: "" },
+        lastOutcome: "",
+      };
+      buckets.set(d, b);
+    }
+    return b;
+  };
 
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let entry;
-      try {
-        entry = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-
-      if (entry.type === "session_meta" && entry.payload?.id) {
-        metaId = String(entry.payload.id);
-      }
-      if (entry.type === "turn_context" && entry.payload?.model) {
-        lastModel = String(entry.payload.model).trim();
-      }
-
-      const tsInfo = extractDateAndHhmm(entry.timestamp || entry.created_at, timezone);
-      if (!tsInfo || tsInfo.date !== targetDate) continue;
-      updateSpan(span, tsInfo.hhmm);
-
-      const p = entry.payload || {};
-      const isRespUser =
-        entry.type === "response_item" &&
-        p.role === "user" &&
-        (!p.type || p.type === "message");
-      const isEvtUser = entry.type === "event_msg" && p.type === "user_message";
-
-      if (isRespUser || isEvtUser) {
-        const rawText = isRespUser ? extractContentText(p.content) : String(p.message || p.text || "");
-        const stripped = stripToolWrappers(rawText);
-        if (!stripped) continue;
-        const clean = cleanAndTruncateText(stripped, MAX_PROMPT_CHARS);
-        if (!clean) continue;
-        const normKey = clean.toLowerCase();
-        // Codex 同轮经常同时记录 response_item 和 event_msg，5 秒内同文去重
-        if (normKey === lastPromptNorm && Math.abs(tsInfo.ms - lastPromptMs) <= 5000) {
-          continue;
-        }
-        lastPromptNorm = normKey;
-        lastPromptMs = tsInfo.ms;
-        userTurns += 1;
-        prompts.push({ time: tsInfo.hhmm, text: clean, len: stripped.length });
-        continue;
-      }
-
-      if (
-        (entry.type === "response_item" && p.role === "assistant") ||
-        (entry.type === "event_msg" && p.type === "agent_message")
-      ) {
-        planTurns += 1;
-        if (lastModel) models[lastModel] = Number(models[lastModel] || 0) + 1;
-        const text =
-          entry.type === "response_item"
-            ? extractContentText(p.content)
-            : String(p.message || p.text || "");
-        const cleanOut = cleanAndTruncateText(text, MAX_OUTCOME_CHARS);
-        if (cleanOut) lastOutcome = cleanOut;
-        continue;
-      }
-
-      if (
-        entry.type === "response_item" &&
-        ["function_call", "custom_tool_call", "local_shell_call"].includes(p.type)
-      ) {
-        toolCalls += 1;
-        continue;
-      }
-
-      if (
-        (entry.type === "event_msg" && ["error", "turn_aborted"].includes(p.type)) ||
-        p.status === "error"
-      ) {
-        errors += 1;
-      }
+  forEachLine(raw, (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (
+      sawSessionId &&
+      (trimmed.includes('"type":"progress"') ||
+        trimmed.includes('"type": "progress"') ||
+        trimmed.includes('"type":"file-history-snapshot"') ||
+        trimmed.includes('"type": "file-history-snapshot"'))
+    ) {
+      return;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      return;
     }
 
-    if (userTurns === 0 || prompts.length === 0) continue;
+    if (entry.sessionId) {
+      sessionId = String(entry.sessionId);
+      sawSessionId = true;
+    }
+    const tsInfo = extractDateAndHhmm(entry.timestamp || entry.createdAt, timezone);
+    if (!tsInfo) return;
+    const b = getBucket(tsInfo.date);
+    updateSpan(b.span, tsInfo.hhmm);
 
-    const baseId = metaId || path.basename(filePath, ".jsonl");
-    sessions.push({
-      tool: "Codex",
-      sessionId: baseId,
-      shortId: baseId.slice(0, 12),
-      userTurns,
-      planTurns,
-      toolCalls,
+    if (entry.isApiErrorMessage === true) {
+      b.errors += 1;
+    }
+
+    if (entry.type === "user") {
+      const content = entry.message?.content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block?.type === "tool_result" && block?.is_error === true) {
+            b.errors += 1;
+          }
+        }
+      }
+      if (entry.isMeta === true || entry.isSidechain === true) return;
+
+      let rawText = "";
+      if (typeof content === "string") {
+        rawText = content;
+      } else if (Array.isArray(content)) {
+        const textBlocks = content
+          .filter((blk) => blk && blk.type === "text" && typeof blk.text === "string")
+          .map((blk) => blk.text);
+        rawText = textBlocks.join("\n");
+      }
+      const stripped = stripToolWrappers(rawText);
+      if (!stripped) return;
+      const clean = cleanAndTruncateText(stripped, MAX_PROMPT_CHARS);
+      if (!clean) return;
+      b.userTurns += 1;
+      b.prompts.push({ time: tsInfo.hhmm, text: clean, len: stripped.length });
+      return;
+    }
+
+    if (entry.type === "assistant" && entry.message) {
+      b.planTurns += 1;
+      const msg = entry.message;
+      const m = String(msg.model || entry.requestedModel || "").trim();
+      if (m) b.models[m] = Number(b.models[m] || 0) + 1;
+      if (msg.usage) {
+        b.tokens.in += Number(msg.usage.input_tokens || 0);
+        b.tokens.cache += Number(msg.usage.cache_read_input_tokens || 0);
+        b.tokens.out += Number(msg.usage.output_tokens || 0);
+      }
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (block?.type === "tool_use") b.toolCalls += 1;
+        }
+        const textPart = msg.content
+          .filter((blk) => blk?.type === "text" && typeof blk.text === "string")
+          .map((blk) => blk.text)
+          .join("\n");
+        const cleanOut = cleanAndTruncateText(textPart, MAX_OUTCOME_CHARS);
+        if (cleanOut) b.lastOutcome = cleanOut;
+      } else if (typeof msg.content === "string") {
+        const cleanOut = cleanAndTruncateText(msg.content, MAX_OUTCOME_CHARS);
+        if (cleanOut) b.lastOutcome = cleanOut;
+      }
+    }
+  });
+
+  for (const [d, b] of buckets.entries()) {
+    if (b.userTurns === 0 || b.prompts.length === 0) continue;
+    byDate.set(d, {
+      tool: "Claude Code",
+      sessionId,
+      shortId: sessionId.slice(0, 8),
+      userTurns: b.userTurns,
+      planTurns: b.planTurns,
+      toolCalls: b.toolCalls,
       subagents: 0,
-      errors,
-      models,
-      tokens: { in: 0, cache: 0, out: 0 },
-      spanStart: span.start,
-      spanEnd: span.end,
-      prompts: compactPromptsList(prompts),
-      lastOutcome,
+      errors: b.errors,
+      models: b.models,
+      tokens: b.tokens,
+      spanStart: b.span.start,
+      spanEnd: b.span.end,
+      prompts: compactPromptsList(b.prompts),
+      lastOutcome: b.lastOutcome,
     });
   }
 
-  sessions.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
-  return sessions;
+  putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+  return byDate;
+}
+
+async function collectClaudeCodeByDates({
+  dates,
+  timezone = getConfiguredTimezone(),
+  rootDir = null,
+  env = process.env,
+} = {}) {
+  const out = new Map(dates.map((d) => [d, []]));
+  if (!dates.length) return out;
+  const envRoot = String(env?.GEMINIBOT_CLAUDE_PROJECTS_DIR || "").trim();
+  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
+    return out;
+  }
+  const projectsDir = rootDir || envRoot || path.join(os.homedir(), ".claude", "projects");
+  const earliestDate = [...dates].sort()[0];
+  const files = await walkJsonlFiles(projectsDir, {
+    minMtimeMs: computeMtimeCutoffMs(earliestDate),
+    namePredicate: (n) => n.endsWith(".jsonl"),
+    useHostCache: !rootDir && !envRoot,
+  });
+
+  for (const { filePath, st } of files) {
+    const byDate = await parseClaudeCodeFileBuckets(filePath, st, timezone);
+    for (const d of dates) {
+      const s = byDate.get(d);
+      if (s) out.get(d).push(cloneCachedSession(s));
+    }
+  }
+
+  for (const list of out.values()) {
+    list.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
+  }
+  return out;
 }
 
 /**
@@ -527,129 +916,8 @@ export async function collectClaudeCodeSessions({
   env = process.env,
 } = {}) {
   const targetDate = resolveTargetDate(date, timezone);
-  const envRoot = String(env?.GEMINIBOT_CLAUDE_PROJECTS_DIR || "").trim();
-  if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !rootDir && !envRoot) {
-    return [];
-  }
-  const projectsDir = rootDir || envRoot || path.join(os.homedir(), ".claude", "projects");
-  const files = await walkJsonlFiles(projectsDir, {
-    minMtimeMs: computeMtimeCutoffMs(targetDate),
-    namePredicate: (n) => n.endsWith(".jsonl"),
-  });
-
-  const sessions = [];
-  for (const filePath of files) {
-    const raw = await fs.readFile(filePath, "utf-8").catch(() => "");
-    if (!raw.trim()) continue;
-
-    let sessionId = path.basename(filePath, ".jsonl");
-    let userTurns = 0;
-    let planTurns = 0;
-    let toolCalls = 0;
-    let errors = 0;
-    const models = {};
-    const tokens = { in: 0, cache: 0, out: 0 };
-    const prompts = [];
-    const span = { start: "", end: "" };
-    let lastOutcome = "";
-
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let entry;
-      try {
-        entry = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-
-      if (entry.sessionId) sessionId = String(entry.sessionId);
-      const tsInfo = extractDateAndHhmm(entry.timestamp || entry.createdAt, timezone);
-      if (!tsInfo || tsInfo.date !== targetDate) continue;
-      updateSpan(span, tsInfo.hhmm);
-
-      if (entry.isApiErrorMessage === true) {
-        errors += 1;
-      }
-
-      if (entry.type === "user") {
-        const content = entry.message?.content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (block?.type === "tool_result" && block?.is_error === true) {
-              errors += 1;
-            }
-          }
-        }
-        if (entry.isMeta === true || entry.isSidechain === true) continue;
-
-        let rawText = "";
-        if (typeof content === "string") {
-          rawText = content;
-        } else if (Array.isArray(content)) {
-          const textBlocks = content
-            .filter((b) => b && b.type === "text" && typeof b.text === "string")
-            .map((b) => b.text);
-          rawText = textBlocks.join("\n");
-        }
-        const stripped = stripToolWrappers(rawText);
-        if (!stripped) continue;
-        const clean = cleanAndTruncateText(stripped, MAX_PROMPT_CHARS);
-        if (!clean) continue;
-        userTurns += 1;
-        prompts.push({ time: tsInfo.hhmm, text: clean, len: stripped.length });
-        continue;
-      }
-
-      if (entry.type === "assistant" && entry.message) {
-        planTurns += 1;
-        const msg = entry.message;
-        const m = String(msg.model || entry.requestedModel || "").trim();
-        if (m) models[m] = Number(models[m] || 0) + 1;
-        if (msg.usage) {
-          tokens.in += Number(msg.usage.input_tokens || 0);
-          tokens.cache += Number(msg.usage.cache_read_input_tokens || 0);
-          tokens.out += Number(msg.usage.output_tokens || 0);
-        }
-        if (Array.isArray(msg.content)) {
-          for (const block of msg.content) {
-            if (block?.type === "tool_use") toolCalls += 1;
-          }
-          const textPart = msg.content
-            .filter((b) => b?.type === "text" && typeof b.text === "string")
-            .map((b) => b.text)
-            .join("\n");
-          const cleanOut = cleanAndTruncateText(textPart, MAX_OUTCOME_CHARS);
-          if (cleanOut) lastOutcome = cleanOut;
-        } else if (typeof msg.content === "string") {
-          const cleanOut = cleanAndTruncateText(msg.content, MAX_OUTCOME_CHARS);
-          if (cleanOut) lastOutcome = cleanOut;
-        }
-      }
-    }
-
-    if (userTurns === 0 || prompts.length === 0) continue;
-
-    sessions.push({
-      tool: "Claude Code",
-      sessionId,
-      shortId: sessionId.slice(0, 8),
-      userTurns,
-      planTurns,
-      toolCalls,
-      subagents: 0,
-      errors,
-      models,
-      tokens,
-      spanStart: span.start,
-      spanEnd: span.end,
-      prompts: compactPromptsList(prompts),
-      lastOutcome,
-    });
-  }
-
-  sessions.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
-  return sessions;
+  const byDate = await collectClaudeCodeByDates({ dates: [targetDate], timezone, rootDir, env });
+  return byDate.get(targetDate) || [];
 }
 
 /**
@@ -668,26 +936,48 @@ export function resolveCursorGlobalStorageDir({ platform = process.platform, env
   return path.join(os.homedir(), ".config", "Cursor", "User", "globalStorage");
 }
 
-/**
- * 通过只读 node:sqlite 尽量采集 Cursor state.vscdb 当日会话（库缺失或锁冲突时安全降级为空）。
- */
-export async function collectCursorSessions({
-  date,
+async function collectCursorByDates({
+  dates,
   timezone = getConfiguredTimezone(),
   storageDir = null,
   platform = process.platform,
   env = process.env,
 } = {}) {
-  const targetDate = resolveTargetDate(date, timezone);
+  const out = new Map(dates.map((d) => [d, []]));
+  if (!dates.length) return { byDate: out, note: "" };
   const envDir = String(env?.GEMINIBOT_CURSOR_STORAGE_DIR || "").trim();
   if (env?.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1" && !storageDir && !envDir) {
-    return { sessions: [], note: "disabled_by_env" };
+    return { byDate: out, note: "disabled_by_env" };
   }
 
   const dir = storageDir || resolveCursorGlobalStorageDir({ platform, env });
   const dbPath = path.join(dir, "state.vscdb");
-  if (!fsSync.existsSync(dbPath)) {
-    return { sessions: [], note: "cursor_db_not_found" };
+  const dbSt = await fs.stat(dbPath).catch(() => null);
+  if (!dbSt) {
+    return { byDate: out, note: "cursor_db_not_found" };
+  }
+  const walSt = await fs.stat(`${dbPath}-wal`).catch(() => null);
+  const walMtimeMs = walSt?.mtimeMs || 0;
+  const walSize = walSt?.size || 0;
+
+  const earliestDate = [...dates].sort()[0];
+  const minMs = computeMtimeCutoffMs(earliestDate);
+  const cacheKey = `cursor:${dbPath}`;
+  const hit = parsedFileBucketsCache.get(cacheKey);
+  if (
+    hit &&
+    hit.mtimeMs === dbSt.mtimeMs &&
+    hit.size === dbSt.size &&
+    hit.walMtimeMs === walMtimeMs &&
+    hit.walSize === walSize &&
+    hit.timezone === timezone &&
+    minMs >= hit.minCutoffMs
+  ) {
+    for (const d of dates) {
+      const list = hit.byDate.get(d);
+      if (list) out.set(d, list.map((s) => cloneCachedSession(s)));
+    }
+    return { byDate: out, note: hit.note || "" };
   }
 
   let db = null;
@@ -697,10 +987,19 @@ export async function collectCursorSessions({
       db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name || ""))
     );
     if (!tables.has("cursorDiskKV")) {
-      return { sessions: [], note: "cursor_schema_unsupported" };
+      putParsedFileCache(cacheKey, {
+        mtimeMs: dbSt.mtimeMs,
+        size: dbSt.size,
+        walMtimeMs,
+        walSize,
+        timezone,
+        minCutoffMs: 0,
+        byDate: new Map(),
+        note: "cursor_schema_unsupported",
+      });
+      return { byDate: out, note: "cursor_schema_unsupported" };
     }
 
-    const minMs = computeMtimeCutoffMs(targetDate);
     let composerIds = [];
     if (tables.has("composerHeaders")) {
       const hdrRows = db
@@ -720,20 +1019,12 @@ export async function collectCursorSessions({
       composerIds = kvRows.map((r) => String(r.key || "").replace(/^composerData:/, "")).filter(Boolean);
     }
 
-    const sessions = [];
+    const allByDate = new Map();
     const bubbleStmt = db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?");
 
     for (const cid of composerIds) {
       const rows = bubbleStmt.all(`bubbleId:${cid}:%`);
       if (!rows.length) continue;
-
-      let userTurns = 0;
-      let planTurns = 0;
-      let toolCalls = 0;
-      const models = {};
-      const prompts = [];
-      const span = { start: "", end: "" };
-      let lastOutcome = "";
 
       const parsedBubbles = [];
       for (const row of rows) {
@@ -744,51 +1035,94 @@ export async function collectCursorSessions({
       }
       parsedBubbles.sort((a, b) => (parseTimestampMs(a.createdAt) || 0) - (parseTimestampMs(b.createdAt) || 0));
 
+      const buckets = new Map();
+      const getBucket = (d) => {
+        let bk = buckets.get(d);
+        if (!bk) {
+          bk = {
+            userTurns: 0,
+            planTurns: 0,
+            toolCalls: 0,
+            models: {},
+            prompts: [],
+            span: { start: "", end: "" },
+            lastOutcome: "",
+          };
+          buckets.set(d, bk);
+        }
+        return bk;
+      };
+
       for (const b of parsedBubbles) {
         const tsInfo = extractDateAndHhmm(b.createdAt || b.startedAtMs || b.completedAtMs, timezone);
-        if (!tsInfo || tsInfo.date !== targetDate) continue;
-        updateSpan(span, tsInfo.hhmm);
+        if (!tsInfo) continue;
+        const bk = getBucket(tsInfo.date);
+        updateSpan(bk.span, tsInfo.hhmm);
 
         if (b.type === 1) {
           const clean = cleanAndTruncateText(b.text || "", MAX_PROMPT_CHARS);
           if (!clean) continue;
-          userTurns += 1;
-          prompts.push({ time: tsInfo.hhmm, text: clean, len: String(b.text || "").length });
+          bk.userTurns += 1;
+          bk.prompts.push({ time: tsInfo.hhmm, text: clean, len: String(b.text || "").length });
         } else if (b.type === 2) {
-          planTurns += 1;
-          if (Array.isArray(b.toolResults)) toolCalls += b.toolResults.length;
+          bk.planTurns += 1;
+          if (Array.isArray(b.toolResults)) bk.toolCalls += b.toolResults.length;
           const m = String(b.modelInfo?.modelName || b.modelInfo?.model || "").trim();
-          if (m) models[m] = Number(models[m] || 0) + 1;
+          if (m) bk.models[m] = Number(bk.models[m] || 0) + 1;
           const cleanOut = cleanAndTruncateText(b.text || "", MAX_OUTCOME_CHARS);
-          if (cleanOut) lastOutcome = cleanOut;
+          if (cleanOut) bk.lastOutcome = cleanOut;
         }
       }
 
-      if (userTurns === 0 || prompts.length === 0) continue;
-
-      sessions.push({
-        tool: "Cursor",
-        sessionId: cid,
-        shortId: cid.slice(0, 8),
-        userTurns,
-        planTurns,
-        toolCalls,
-        subagents: 0,
-        errors: 0,
-        models,
-        tokens: { in: 0, cache: 0, out: 0 },
-        spanStart: span.start,
-        spanEnd: span.end,
-        prompts: compactPromptsList(prompts),
-        lastOutcome,
-      });
+      for (const [d, bk] of buckets.entries()) {
+        if (bk.userTurns === 0 || bk.prompts.length === 0) continue;
+        let list = allByDate.get(d);
+        if (!list) {
+          list = [];
+          allByDate.set(d, list);
+        }
+        list.push({
+          tool: "Cursor",
+          sessionId: cid,
+          shortId: cid.slice(0, 8),
+          userTurns: bk.userTurns,
+          planTurns: bk.planTurns,
+          toolCalls: bk.toolCalls,
+          subagents: 0,
+          errors: 0,
+          models: bk.models,
+          tokens: { in: 0, cache: 0, out: 0 },
+          spanStart: bk.span.start,
+          spanEnd: bk.span.end,
+          prompts: compactPromptsList(bk.prompts),
+          lastOutcome: bk.lastOutcome,
+        });
+      }
     }
 
-    sessions.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
-    return { sessions, note: "" };
+    for (const list of allByDate.values()) {
+      list.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
+    }
+
+    putParsedFileCache(cacheKey, {
+      mtimeMs: dbSt.mtimeMs,
+      size: dbSt.size,
+      walMtimeMs,
+      walSize,
+      timezone,
+      minCutoffMs: minMs,
+      byDate: allByDate,
+      note: "",
+    });
+
+    for (const d of dates) {
+      const list = allByDate.get(d);
+      if (list) out.set(d, list.map((s) => cloneCachedSession(s)));
+    }
+    return { byDate: out, note: "" };
   } catch (err) {
     log.warn("读取 Cursor 本地会话失败，已安全降级跳过", { error: err?.message });
-    return { sessions: [], note: err?.message || "cursor_read_failed" };
+    return { byDate: out, note: err?.message || "cursor_read_failed" };
   } finally {
     if (db) {
       try {
@@ -796,6 +1130,158 @@ export async function collectCursorSessions({
       } catch {}
     }
   }
+}
+
+/**
+ * 通过只读 node:sqlite 尽量采集 Cursor state.vscdb 当日会话（库缺失或锁冲突时安全降级为空）。
+ */
+export async function collectCursorSessions({
+  date,
+  timezone = getConfiguredTimezone(),
+  storageDir = null,
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  const targetDate = resolveTargetDate(date, timezone);
+  const res = await collectCursorByDates({ dates: [targetDate], timezone, storageDir, platform, env });
+  return { sessions: res.byDate.get(targetDate) || [], note: res.note };
+}
+
+async function parseGeminiBotThreadBuckets(threadPath, threadId, st, timezone) {
+  const cacheKey = `gbthread:${threadPath}`;
+  const hit = parsedFileBucketsCache.get(cacheKey);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.timezone === timezone) {
+    return hit.byDate;
+  }
+
+  const raw = await fs.readFile(threadPath, "utf-8").catch(() => "");
+  const byDate = new Map();
+  if (!raw.trim()) {
+    putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+    return byDate;
+  }
+
+  let msgs = [];
+  try {
+    const folded = foldJsonlText(raw, threadPath);
+    msgs = Array.isArray(folded?.messages) ? folded.messages : [];
+  } catch {
+    return byDate;
+  }
+
+  const buckets = new Map();
+  const getBucket = (d) => {
+    let b = buckets.get(d);
+    if (!b) {
+      b = {
+        userTurns: 0,
+        planTurns: 0,
+        errors: 0,
+        models: {},
+        prompts: [],
+        span: { start: "", end: "" },
+        sourceDevices: new Set(),
+        lastOutcome: "",
+      };
+      buckets.set(d, b);
+    }
+    return b;
+  };
+
+  for (const m of msgs) {
+    if (!m || typeof m !== "object" || m.private === true) continue;
+    if (m.sender === "system") continue;
+    const tsInfo = extractDateAndHhmm(m.ts || m.createdAt, timezone);
+    if (!tsInfo) continue;
+    const b = getBucket(tsInfo.date);
+    updateSpan(b.span, tsInfo.hhmm);
+
+    if (m.deviceName) b.sourceDevices.add(String(m.deviceName));
+    if (m.isError || m.error) b.errors += 1;
+
+    if (m.sender === "user") {
+      const clean = cleanAndTruncateText(m.text || "", MAX_PROMPT_CHARS);
+      if (!clean) continue;
+      b.userTurns += 1;
+      b.prompts.push({
+        time: tsInfo.hhmm,
+        text: clean,
+        len: String(m.text || "").length,
+        ...(m.fromFeishu ? { channel: "feishu" } : {}),
+      });
+    } else if (m.sender === "bot") {
+      b.planTurns += 1;
+      const mod = String(m.modelId || "").trim();
+      if (mod) b.models[mod] = Number(b.models[mod] || 0) + 1;
+      const cleanOut = cleanAndTruncateText(m.text || "", MAX_OUTCOME_CHARS);
+      if (cleanOut) b.lastOutcome = cleanOut;
+    }
+  }
+
+  for (const [d, b] of buckets.entries()) {
+    if (b.userTurns === 0 || b.prompts.length === 0) continue;
+    byDate.set(d, {
+      tool: "GeminiBot",
+      sessionId: threadId,
+      shortId: threadId,
+      userTurns: b.userTurns,
+      planTurns: b.planTurns,
+      toolCalls: 0,
+      subagents: 0,
+      errors: b.errors,
+      models: b.models,
+      tokens: { in: 0, cache: 0, out: 0 },
+      spanStart: b.span.start,
+      spanEnd: b.span.end,
+      prompts: compactPromptsList(b.prompts),
+      lastOutcome: b.lastOutcome,
+      ...(b.sourceDevices.size ? { sourceDevices: [...b.sourceDevices] } : {}),
+    });
+  }
+
+  putParsedFileCache(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, timezone, byDate });
+  return byDate;
+}
+
+export async function collectGeminiBotByDates({
+  dates,
+  timezone = getConfiguredTimezone(),
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+} = {}) {
+  const out = new Map(dates.map((d) => [d, []]));
+  if (!dates.length) return out;
+  const threadsDir = path.join(workspaceDir, "state", "threads");
+  if (!fsSync.existsSync(threadsDir)) return out;
+
+  const earliestDate = [...dates].sort()[0];
+  const minMtimeMs = computeMtimeCutoffMs(earliestDate);
+  const botMap = new Map((store?.bots || []).map((b) => [b.id, b]));
+  const groupMap = new Map((store?.groups || []).map((g) => [g.id, g]));
+  const entries = await fs.readdir(threadsDir, { withFileTypes: true }).catch(() => []);
+
+  for (const ent of entries) {
+    if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".jsonl")) continue;
+    const threadPath = path.join(threadsDir, ent.name);
+    const st = await fs.stat(threadPath).catch(() => null);
+    if (!st || (minMtimeMs > 0 && st.mtimeMs < minMtimeMs)) continue;
+
+    const threadId = ent.name.replace(/\.jsonl$/, "");
+    const bot = botMap.get(threadId);
+    const group = groupMap.get(threadId);
+    const label = bot ? `对话·${bot.name}` : group ? `群聊·${group.name}` : threadId;
+
+    const byDate = await parseGeminiBotThreadBuckets(threadPath, threadId, st, timezone);
+    for (const d of dates) {
+      const s = byDate.get(d);
+      if (s) out.get(d).push(cloneCachedSession(s, { shortId: label }));
+    }
+  }
+
+  for (const list of out.values()) {
+    list.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
+  }
+  return out;
 }
 
 /**
@@ -808,99 +1294,8 @@ export async function collectGeminiBotThreads({
   store = null,
 } = {}) {
   const targetDate = resolveTargetDate(date, timezone);
-  const threadsDir = path.join(workspaceDir, "state", "threads");
-  if (!fsSync.existsSync(threadsDir)) return [];
-
-  const minMtimeMs = computeMtimeCutoffMs(targetDate);
-  const botMap = new Map((store?.bots || []).map((b) => [b.id, b]));
-  const groupMap = new Map((store?.groups || []).map((g) => [g.id, g]));
-
-  const entries = await fs.readdir(threadsDir, { withFileTypes: true }).catch(() => []);
-  const sessions = [];
-
-  for (const ent of entries) {
-    if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".jsonl")) continue;
-    const threadPath = path.join(threadsDir, ent.name);
-    const st = await fs.stat(threadPath).catch(() => null);
-    if (!st || (minMtimeMs > 0 && st.mtimeMs < minMtimeMs)) continue;
-
-    const raw = await fs.readFile(threadPath, "utf-8").catch(() => "");
-    if (!raw.trim()) continue;
-
-    let msgs = [];
-    try {
-      const folded = foldJsonlText(raw, threadPath);
-      msgs = Array.isArray(folded?.messages) ? folded.messages : [];
-    } catch {
-      continue;
-    }
-
-    const threadId = ent.name.replace(/\.jsonl$/, "");
-    const bot = botMap.get(threadId);
-    const group = groupMap.get(threadId);
-    const label = bot ? `对话·${bot.name}` : group ? `群聊·${group.name}` : threadId;
-
-    let userTurns = 0;
-    let planTurns = 0;
-    let errors = 0;
-    const models = {};
-    const prompts = [];
-    const span = { start: "", end: "" };
-    const sourceDevices = new Set();
-    let lastOutcome = "";
-
-    for (const m of msgs) {
-      if (!m || typeof m !== "object" || m.private === true) continue;
-      if (m.sender === "system") continue;
-      const tsInfo = extractDateAndHhmm(m.ts || m.createdAt, timezone);
-      if (!tsInfo || tsInfo.date !== targetDate) continue;
-      updateSpan(span, tsInfo.hhmm);
-
-      if (m.deviceName) sourceDevices.add(String(m.deviceName));
-      if (m.isError || m.error) errors += 1;
-
-      if (m.sender === "user") {
-        const clean = cleanAndTruncateText(m.text || "", MAX_PROMPT_CHARS);
-        if (!clean) continue;
-        userTurns += 1;
-        prompts.push({
-          time: tsInfo.hhmm,
-          text: clean,
-          len: String(m.text || "").length,
-          ...(m.fromFeishu ? { channel: "feishu" } : {}),
-        });
-      } else if (m.sender === "bot") {
-        planTurns += 1;
-        const mod = String(m.modelId || "").trim();
-        if (mod) models[mod] = Number(models[mod] || 0) + 1;
-        const cleanOut = cleanAndTruncateText(m.text || "", MAX_OUTCOME_CHARS);
-        if (cleanOut) lastOutcome = cleanOut;
-      }
-    }
-
-    if (userTurns === 0 || prompts.length === 0) continue;
-
-    sessions.push({
-      tool: "GeminiBot",
-      sessionId: threadId,
-      shortId: label,
-      userTurns,
-      planTurns,
-      toolCalls: 0,
-      subagents: 0,
-      errors,
-      models,
-      tokens: { in: 0, cache: 0, out: 0 },
-      spanStart: span.start,
-      spanEnd: span.end,
-      prompts: compactPromptsList(prompts),
-      lastOutcome,
-      ...(sourceDevices.size ? { sourceDevices: [...sourceDevices] } : {}),
-    });
-  }
-
-  sessions.sort((a, b) => (a.spanStart || "").localeCompare(b.spanStart || "") || a.sessionId.localeCompare(b.sessionId));
-  return sessions;
+  const byDate = await collectGeminiBotByDates({ dates: [targetDate], timezone, workspaceDir, store });
+  return byDate.get(targetDate) || [];
 }
 
 function normalizePromptFingerprint(text) {
@@ -1018,50 +1413,8 @@ export function summarizeAiWorkMetrics(sessions = [], crossToolDuplicates = null
   };
 }
 
-/**
- * 采集当前设备在指定日期的本机 AI 工具协作记录并生成稳定内容哈希。
- */
-export async function collectLocalDeviceAiWork({
-  date,
-  timezone = getConfiguredTimezone(),
-  config = null,
-  workspaceDir = getWorkspaceDir(),
-  store = null,
-  roots = {},
-  includeGeminiBot = false,
-} = {}) {
-  const targetDate = resolveTargetDate(date, timezone);
-  const cfg = normalizeAiWorkReviewConfig(config || store?.studio?.aiWorkReview || {});
-  const src = cfg.sources || DEFAULT_AI_WORK_SOURCES;
-  const collected = [];
-  const notes = [];
-
-  if (src.antigravity) {
-    const ag = await collectAntigravitySessions({ date: targetDate, timezone, rootDir: roots.antigravity || null });
-    collected.push(...ag);
-  }
-  if (src.codex) {
-    const cx = await collectCodexSessions({ date: targetDate, timezone, rootDir: roots.codex || null });
-    collected.push(...cx);
-  }
-  if (src.claudeCode) {
-    const cc = await collectClaudeCodeSessions({ date: targetDate, timezone, rootDir: roots.claudeCode || null });
-    collected.push(...cc);
-  }
-  if (src.cursor) {
-    const cur = await collectCursorSessions({ date: targetDate, timezone, storageDir: roots.cursor || null });
-    if (Array.isArray(cur.sessions) && cur.sessions.length) {
-      collected.push(...cur.sessions);
-    }
-    if (cur.note && cur.note !== "cursor_db_not_found" && cur.note !== "disabled_by_env") {
-      notes.push(`Cursor: ${cur.note}`);
-    }
-  }
-  if (includeGeminiBot && src.geminibot) {
-    const gb = await collectGeminiBotThreads({ date: targetDate, timezone, workspaceDir, store });
-    collected.push(...gb);
-  }
-
+function finalizeDayCollection(targetDate, timezone, rawCollected, notes = []) {
+  const collected = [...rawCollected];
   // 单机快照按活跃度保留最多 40 个会话，防止异常海量日志撑爆快照与同步
   collected.sort(
     (a, b) =>
@@ -1085,6 +1438,87 @@ export async function collectLocalDeviceAiWork({
     crossToolDuplicates,
     metrics,
     contentHash,
-    notes,
+    notes: [...notes],
   };
+}
+
+/**
+ * 单遍批量采集当前设备在多个日期的本机 AI 工具协作记录（每个目录与日志文件最多只扫描一次）。
+ */
+export async function collectLocalDeviceAiWorkRange({
+  dates = [],
+  timezone = getConfiguredTimezone(),
+  config = null,
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+  roots = {},
+  includeGeminiBot = false,
+} = {}) {
+  const validDates = [...new Set((Array.isArray(dates) ? dates : []).map((d) => resolveTargetDate(d, timezone)))].sort();
+  const out = new Map();
+  if (!validDates.length) return out;
+
+  const cfg = normalizeAiWorkReviewConfig(config || store?.studio?.aiWorkReview || {});
+  const src = cfg.sources || DEFAULT_AI_WORK_SOURCES;
+  const perDateCollected = new Map(validDates.map((d) => [d, []]));
+  const notes = [];
+
+  const [agMap, cxMap, ccMap, curRes, gbMap] = await Promise.all([
+    src.antigravity
+      ? collectAntigravityByDates({ dates: validDates, timezone, rootDir: roots.antigravity || null })
+      : Promise.resolve(null),
+    src.codex
+      ? collectCodexByDates({ dates: validDates, timezone, rootDir: roots.codex || null })
+      : Promise.resolve(null),
+    src.claudeCode
+      ? collectClaudeCodeByDates({ dates: validDates, timezone, rootDir: roots.claudeCode || null })
+      : Promise.resolve(null),
+    src.cursor
+      ? collectCursorByDates({ dates: validDates, timezone, storageDir: roots.cursor || null })
+      : Promise.resolve(null),
+    includeGeminiBot && src.geminibot
+      ? collectGeminiBotByDates({ dates: validDates, timezone, workspaceDir, store })
+      : Promise.resolve(null),
+  ]);
+
+  if (curRes?.note && curRes.note !== "cursor_db_not_found" && curRes.note !== "disabled_by_env") {
+    notes.push(`Cursor: ${curRes.note}`);
+  }
+
+  for (const d of validDates) {
+    const bucket = perDateCollected.get(d);
+    if (agMap?.get(d)?.length) bucket.push(...agMap.get(d));
+    if (cxMap?.get(d)?.length) bucket.push(...cxMap.get(d));
+    if (ccMap?.get(d)?.length) bucket.push(...ccMap.get(d));
+    if (curRes?.byDate?.get(d)?.length) bucket.push(...curRes.byDate.get(d));
+    if (gbMap?.get(d)?.length) bucket.push(...gbMap.get(d));
+    out.set(d, finalizeDayCollection(d, timezone, bucket, notes));
+  }
+
+  return out;
+}
+
+/**
+ * 采集当前设备在指定日期的本机 AI 工具协作记录并生成稳定内容哈希。
+ */
+export async function collectLocalDeviceAiWork({
+  date,
+  timezone = getConfiguredTimezone(),
+  config = null,
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+  roots = {},
+  includeGeminiBot = false,
+} = {}) {
+  const targetDate = resolveTargetDate(date, timezone);
+  const map = await collectLocalDeviceAiWorkRange({
+    dates: [targetDate],
+    timezone,
+    config,
+    workspaceDir,
+    store,
+    roots,
+    includeGeminiBot,
+  });
+  return map.get(targetDate) || finalizeDayCollection(targetDate, timezone, [], []);
 }

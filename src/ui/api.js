@@ -1,8 +1,40 @@
 import { extractErrorMessage, showToast as defaultShowToast } from "./common.js";
+import { setCachedThreadSnapshot } from "./state.js";
 
 export const POLL_ACTIVE_MS = 600;
 export const POLL_IDLE_MS = 1500;
 export const POLL_ERROR_BACKOFF_MS = [1500, 3000, 6000, 10000];
+
+/**
+ * 启动后在空闲时间静默预热置顶与高频会话至内存 LRU 缓存，实现首次点击 0ms 秒切。
+ */
+export function warmTopThreadsInIdle({ app, state, delayMs = 120 } = {}) {
+  if (!app || !state) return;
+  const candidates = [
+    ...(state.bots || [])
+      .filter((b) => !b.archived)
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 4)
+      .map((b) => b.id),
+    ...(state.groups || []).slice(0, 2).map((g) => g.id),
+  ];
+  if (!candidates.length) return;
+  const runPrefetch = async () => {
+    for (const tid of candidates) {
+      if (!tid || state.threadCache?.has(tid) || state.activeThreadId === tid) continue;
+      const res = await callTool(app, "app_get_thread", { threadId: tid, markRead: false }, { silent: true });
+      if (!res.ok || state.threadCache?.has(tid) || state.activeThreadId === tid) continue;
+      const d = res.data || {};
+      setCachedThreadSnapshot(state, tid, {
+        messages: d.messages || [],
+        hasMore: Boolean(d.hasMore),
+        totalCount: Number(d.totalCount ?? (d.messages || []).length),
+        activeJob: d.activeJob || null,
+      });
+    }
+  };
+  setTimeout(() => void runPrefetch(), delayMs);
+}
 
 /**
  * 统一 MCP 工具调用封装：

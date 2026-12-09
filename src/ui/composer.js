@@ -9,7 +9,12 @@ import {
   showToast,
 } from "./common.js";
 import { escapeHtml, sanitizeImageSrc } from "./markdown.js";
-import { hydrateThreadDraft, setThreadDraft } from "./state.js";
+import {
+  hydrateThreadDraft,
+  removeMessageFromThreadState,
+  setCachedThreadSnapshot,
+  setThreadDraft,
+} from "./state.js";
 
 export function renderRefChips(state) {
   const el = typeof document !== "undefined" ? document.getElementById("gb-ref-chips") : null;
@@ -157,6 +162,45 @@ export async function sendText(ctx, overrideText, opts = {}) {
       }
     : null;
 
+  const optId = `__opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const optMsg = {
+    id: optId,
+    sender: "user",
+    text: text || "请分析附件",
+    ts: Date.now(),
+    ...(attachments.length ? { attachments } : {}),
+    optimistic: true,
+  };
+
+  const didOptimisticClear = isCurrentThread() && !isDirectOverride;
+  if (isCurrentThread()) {
+    state.messages = [...(state.messages || []), optMsg];
+    setCachedThreadSnapshot(state, tid, {
+      messages: state.messages,
+      hasMore: state.threadHasMore,
+      totalCount: Math.max(Number(state.threadTotalCount || 0) + 1, state.messages.length),
+      activeJob: state.activeJob,
+    });
+    if (!isDirectOverride) {
+      state.drafts ||= {};
+      state.drafts[tid] = "";
+      state.pendingAttachments ||= {};
+      state.pendingAttachments[tid] = [];
+      if (domInput && domInput.isConnected) {
+        domInput.value = "";
+        domInput.style.height = "auto";
+      }
+      renderAttachmentChips(state);
+    }
+    state.pendingRefs ||= {};
+    state.pendingRefs[tid] = [];
+    renderRefChips(state);
+    state.floatPop = null;
+    renderFloatPop(state, domInput);
+    renderMessagesDOM?.();
+    scrollToBottom();
+  }
+
   if (sendBtn && isCurrentThread()) sendBtn.disabled = true;
   let res;
   try {
@@ -193,7 +237,19 @@ export async function sendText(ctx, overrideText, opts = {}) {
     }
   }
 
-  // 发送失败时严格保留原会话 tid 的全部草稿、引用与附件，仅当仍停留在该会话时回写 DOM
+  removeMessageFromThreadState(state, tid, optId);
+
+  const readNewTypedWhileInFlight = () => {
+    if (isDirectOverride) return "";
+    if (!didOptimisticClear) {
+      const cur = state.drafts?.[tid] || "";
+      return cur !== rawInputValue ? cur : "";
+    }
+    const curInp = typeof document !== "undefined" ? document.getElementById("gb-chat-input") : null;
+    return isCurrentThread() && curInp?.isConnected ? curInp.value : state.drafts?.[tid] || "";
+  };
+
+  // 发送失败时回滚乐观气泡，并严格保留原会话 tid 的全部草稿、引用与附件
   if (!res.ok) {
     if (res.data?.error === "REMOTE_DEVICE_BUSY") {
       showToast(res.error || "该会话正在其他设备运行中", {
@@ -210,37 +266,55 @@ export async function sendText(ctx, overrideText, opts = {}) {
           }),
       });
     }
+    const curInput = typeof document !== "undefined" ? document.getElementById("gb-chat-input") : null;
+    const typedWhileSending = readNewTypedWhileInFlight();
+    const restoredDraft =
+      typedWhileSending && typedWhileSending !== rawInputValue
+        ? `${rawInputValue}\n${typedWhileSending}`
+        : rawInputValue;
+
     if (!isDirectOverride) {
-      setThreadDraft(state, tid, rawInputValue);
+      setThreadDraft(state, tid, restoredDraft);
       state.pendingAttachments ||= {};
       state.pendingAttachments[tid] = attachments;
     }
     state.pendingRefs ||= {};
     state.pendingRefs[tid] = refs;
     if (isCurrentThread()) {
-      const curInput = typeof document !== "undefined" ? document.getElementById("gb-chat-input") : null;
       if (!isDirectOverride) {
-        if (curInput && curInput.isConnected) curInput.value = rawInputValue;
+        if (curInput && curInput.isConnected) curInput.value = restoredDraft;
         renderAttachmentChips(state);
       }
       renderRefChips(state);
+      renderMessagesDOM?.();
     }
     return res;
   }
 
-  // 确认工具调用成功后清空原会话 tid 的内存草稿、引用、附件与 localStorage
+  const curInput = typeof document !== "undefined" ? document.getElementById("gb-chat-input") : null;
+  const typedWhileSending = readNewTypedWhileInFlight();
+
+  // 确认工具调用成功后清空原会话 tid 的内存草稿、引用、附件与 localStorage（保留飞行期间用户新敲的后续字句）
   if (!isDirectOverride) {
-    setThreadDraft(state, tid, "");
+    setThreadDraft(state, tid, typedWhileSending || "");
     state.pendingAttachments ||= {};
-    state.pendingAttachments[tid] = [];
+    if (!state.pendingAttachments[tid]?.length) state.pendingAttachments[tid] = [];
   }
   state.pendingRefs ||= {};
-  state.pendingRefs[tid] = [];
+  if (!state.pendingRefs[tid]?.length) state.pendingRefs[tid] = [];
 
   const out = res.data || {};
   if (out.queued) showToast(isCurrentThread() ? "已排入队列，当前回复结束后立即接续" : "原会话消息已排入队列");
 
   if (!isCurrentThread()) {
+    if (out.userMsg && state.threadCache?.has(tid)) {
+      const prevSnap = state.threadCache.get(tid);
+      setCachedThreadSnapshot(state, tid, {
+        ...prevSnap,
+        messages: mergeMessagesById(prevSnap.messages, [out.userMsg]),
+        activeJob: out.activeJob || prevSnap.activeJob,
+      });
+    }
     if (out.activeJob) {
       state.activeJobs ||= {};
       state.activeJobs[tid] = out.activeJob;
@@ -249,9 +323,8 @@ export async function sendText(ctx, overrideText, opts = {}) {
     return res;
   }
 
-  const curInput = typeof document !== "undefined" ? document.getElementById("gb-chat-input") : null;
   if (!isDirectOverride) {
-    if (curInput && curInput.isConnected) {
+    if (curInput && curInput.isConnected && !typedWhileSending) {
       curInput.value = "";
       curInput.style.height = "auto";
     }
@@ -265,6 +338,12 @@ export async function sendText(ctx, overrideText, opts = {}) {
     state.messages = mergeMessagesById(state.messages, [out.userMsg]);
   }
   state.activeJob = out.activeJob || state.activeJob;
+  setCachedThreadSnapshot(state, tid, {
+    messages: state.messages,
+    hasMore: state.threadHasMore,
+    totalCount: Math.max(Number(state.threadTotalCount || 0), state.messages.length),
+    activeJob: state.activeJob,
+  });
   resetPollActivity?.();
   renderMessagesDOM?.();
   renderPipeRailDOM?.();
@@ -566,7 +645,14 @@ export function renderInputDOM(ctx) {
       speechRec.lang = "zh-CN";
       speechRec.continuous = true;
       speechRec.onresult = (ev) => {
-        const t = [...ev.results].map((r) => r[0].transcript).join("");
+        const finalChunks = [];
+        for (let idx = ev.resultIndex || 0; idx < ev.results.length; idx++) {
+          const r = ev.results[idx];
+          if (r?.isFinal && r[0]?.transcript) {
+            finalChunks.push(String(r[0].transcript).trim());
+          }
+        }
+        const t = finalChunks.filter(Boolean).join("");
         if (t && input) {
           input.value = (input.value ? input.value + " " : "") + t;
           setThreadDraft(state, tid, input.value);

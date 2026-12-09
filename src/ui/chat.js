@@ -13,6 +13,7 @@ import {
   showToast,
 } from "./common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached, sanitizeImageSrc } from "./markdown.js";
+import { setCachedThreadSnapshot } from "./state.js";
 
 function buildCommittedSig(state) {
   const msgs = state.messages || [];
@@ -244,14 +245,26 @@ export function renderHeaderDOM(ctx) {
     renderModalHost();
   });
   host.querySelector("#btn-grp-mode")?.addEventListener("click", async () => {
+    const prevMode = ent.mode || "discuss";
+    const nextMode = prevMode === "discuss" ? "pipeline" : prevMode === "pipeline" ? "arena" : "discuss";
+    ent.mode = nextMode;
+    renderHeaderDOM(ctx);
+    renderPipeRailDOM(ctx);
+    renderSidebarDOM?.();
     const res = await callTool(
       app,
       "app_manage_group",
       { action: "toggle_mode", groupId: ent.id },
       { actionLabel: "切换群聊模式", showToast }
     );
-    if (!res.ok) return;
-    await refreshBootstrap();
+    if (!res.ok) {
+      ent.mode = prevMode;
+      renderHeaderDOM(ctx);
+      renderPipeRailDOM(ctx);
+      renderSidebarDOM?.();
+      return;
+    }
+    if (res.data?.group?.mode) ent.mode = res.data.group.mode;
     renderHeaderDOM(ctx);
     renderPipeRailDOM(ctx);
     renderSidebarDOM?.();
@@ -415,6 +428,12 @@ export async function loadOlderMessages(ctx) {
     state.messages = mergeMessagesById(older, state.messages || []);
     state.threadHasMore = Boolean(d.hasMore);
     if (typeof d.totalCount === "number") state.threadTotalCount = d.totalCount;
+    setCachedThreadSnapshot(state, tid, {
+      messages: state.messages,
+      hasMore: state.threadHasMore,
+      totalCount: state.threadTotalCount,
+      activeJob: state.activeJob,
+    });
     return true;
   } finally {
     if (state.activeThreadId === tid) {
@@ -668,7 +687,7 @@ export function renderMessagesDOM(ctx) {
 
         return `
           ${showDate ? `<div class="gb-date-sep"><span>${escapeHtml(dKey)}</span></div>` : ""}
-          <div class="gb-msg ${isUser ? "user" : "bot"} ${grouped ? "grouped" : ""}" data-msg-id="${escapeHtml(m.id || `m-${i}`)}">
+          <div class="gb-msg ${isUser ? "user" : "bot"} ${grouped ? "grouped" : ""} ${m.optimistic ? "optimistic" : ""}" data-msg-id="${escapeHtml(m.id || `m-${i}`)}">
             ${!isUser ? `<div class="gb-avatar-slot">${grouped ? "" : renderAvatarHtml(sBot || { avatarId: "topic", color: "#10B981" }, 30)}</div>` : ""}
             <div class="gb-msg-content">
               ${

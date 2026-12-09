@@ -179,7 +179,19 @@ export function getPlaintextWebdavWarning(cfg = {}) {
   return "";
 }
 
+let cachedNasEnvInfo = null;
+
 export function getNasEnvironmentInfo() {
+  const wsPath = getWorkspaceDir();
+  const cacheKey = `${process.platform}|${process.env.GEMINIBOT_RSYNC_BIN || ""}|${process.env.GEMINIBOT_SSH_BIN || ""}|${wsPath}`;
+  const now = Date.now();
+  if (cachedNasEnvInfo && cachedNasEnvInfo.key === cacheKey && now - cachedNasEnvInfo.at < 5000) {
+    return {
+      ...cachedNasEnvInfo.info,
+      mountedVolumes: [...cachedNasEnvInfo.info.mountedVolumes],
+    };
+  }
+
   const hasUgreenApp = process.platform === "darwin" && fsSync.existsSync("/Applications/UGREEN NAS.app");
   let mountedVolumes = [];
   if (process.platform === "darwin") {
@@ -210,7 +222,7 @@ export function getNasEnvironmentInfo() {
           : ["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh"]
       );
 
-  return {
+  const info = {
     platform: process.platform,
     hasRsync: Boolean(rsyncPath),
     rsyncPath: rsyncPath || null,
@@ -218,8 +230,10 @@ export function getNasEnvironmentInfo() {
     sshPath: sshPath || null,
     hasUgreenApp,
     mountedVolumes,
-    workspacePath: getWorkspaceDir(),
+    workspacePath: wsPath,
   };
+  cachedNasEnvInfo = { key: cacheKey, at: now, info };
+  return { ...info, mountedVolumes: [...mountedVolumes] };
 }
 
 function createPinnedTlsAgent(hostname, expectedFingerprint) {

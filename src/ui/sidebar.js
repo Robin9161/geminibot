@@ -167,7 +167,12 @@ export function renderSidebarDOM(ctx) {
   }
 
   const prevScroll = host.querySelector(".gb-sb-scroll")?.scrollTop || 0;
-  host.innerHTML = renderSidebarHtml(state);
+  const nextHtml = renderSidebarHtml(state);
+  if (host._lastRenderedHtml === nextHtml && host.childElementCount > 0) {
+    return;
+  }
+  host._lastRenderedHtml = nextHtml;
+  host.innerHTML = nextHtml;
   const sc = host.querySelector(".gb-sb-scroll");
   if (sc) sc.scrollTop = prevScroll;
 
@@ -227,29 +232,56 @@ export function renderSidebarDOM(ctx) {
   });
   host.querySelectorAll("[data-wake]").forEach((b) => {
     b.addEventListener("click", async () => {
+      const botId = b.dataset.wake;
+      const targetBot = botById(state, botId);
+      const prevArchived = targetBot ? Boolean(targetBot.archived) : true;
+      if (targetBot) {
+        targetBot.archived = false;
+        renderSidebarDOM(ctx);
+      }
       const res = await callTool(
         app,
         "app_manage_bot",
-        { action: "toggle_archive", botId: b.dataset.wake },
+        { action: "toggle_archive", botId },
         { actionLabel: "唤醒角色", showToast }
       );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      renderSidebarDOM(ctx);
+      if (!res.ok) {
+        if (targetBot) {
+          targetBot.archived = prevArchived;
+          renderSidebarDOM(ctx);
+        }
+        return;
+      }
       showToast("已唤醒角色");
+      void refreshBootstrap().then(() => renderSidebarDOM(ctx));
     });
   });
   host.querySelectorAll("[data-sec-tog]").forEach((el) => {
     el.addEventListener("click", async () => {
+      const secId = el.dataset.secTog;
+      const sec = (state.sections || []).find((s) => s.id === secId);
+      const prevCollapsed = sec ? Boolean(sec.collapsed) : false;
+      if (sec) {
+        sec.collapsed = !prevCollapsed;
+        renderSidebarDOM(ctx);
+      }
       const res = await callTool(
         app,
         "app_manage_section",
-        { action: "toggle_collapse", sectionId: el.dataset.secTog },
+        { action: "toggle_collapse", sectionId: secId },
         { actionLabel: "切换板块折叠", showToast }
       );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      renderSidebarDOM(ctx);
+      if (!res.ok) {
+        if (sec) {
+          sec.collapsed = prevCollapsed;
+          renderSidebarDOM(ctx);
+        }
+        return;
+      }
+      if (!sec) {
+        await refreshBootstrap();
+        renderSidebarDOM(ctx);
+      }
     });
   });
   host.querySelector("#btn-tog-arch")?.addEventListener("click", () => {
@@ -272,15 +304,23 @@ export function renderSidebarDOM(ctx) {
     renderModalHost();
   });
   host.querySelector("#btn-sb-theme")?.addEventListener("click", async () => {
-    const next = state.studio?.theme === "paper" ? "graphite" : "paper";
+    const prevTheme = state.studio?.theme === "paper" ? "paper" : "graphite";
+    const next = prevTheme === "paper" ? "graphite" : "paper";
+    state.studio = { ...(state.studio || {}), theme: next };
+    applyStudioTheme(state);
+    renderAll();
     const res = await callTool(
       app,
       "app_studio_config",
       { action: "update_studio", data: { theme: next } },
       { actionLabel: "切换主题皮肤", showToast }
     );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderAll();
+    if (!res.ok) {
+      state.studio = { ...(state.studio || {}), theme: prevTheme };
+      applyStudioTheme(state);
+      renderAll();
+      return;
+    }
+    showToast(next === "paper" ? "☀️ 已切换为暖纸白主题" : "🌙 已切换为深石墨主题");
   });
 }

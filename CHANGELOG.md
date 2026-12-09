@@ -4,6 +4,23 @@
 
 ---
 
+## [6.3.1] - 2026-12-09
+
+### 千倍级性能提速与大厂级零等待交互精修（Performance & Interaction Polish）
+- **后端与多工具日志采集百倍/千倍提速**：
+  - `src/lib/time.mjs`：为 `isValidTimezone` 与宿主系统时区探测引入内存缓存，消除海量日志逐行解析时重复实例化 `Intl.DateTimeFormat` 的核心热点。
+  - `src/lib/ai-work-collectors.mjs` & `src/ai-work-review-store.mjs`：实现分钟级时间分桶缓存、JSONL 行级快速预筛（跳过超大无关 `TOOL_RESPONSE` / `function_call_output` 行）、按 `(mtimeMs, size, timezone)` 精确自动失效的文件级多日期分桶缓存，以及单遍批量采集接口 `collectLocalDeviceAiWorkRange` / `loadDaySnapshotsRange`（60 真实会话压测下 `ai_work_tier_card` 热调用从 **9,738.6 ms 降至 7.75 ms，提速 1,256 倍**）。
+  - `src/drawer-store.mjs` & `src/decision-store.mjs` & `src/nas-sync.mjs`：为 Markdown 资料索引、决策台账与 NAS 环境探测补齐按 `(mtimeMs, size)` 校验缓存，`app_drawer(index)` 降至 **3.75 ms**，`app_bootstrap` 热响应提速 **2.3 倍**。
+- **前端会话 `0 ms` 秒切缓存与零等待乐观 UI**：
+  - `src/client.js` & `src/ui/state.js`：新增 32 会话 LRU 内存快照缓存、启动后空闲预热与单调递增 `selectThreadSeq` 防竞态令牌，会话切换 `0 ms` 即刻渲染（零加载闪屏），后台静默通过 `sinceId` 增量校准。
+  - `src/ui/sidebar.js`：引入渲染 HTML 脏比对防抖，彻底消除流式 `600 ms` 轮询重建侧栏 DOM 导致的悬停丢失与点击吞事件问题；分组折叠、唤醒角色与主题皮肤切换升级为 `0 ms` 乐观响应（失败自动回滚）。
+  - `src/ui/composer.js`：发送消息升级为 `0 ms` 乐观气泡即刻上屏与输入框瞬时清空（支持飞行期间无缝续敲下一句，发送失败自动无损回滚草稿、引用与附件）；修复连续语音听写 `resultIndex` 重复累加拼接 Bug。
+- **大厂级视觉微交互、快捷键与窄栏布局修复**：
+  - `src/styles.css`：修复超短用户气泡下 `.gb-hover-bar` 挤压成竖条重叠的布局缺陷，补齐 `max-content` 宽度约束与 `::after` 隐形悬停过渡桥；为 `.gb-modal-head` 补齐 `360px` 窄侧栏自动换行；打磨按钮 `:active` 微缩物理回弹、输入框聚焦柔光环及抽屉/浮层/Toast 弹簧入场动效（完整适配 `prefers-reduced-motion`）。
+  - `src/modals.js` & `src/ui/shell.js`：修复 `Cmd/Ctrl+K` 命令面板中 `arena` 群聊模式标签，升级多词模糊检索并新增一键换肤、隐私遮罩、新建角色与 AI 复盘直达指令；新增 `Cmd/Ctrl+1~4` 主视图秒切、`Cmd/Ctrl+B` 侧栏收折与 `Cmd/Ctrl+/` 聚焦输入框快捷键。
+
+---
+
 ## [6.3.0] - 2026-12-08
 
 ### 团队分享与高可玩性协作套件（Playability & Team Sharing Suite）
