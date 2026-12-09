@@ -260,7 +260,7 @@ export function buildRadarSvgMarkup(radar = {}, { size = 230, accent = "#E87D3E"
     return `<text x="${lx}" y="${ly + dy}" text-anchor="${anchor}" font-size="10.5" font-weight="600" fill="${labelColor}" font-family="system-ui,-apple-system,sans-serif">${a.label} <tspan fill="${valColor}" font-weight="800">${values[i]}</tspan></text>`;
   });
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="AI 协作五维能力雷达图">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-56 -12 ${size + 112} ${size + 24}" width="${size + 76}" height="${size}" style="overflow:visible;max-width:100%;" role="img" aria-label="AI 协作五维能力雷达图">
     ${rings.join("")}
     ${spokes.join("")}
     <polygon points="${dataPoly}" fill="${accent}" fill-opacity="0.24" stroke="${accent}" stroke-width="2.2" />
