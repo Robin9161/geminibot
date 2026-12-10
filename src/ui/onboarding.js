@@ -84,18 +84,18 @@ export function renderOnboardingModal(state) {
         </div>
         <div class="gb-onb-check-list">
           <div class="gb-onb-check-row ${cliOk ? "ok" : "warn"}">
-            <div>
+            <div style="min-width:0;flex:1;">
               <div style="font-weight:700;font-size:13px;">Antigravity CLI 可用性</div>
-              <div style="font-size:12px;color:var(--fg-2);margin-top:2px;">${escapeHtml(cliDetail)}</div>
+              <div style="font-size:12px;color:var(--fg-2);margin-top:2px;overflow-wrap:anywhere;word-break:break-word;">${escapeHtml(cliDetail)}</div>
             </div>
-            <span class="gb-badge-sm" style="color:${cliOk ? "#10B981" : "#F59E0B"};">${cliOk ? "✓ 已就绪" : "⚠ 待检查"}</span>
+            <span class="gb-badge-sm" style="color:${cliOk ? "#10B981" : "#F59E0B"};flex-shrink:0;">${cliOk ? "✓ 已就绪" : "⚠ 待检查"}</span>
           </div>
           <div class="gb-onb-check-row ${quotaWarn ? "warn" : "ok"}">
-            <div>
+            <div style="min-width:0;flex:1;">
               <div style="font-weight:700;font-size:13px;">授权与配额状态</div>
-              <div style="font-size:12px;color:var(--fg-2);margin-top:2px;">${escapeHtml(quotaDetail)}</div>
+              <div style="font-size:12px;color:var(--fg-2);margin-top:2px;overflow-wrap:anywhere;word-break:break-word;">${escapeHtml(quotaDetail)}</div>
             </div>
-            <span class="gb-badge-sm" style="color:${quotaWarn ? "#F59E0B" : "#10B981"};">${quotaWarn ? "⚠ 需留意" : "✓ 正常"}</span>
+            <span class="gb-badge-sm" style="color:${quotaWarn ? "#F59E0B" : "#10B981"};flex-shrink:0;">${quotaWarn ? "⚠ 需留意" : "✓ 正常"}</span>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">

@@ -42,6 +42,244 @@ const STATUS_BADGES = {
 };
 
 const SECTION_LABEL_MAP = Object.fromEntries(ALL_SECTIONS_META.map(([k, _ic, l]) => [k, l]));
+const SECTION_ICON_MAP = Object.fromEntries(ALL_SECTIONS_META.map(([k, ic]) => [k, ic]));
+
+const DEFAULT_TENDENCY_AXES = [
+  {
+    id: "granularity",
+    title: "表达颗粒度",
+    leftLabel: "🗡️ 直奔结论",
+    rightLabel: "语境铺垫 🌊",
+    color: "#F97316",
+  },
+  {
+    id: "reasoning",
+    title: "说服逻辑",
+    leftLabel: "🔬 第一性逻辑",
+    rightLabel: "直觉与审美 ✨",
+    color: "#8B5CF6",
+  },
+  {
+    id: "workflow",
+    title: "推进节奏",
+    leftLabel: "⚡ 小样快跑",
+    rightLabel: "推演先行 📐",
+    color: "#10B981",
+  },
+  {
+    id: "stance",
+    title: "协作姿态",
+    leftLabel: "🔥 犀利挑刺",
+    rightLabel: "顺向搭梯 🤝",
+    color: "#0EA5E9",
+  },
+];
+
+function getEffectiveCockpit(state) {
+  if (state.atlasVisualCockpit && Array.isArray(state.atlasVisualCockpit.tendencyAxes)) {
+    return state.atlasVisualCockpit;
+  }
+  const userT = state.atlas?.tendencies && typeof state.atlas.tendencies === "object" ? state.atlas.tendencies : {};
+  const axes = DEFAULT_TENDENCY_AXES.map((ax) => {
+    const hasU = Object.hasOwn(userT, ax.id) && Number.isFinite(Number(userT[ax.id]));
+    const val = hasU ? Math.max(-95, Math.min(95, Math.round(Number(userT[ax.id])))) : 0;
+    return {
+      ...ax,
+      effectiveVal: val,
+      observedVal: val,
+      userVal: hasU ? val : null,
+      isUserCalibrated: hasU,
+      hasDriftAnchor: false,
+      sampleCount: 0,
+      evidenceReason: "左右拖动滑块可实时校准所有 AI 搭子与你的配合语气",
+    };
+  });
+  return {
+    archetype: {
+      badge: "🧭 协作脾气基线",
+      title: state.atlas?.headline ? "个人真实协作画像" : "均衡开放型协作者",
+      subtitle: "左右拖动滑块即可定下全局沟通默契，点击右侧星团查看近 30 天真实心力落点",
+    },
+    tendencyAxes: axes,
+    hasUserTendencies: Object.keys(userT).some((k) => k !== "updatedAt"),
+    focusNebula: { totalSamples: 0, stars: [], dormantStars: [] },
+    shareManualText: "",
+  };
+}
+
+function renderAtlasCockpit(state) {
+  const cockpit = getEffectiveCockpit(state);
+  const arch = cockpit.archetype || {};
+  const axes = cockpit.tendencyAxes || DEFAULT_TENDENCY_AXES;
+  const activeTab = state.atlasCockpitTab === "nebula" ? "nebula" : "sliders";
+  const deskMode = Boolean(state.atlasDeskCardMode || state.privacyMode);
+
+  const rawStars = Array.isArray(cockpit.focusNebula?.stars) ? cockpit.focusNebula.stars : [];
+  const rawDormant = Array.isArray(cockpit.focusNebula?.dormantStars) ? cockpit.focusNebula.dormantStars : [];
+  const visibleStars = deskMode ? rawStars.filter((s) => !s.isPersonal) : rawStars;
+  const visibleDormant = deskMode ? [] : rawDormant;
+  const selStarId = state.atlasSelectedStarId || visibleStars[0]?.id || visibleDormant[0]?.id || "";
+  const selStar = [...visibleStars, ...visibleDormant].find((s) => s.id === selStarId) || visibleStars[0] || visibleDormant[0] || null;
+
+  return `
+    <div id="atlas-visual-cockpit" class="gb-atlas-cockpit">
+      <div class="gb-atlas-cockpit-tabs" role="tablist" aria-label="切换画像图形视图">
+        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "sliders" ? "active" : ""}" data-cockpit-tab="sliders">🎚️ 4 轴协作脾气</button>
+        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "nebula" ? "active" : ""}" data-cockpit-tab="nebula">🌌 30天心力星团</button>
+      </div>
+
+      <div class="gb-atlas-cockpit-grid">
+        <!-- 左擎：4 轴协作脾气拔河尺 -->
+        <div id="atlas-engine-sliders" class="gb-card gb-atlas-engine ${activeTab !== "sliders" ? "is-narrow-hidden" : ""}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                <span class="gb-badge-sm" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));font-weight:700;">${escapeHtml(arch.badge || "🧭 协作光谱")}</span>
+                <span style="font-size:14.5px;font-weight:800;color:var(--fg-0);">${escapeHtml(arch.title || "协作与沟通光谱")}</span>
+              </div>
+              <div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;line-height:1.45;">${escapeHtml(arch.subtitle || "")}</div>
+            </div>
+            ${
+              cockpit.hasUserTendencies
+                ? `<button type="button" id="atlas-reset-tendencies" class="gb-mini-btn" title="清除手动微调，恢复为近期真实对话实测值">恢复实测</button>`
+                : `<span class="gb-badge-sm" style="color:var(--fg-3);">可拖拽调教 AI</span>`
+            }
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${axes
+              .map((ax) => {
+                const val = Number(ax.effectiveVal || 0);
+                const pct = Math.max(2.5, Math.min(97.5, (val + 100) / 2));
+                const barLeft = Math.min(50, pct);
+                const barWidth = Math.abs(pct - 50);
+                const leanLeft = val < -8;
+                const leanRight = val > 8;
+                const obsPct = Math.max(3, Math.min(97, (Number(ax.observedVal || 0) + 100) / 2));
+                return `<div class="gb-tendency-row" data-tendency-row="${escapeHtml(ax.id)}">
+                  <div class="gb-tendency-poles">
+                    <span class="${leanLeft ? "is-lean" : ""}" data-pole-left="${escapeHtml(ax.id)}">${escapeHtml(ax.leftLabel)}</span>
+                    <span class="${leanRight ? "is-lean" : ""}" data-pole-right="${escapeHtml(ax.id)}">${escapeHtml(ax.rightLabel)}</span>
+                  </div>
+                  <div class="gb-tendency-track-wrap">
+                    <div class="gb-tendency-track">
+                      <div class="gb-tendency-fill" data-tendency-fill="${escapeHtml(ax.id)}" style="left:${barLeft.toFixed(1)}%;width:${barWidth.toFixed(1)}%;background:${escapeHtml(ax.color)};"></div>
+                    </div>
+                    <span class="gb-tendency-mid"></span>
+                    ${
+                      ax.hasDriftAnchor
+                        ? `<button type="button" class="gb-tendency-drift" data-tendency-snap="${escapeHtml(ax.id)}" data-obs-val="${ax.observedVal}" style="left:${obsPct.toFixed(1)}%;border-color:${escapeHtml(ax.color)};" title="${escapeHtml(ax.evidenceReason)}（点击一键吸附至实测位置）" aria-label="吸附至${escapeHtml(ax.title)}实测位置"></button>`
+                        : ""
+                    }
+                    <span class="gb-tendency-handle" data-tendency-handle="${escapeHtml(ax.id)}" style="left:${pct.toFixed(1)}%;background:${escapeHtml(ax.color)};"></span>
+                    <input type="range" min="-95" max="95" value="${val}" class="gb-tendency-range" data-tendency-axis="${escapeHtml(ax.id)}" data-axis-reason="${escapeHtml(ax.evidenceReason || "")}" aria-label="${escapeHtml(ax.title)}倾向调节" />
+                  </div>
+                </div>`;
+              })
+              .join("")}
+          </div>
+
+          <div id="atlas-tendency-hint" style="font-size:11.2px;color:var(--fg-3);padding-top:6px;border-top:1px dashed var(--bd);line-height:1.45;">
+            ${
+              axes.some((a) => a.hasDriftAnchor)
+                ? "💡 虚线圆环代表近 30 天真实习惯与你设定值存在明显温差，点击虚线圈可一键同步校准"
+                : "🎚️ 左右拖动滑块即可实时改写所有 AI 伙伴的全局沟通默契（中轴为不偏不倚）"
+            }
+          </div>
+        </div>
+
+        <!-- 右擎：近 30 天心力引力星团 -->
+        <div id="atlas-engine-nebula" class="gb-card gb-atlas-engine ${activeTab !== "nebula" ? "is-narrow-hidden" : ""}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">🌌 近 30 天心力引力星团</div>
+              <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">球越大越亮 = 真实投入越多${visibleDormant.length ? " · 虚线环 = 待点亮目标" : ""}</div>
+            </div>
+            <span class="gb-badge-sm" style="color:var(--fg-2);">${deskMode ? "🛡️ 已隐去私密域" : "14天指数衰减"}</span>
+          </div>
+
+          ${
+            visibleStars.length || visibleDormant.length
+              ? `<svg viewBox="0 0 380 206" style="width:100%;height:auto;max-height:206px;display:block;user-select:none;" aria-label="近30天心力引力星团图">
+                  <ellipse cx="176" cy="105" rx="92" ry="62" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7" />
+                  <ellipse cx="186" cy="105" rx="158" ry="88" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="2 4" opacity="0.45" />
+                  ${
+                    visibleStars.length >= 2
+                      ? visibleStars
+                          .slice(1)
+                          .map(
+                            (s) => `<line x1="${visibleStars[0].cx}" y1="${visibleStars[0].cy}" x2="${s.cx}" y2="${s.cy}" stroke="${escapeHtml(s.color)}" stroke-width="1.2" opacity="0.22" />`
+                          )
+                          .join("")
+                      : ""
+                  }
+                  ${visibleStars
+                    .map((s) => {
+                      const isSel = selStar?.id === s.id;
+                      return `<g data-nebula-star="${escapeHtml(s.id)}" data-star-detail="${escapeHtml(s.detail)}" style="cursor:pointer;">
+                        <circle cx="${s.cx}" cy="${s.cy}" r="${s.r + (isSel ? 8 : 4)}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.24" : "0.13"}" />
+                        <circle cx="${s.cx}" cy="${s.cy}" r="${s.r}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.88" : "0.74"}" stroke="${isSel ? "var(--fg-0)" : "none"}" stroke-width="1.6" />
+                        <text x="${s.cx}" y="${s.cy + 3}" text-anchor="middle" fill="#FFFFFF" font-size="${s.r >= 26 ? "11.5" : "10"}" font-weight="700">${s.sharePct}%</text>
+                        <text x="${s.cx}" y="${s.cy + s.r + 13}" text-anchor="middle" fill="var(--fg-0)" font-size="11" font-weight="${isSel ? "700" : "600"}">${escapeHtml(s.label)}</text>
+                      </g>`;
+                    })
+                    .join("")}
+                  ${visibleDormant
+                    .map((d) => {
+                      const isSel = selStar?.id === d.id;
+                      return `<g data-nebula-star="${escapeHtml(d.id)}" data-star-detail="${escapeHtml(d.detail)}" style="cursor:pointer;">
+                        <circle cx="${d.cx}" cy="${d.cy}" r="${d.r}" fill="var(--bg-2)" stroke="var(--fg-3)" stroke-width="1.6" stroke-dasharray="4 3" opacity="${isSel ? "1" : "0.8"}" />
+                        <text x="${d.cx}" y="${d.cy + 3.5}" text-anchor="middle" fill="var(--fg-2)" font-size="9.5">待点亮</text>
+                        <text x="${d.cx}" y="${d.cy + d.r + 13}" text-anchor="middle" fill="var(--fg-2)" font-size="10.5">${escapeHtml(d.label)}</text>
+                      </g>`;
+                    })
+                    .join("")}
+                </svg>`
+              : `<div style="height:170px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;border:1px dashed var(--bd);border-radius:12px;padding:12px;">
+                  <div style="font-size:12.5px;font-weight:700;color:var(--fg-1);">${deskMode ? "公开领域暂无足够近期记录" : "心力星团待点亮"}</div>
+                  <div style="font-size:11.5px;color:var(--fg-3);max-width:260px;line-height:1.5;">${deskMode ? "日常私密随笔已在工位名片态中自动隐藏" : "随日常对话、日记与看板积累，这里会自动凝聚出你真实投入心血的主题星球"}</div>
+                </div>`
+          }
+
+          <div id="atlas-nebula-hint" style="font-size:11.2px;color:var(--fg-2);padding-top:6px;border-top:1px dashed var(--bd);line-height:1.45;">
+            ${selStar ? `📌 ${escapeHtml(selStar.detail)}` : "👆 点击任意主题星球可查看近 30 天真实留痕来源"}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function isStaleOver60Days(updatedAt) {
+  if (!updatedAt || !/^\d{4}-\d{2}-\d{2}/.test(String(updatedAt))) return false;
+  const ms = Date.parse(`${String(updatedAt).slice(0, 10)}T12:00:00Z`);
+  if (!Number.isFinite(ms)) return false;
+  return (Date.now() - ms) / 86_400_000 > 60;
+}
+
+function renderCapsuleUnit(secKey, it, state, revOpenMap) {
+  const isPattern = secKey === "patterns";
+  const patternCount = isPattern && Number.isFinite(Number(it.count)) ? Number(it.count) : 0;
+  const verifiedEvCount = (it.evidence || []).filter((e) => e?.verified === true).length;
+  const isExpanded =
+    state.atlasExpandedId === it.id ||
+    state.atlasEditId === it.id ||
+    Boolean(revOpenMap[it.id]);
+  const secIcon = SECTION_ICON_MAP[secKey] || "user";
+  const dots = verifiedEvCount > 0 ? "●".repeat(Math.min(3, verifiedEvCount)) : "";
+
+  return `<div class="gb-capsule-unit ${isExpanded ? "is-open" : ""} ${it.privateOnly ? "gb-privacy-blur" : ""}">
+    <button type="button" class="gb-atlas-capsule ${isPattern ? "is-pattern" : ""} ${isExpanded ? "active" : ""}" data-cap-tog="${escapeHtml(it.id)}" title="点击展开详情、原文证据与校准操作">
+      <span style="color:${isPattern ? "#F59E0B" : "var(--accent)"};display:inline-flex;">${icon(secIcon, 12)}</span>
+      <span class="gb-capsule-title">${escapeHtml(it.title)}</span>
+      ${patternCount > 0 ? `<span class="gb-badge-sm" style="color:#F59E0B;border-color:rgba(245,158,11,0.4);padding:1px 6px;font-size:10.5px;">出现 ${patternCount} 次</span>` : ""}
+      ${!isPattern && dots ? `<span class="gb-capsule-dots" title="${verifiedEvCount} 条已核实原文">${dots}</span>` : ""}
+      ${it.privateOnly ? `<span style="color:var(--fg-3);display:inline-flex;" title="仅个人角色可见">${icon("lock", 11)}</span>` : ""}
+      ${it.status === "archived_past" ? `<span class="gb-badge-sm" style="font-size:10px;padding:0 5px;">以前</span>` : ""}
+    </button>
+    ${isExpanded ? `<div class="gb-capsule-drawer">${renderAtlasItemCard(secKey, it, state, revOpenMap)}</div>` : ""}
+  </div>`;
+}
 
 function renderAtlasItemCard(secKey, it, state, revOpenMap) {
   const [stIco, stLbl, stCol] = STATUS_BADGES[it.status] || STATUS_BADGES.active;
@@ -175,6 +413,23 @@ function renderCalibrationAndWvaPanel(state) {
   });
   const wva = ov?.wordsVsActions || null;
   const buckets = Array.isArray(cal.buckets) ? cal.buckets : [];
+  const isCalExpanded = Boolean(
+    state.atlasCalOpen ||
+      state.decisionsError ||
+      state.atlasReviewOpenId ||
+      cal.totalCount > 0 ||
+      allRecords.length > 0
+  );
+
+  if (!isCalExpanded) {
+    return `<div id="atlas-calibration-panel" class="gb-card" style="padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+        <span class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>承诺履约与判断力校准</span></span>
+        <span style="font-size:12px;color:var(--fg-3);">当前暂无到期复盘样本（积累决策/承诺复盘后自动点亮 Brier 校准曲线与言行台账）</span>
+      </div>
+      <button type="button" id="atlas-tog-cal" class="gb-mini-btn">展开台账</button>
+    </div>`;
+  }
 
   return `<div id="atlas-calibration-panel" class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
@@ -444,6 +699,7 @@ export async function loadAtlasData({ app, state, renderMain }) {
     state.atlas = res.data?.atlas || null;
     state.atlasSnapshots = Array.isArray(res.data?.snapshots) ? res.data.snapshots : [];
     state.atlasEvolution = Array.isArray(res.data?.evolution) ? res.data.evolution : [];
+    if (res.data?.visualCockpit) state.atlasVisualCockpit = res.data.visualCockpit;
     state.atlasError = "";
     if (res.data?.decisionsOverview) {
       state.decisionsOverview = res.data.decisionsOverview;
@@ -503,6 +759,12 @@ export function renderAtlasView(state) {
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="atlas-tog-desk-card" class="gb-btn ${state.atlasDeskCardMode ? "active" : ""}" style="${state.atlasDeskCardMode ? "border-color:var(--accent);color:var(--accent);" : ""}" title="工位演示或投屏时一键隐去私密星团与个人卡点">
+            ${icon(state.atlasDeskCardMode ? "shield" : "eye", 14)}<span>${state.atlasDeskCardMode ? "退出名片态" : "🪪 工位名片态"}</span>
+          </button>
+          <button type="button" id="atlas-copy-desk-card" class="gb-btn" title="复制100%脱敏的《个人协作说明书》发给同事">
+            ${icon("copy", 14)}<span>复制说明书</span>
+          </button>
           <button type="button" id="atlas-tog-trash" class="gb-btn">${icon("clock", 14)}<span>${showTrash ? "收起回收站" : `回收站 (${deletedItems.length})`}</span></button>
           <button type="button" id="atlas-tog-past" class="gb-btn">${icon(showPast ? "eyeOff" : "clock", 14)}<span>${showPast ? "隐藏以前的记录" : "查看以前"}</span></button>
           <button type="button" id="atlas-add-open" class="gb-btn">${icon("plus", 14)}<span>手动添一条</span></button>
@@ -527,20 +789,24 @@ export function renderAtlasView(state) {
           : ""
       }
 
+      ${renderAtlasCockpit(state)}
+
       ${
         isEmptyAtlas
           ? `<div class="gb-card gb-privacy-blur" style="background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 40%,var(--bd));display:flex;flex-direction:column;gap:10px;">
               <div style="font-size:12px;font-weight:700;color:var(--accent);">尚未建立个人画像（真实空态 · 零预置模板）</div>
-              <div style="font-size:13.5px;line-height:1.65;color:var(--fg-1);">为了确保认知真实性，系统不会预先编造任何性格标签或假引文。你可以先写几篇日记、和反思师聊几句后点击「更新画像」，或者直接手动添一条真实记录。</div>
+              <div style="font-size:13.5px;line-height:1.65;color:var(--fg-1);">为了确保认知真实性，系统不会预先编造任何性格标签或假引文。你可以先拨动上方滑块定下配合脾气，或写几篇日记后点击「更新画像」，也可直接手动添一条真实记录。</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button type="button" id="atlas-empty-add" class="gb-btn">${icon("plus", 14)}<span>手动添第一条</span></button>
                 <button type="button" id="atlas-empty-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>${icon("sparkles", 14)}<span>从近期记录整理</span></button>
               </div>
             </div>`
-          : `<div class="gb-card gb-privacy-blur" style="background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 40%,var(--bd));">
-              <div style="font-size:11px;font-weight:700;color:var(--accent);margin-bottom:4px;">当前概览 · 上次更新 ${escapeHtml(atlas.updatedAt || "近期")}</div>
-              <div style="font-size:14.5px;font-weight:600;line-height:1.65;">${escapeHtml(atlas.headline || "已启用个人真实画像（点击「更新画像」可基于近期记录更新概览）")}</div>
+          : atlas.headline
+          ? `<div class="gb-card gb-privacy-blur" style="padding:11px 15px;background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 36%,var(--bd));display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div style="font-size:13.2px;font-weight:600;line-height:1.55;flex:1;min-width:200px;">🪞 ${escapeHtml(atlas.headline)}</div>
+              <span style="font-size:11px;color:var(--fg-3);flex-shrink:0;">更新于 ${escapeHtml(atlas.updatedAt || "近期")}</span>
             </div>`
+          : ""
       }
 
       ${
@@ -618,41 +884,96 @@ export function renderAtlasView(state) {
           : ""
       }
 
-      <div class="gb-atlas-grid">
-        ${SECTION_META.map(([secKey, secIcon, secTitle, secSub]) => {
-          const allItems = atlas.sections?.[secKey] || [];
-          const items = showPast ? allItems : allItems.filter((x) => x.status !== "archived_past");
-          return `<div class="gb-card" style="display:flex;flex-direction:column;gap:10px;">
-            <div>
-              <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon(secIcon, 15)}<span>${secTitle}</span></div>
-              <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">${secSub}</div>
-            </div>
-            ${
-              items.length
-                ? items.map((it) => renderAtlasItemCard(secKey, it, state, revOpenMap)).join("")
-                : `<div style="padding:16px;text-align:center;color:var(--fg-3);font-size:12px;">暂无条目</div>`
-            }
-          </div>`;
-        }).join("")}
-      </div>
-
       ${(() => {
-        const [patKey, patIcon, patTitle, patSub] = PATTERNS_META;
+        const deskMode = Boolean(state.atlasDeskCardMode);
+        const secFilter = state.atlasSecFilter || "all";
+        const flatBeliefs = [];
+        for (const [secKey] of SECTION_META) {
+          if (secFilter !== "all" && secFilter !== secKey) continue;
+          const allItems = atlas.sections?.[secKey] || [];
+          for (const it of allItems) {
+            if (!it) continue;
+            if (!showPast && it.status === "archived_past") continue;
+            if (deskMode && it.privateOnly) continue;
+            flatBeliefs.push({ secKey, it });
+          }
+        }
+
+        const activeTop = [];
+        const staleOverflow = [];
+        flatBeliefs.forEach((entry, idx) => {
+          const mustShow =
+            idx < 12 ||
+            state.atlasShowStale ||
+            showPast ||
+            state.atlasExpandedId === entry.it.id ||
+            state.atlasEditId === entry.it.id ||
+            Boolean(revOpenMap[entry.it.id]) ||
+            !isStaleOver60Days(entry.it.updatedAt);
+          if (mustShow) activeTop.push(entry);
+          else staleOverflow.push(entry);
+        });
+
+        const [patKey, patIcon, patTitle] = PATTERNS_META;
         const allPat = atlas.sections?.[patKey] || [];
         const patItems = showPast ? allPat : allPat.filter((x) => x.status !== "archived_past");
-        return `<div id="atlas-patterns-card" class="gb-card" style="display:flex;flex-direction:column;gap:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <div>
-              <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon(patIcon, 15)}<span>${patTitle}</span></div>
-              <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">${patSub}</div>
+
+        return `<div class="gb-atlas-capsule-wall">
+          <div class="gb-card" style="display:flex;flex-direction:column;gap:11px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("compass", 15)}<span>核心信条与偏好胶囊（${flatBeliefs.length}）</span></div>
+                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">一行一词条高密度总览 · 点击任意胶囊展开原文实证与校准</div>
+              </div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                ${[["all", "全部"], ...SECTION_META.map(([k, _i, l]) => [k, l])]
+                  .map(
+                    ([k, lbl]) => `<button type="button" class="gb-mini-btn ${secFilter === k ? "active" : ""}" data-atlas-sec-filt="${k}" style="padding:2px 8px;font-size:11px;${secFilter === k ? "border-color:var(--accent);color:var(--accent);" : ""}">${lbl}</button>`
+                  )
+                  .join("")}
+              </div>
             </div>
-            <button type="button" id="atlas-patterns-scan" class="gb-mini-btn" ${state.atlasPatternsLoading ? "disabled" : ""}>${icon("search", 12)}<span>${state.atlasPatternsLoading ? "检测中…" : "扫描本月"}</span></button>
+
+            ${
+              activeTop.length
+                ? `<div class="gb-capsule-list">
+                    ${activeTop.map(({ secKey, it }) => renderCapsuleUnit(secKey, it, state, revOpenMap)).join("")}
+                  </div>`
+                : `<div style="padding:16px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">当前分类下暂无词条，可点击右上角「手动添一条」或「更新画像」提取</div>`
+            }
+
+            ${
+              staleOverflow.length
+                ? `<div style="padding-top:6px;border-top:1px dashed var(--bd);display:flex;justify-content:space-between;align-items:center;">
+                    <span style="font-size:11.2px;color:var(--fg-3);">📦 另有 ${staleOverflow.length} 条超过 60 天未新触发的历史沉淀词条已折叠</span>
+                    <button type="button" id="atlas-tog-stale" class="gb-mini-btn">展开历史沉淀</button>
+                  </div>`
+                : state.atlasShowStale
+                ? `<div style="padding-top:6px;border-top:1px dashed var(--bd);display:flex;justify-content:flex-end;">
+                    <button type="button" id="atlas-tog-stale" class="gb-mini-btn">收起超 60 天旧词条</button>
+                  </div>`
+                : ""
+            }
           </div>
-          ${
-            patItems.length
-              ? patItems.map((it) => renderAtlasItemCard(patKey, it, state, revOpenMap)).join("")
-              : `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">暂无已确认的重复卡点模式。点击「检测本月重复卡点」可扫描真实日记、个人反思与复盘记录中跨记录出现 ≥ 3 次的卡点，并在上方待确认区逐条核对。</div>`
-          }
+
+          <div id="atlas-patterns-card" class="gb-card" style="display:flex;flex-direction:column;gap:11px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon(patIcon, 15)}<span>${patTitle}</span></div>
+                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">跨记录重复 ≥ 3 次的惯性阻力 · 点击胶囊查看实证</div>
+              </div>
+              ${!deskMode ? `<button type="button" id="atlas-patterns-scan" class="gb-mini-btn" ${state.atlasPatternsLoading ? "disabled" : ""}>${icon("search", 12)}<span>${state.atlasPatternsLoading ? "检测中…" : "扫描本月"}</span></button>` : ""}
+            </div>
+            ${
+              deskMode
+                ? `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">🛡️ 工位名片态已自动隐去个人卡点与脆弱性复盘细节</div>`
+                : patItems.length
+                ? `<div class="gb-capsule-list">
+                    ${patItems.map((it) => renderCapsuleUnit(patKey, it, state, revOpenMap)).join("")}
+                  </div>`
+                : `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">暂无已确认的重复卡点模式。点击「扫描本月」可从真实日记与复盘中检出出现 ≥ 3 次的阻力点。</div>`
+            }
+          </div>
         </div>`;
       })()}
 
@@ -735,6 +1056,7 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     if (sc.atlas) state.atlas = sc.atlas;
     if (Array.isArray(sc.snapshots)) state.atlasSnapshots = sc.snapshots;
     if (Array.isArray(sc.evolution)) state.atlasEvolution = sc.evolution;
+    if (sc.visualCockpit) state.atlasVisualCockpit = sc.visualCockpit;
     state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
     if (onSuccess) onSuccess(sc);
     renderMain();
@@ -749,6 +1071,7 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
       const res = await callTool(app, "app_persona", { action: "propose" }, { silent: true });
       const sc = res.data || {};
       if (sc.atlas) state.atlas = sc.atlas;
+      if (sc.visualCockpit) state.atlasVisualCockpit = sc.visualCockpit;
       if (!res.ok || sc.degraded) {
         state.atlasError = res.error || sc.message || sc.error || "画像整理失败，未生成猜测条目";
         showToast("⚠️ " + state.atlasError);
@@ -771,6 +1094,105 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     state.atlasError = "";
     renderMain();
     void loadAtlasData({ app, state, renderMain });
+  });
+  host.querySelector("#atlas-tog-desk-card")?.addEventListener("click", () => {
+    state.atlasDeskCardMode = !state.atlasDeskCardMode;
+    renderMain();
+    showToast(state.atlasDeskCardMode ? "🪪 已切换至工位名片态（私密星团与个人卡点已隐去）" : "👁️ 已恢复完整画像自省视图");
+  });
+  host.querySelector("#atlas-copy-desk-card")?.addEventListener("click", async () => {
+    const cockpit = getEffectiveCockpit(state);
+    const manual = cockpit.shareManualText || `🪪【个人协作说明书】\n${cockpit.archetype?.badge || ""} · ${cockpit.archetype?.title || ""}`;
+    try {
+      await navigator.clipboard?.writeText(manual);
+      showToast("📋 已复制脱敏《个人协作说明书》，可直接发给同事！");
+    } catch {
+      showToast("⚠️ 剪贴板受限，请开启工位名片态直接截图分享");
+    }
+  });
+  host.querySelectorAll("[data-cockpit-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      state.atlasCockpitTab = btn.dataset.cockpitTab === "nebula" ? "nebula" : "sliders";
+      renderMain();
+    })
+  );
+  host.querySelectorAll("[data-tendency-axis]").forEach((inp) => {
+    const axisId = inp.dataset.tendencyAxis;
+    inp.addEventListener("input", () => {
+      const val = Number(inp.value || 0);
+      const pct = Math.max(2.5, Math.min(97.5, (val + 100) / 2));
+      const fillEl = host.querySelector(`[data-tendency-fill="${axisId}"]`);
+      const handleEl = host.querySelector(`[data-tendency-handle="${axisId}"]`);
+      const leftPole = host.querySelector(`[data-pole-left="${axisId}"]`);
+      const rightPole = host.querySelector(`[data-pole-right="${axisId}"]`);
+      const hintEl = host.querySelector("#atlas-tendency-hint");
+      if (fillEl) {
+        fillEl.style.left = `${Math.min(50, pct).toFixed(1)}%`;
+        fillEl.style.width = `${Math.abs(pct - 50).toFixed(1)}%`;
+      }
+      if (handleEl) handleEl.style.left = `${pct.toFixed(1)}%`;
+      if (leftPole) leftPole.classList.toggle("is-lean", val < -8);
+      if (rightPole) rightPole.classList.toggle("is-lean", val > 8);
+      if (hintEl && inp.dataset.axisReason) {
+        hintEl.textContent = `🎚️ 正在调节 · ${inp.dataset.axisReason}`;
+      }
+    });
+    inp.addEventListener("change", async () => {
+      const val = Number(inp.value || 0);
+      await callAtlasAction(
+        { action: "set_tendencies", tendencies: { [axisId]: val } },
+        { onSuccess: () => showToast("🎚️ 已校准协作脾气，所有 AI 伙伴下次回复即刻按此配合") }
+      );
+    });
+  });
+  host.querySelectorAll("[data-tendency-snap]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const axisId = btn.dataset.tendencySnap;
+      const obsVal = Number(btn.dataset.obsVal || 0);
+      await callAtlasAction(
+        { action: "set_tendencies", tendencies: { [axisId]: obsVal } },
+        { onSuccess: () => showToast("✨ 已将滑块吸附同步至近期真实行为位置") }
+      );
+    })
+  );
+  host.querySelector("#atlas-reset-tendencies")?.addEventListener("click", async () => {
+    await callAtlasAction(
+      { action: "reset_tendencies" },
+      { onSuccess: () => showToast("♻️ 已恢复为本地对话自动实测倾向") }
+    );
+  });
+  host.querySelectorAll("[data-nebula-star]").forEach((g) =>
+    g.addEventListener("click", () => {
+      state.atlasSelectedStarId = g.dataset.nebulaStar;
+      renderMain();
+    })
+  );
+  host.querySelectorAll("[data-cap-tog]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.capTog;
+      if (state.atlasExpandedId === id) {
+        state.atlasExpandedId = null;
+        if (state.atlasEditId === id) state.atlasEditId = null;
+        if (state.atlasRevOpenMap?.[id]) state.atlasRevOpenMap[id] = false;
+      } else {
+        state.atlasExpandedId = id;
+      }
+      renderMain();
+    })
+  );
+  host.querySelectorAll("[data-atlas-sec-filt]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      state.atlasSecFilter = btn.dataset.atlasSecFilt || "all";
+      renderMain();
+    })
+  );
+  host.querySelector("#atlas-tog-stale")?.addEventListener("click", () => {
+    state.atlasShowStale = !state.atlasShowStale;
+    renderMain();
+  });
+  host.querySelector("#atlas-tog-cal")?.addEventListener("click", () => {
+    state.atlasCalOpen = true;
+    renderMain();
   });
   host.querySelector("#atlas-tog-past")?.addEventListener("click", () => {
     state.atlasShowPast = !state.atlasShowPast;

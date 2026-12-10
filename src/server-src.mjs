@@ -73,6 +73,8 @@ import {
 } from "./nas-sync.mjs";
 import {
   applyAtlasProposal,
+  ATLAS_TENDENCY_AXES,
+  buildAtlasVisualCockpit,
   calibrateAtlasItem,
   compareMonthsInsights,
   computeAtlasEvolution,
@@ -87,6 +89,7 @@ import {
   saveAtlasSnapshot,
   saveOnboardingInterviewToAtlas,
   savePersonaAtlas,
+  updateAtlasTendencies,
 } from "./persona-store.mjs";
 import {
   checkAndPushDecisionReminders,
@@ -2376,12 +2379,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         listAtlasSnapshots(),
         buildDecisionsOverviewPayload({ months: 2 }).catch(() => null),
       ]);
+      const visualCockpit = await buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null);
       return ok({
         ok: true,
         atlas,
         snapshots,
         evolution: computeAtlasEvolution(snapshots),
+        ...(visualCockpit ? { visualCockpit } : {}),
         ...(decOverview ? { decisionsOverview: decOverview } : {}),
+      });
+    }
+    if (action === "set_tendencies" || action === "reset_tendencies") {
+      const atlas = await updateAtlasTendencies(store, {
+        tendencies: args.tendencies || {},
+        reset: action === "reset_tendencies",
+      });
+      clusterRuntime.markDirtyRelPaths("state/persona-atlas.json");
+      const visualCockpit = await buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null);
+      return ok({
+        ok: true,
+        atlas,
+        tendencyAxes: ATLAS_TENDENCY_AXES,
+        ...(visualCockpit ? { visualCockpit } : {}),
       });
     }
     if (action === "snapshots") {
@@ -2396,7 +2415,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "propose") {
       const propRes = await generateAtlasProposal({ store, threads, isAuto: false, runAgyStream });
       await persistStore();
-      return ok(propRes);
+      const visualCockpit = propRes?.atlas
+        ? await buildAtlasVisualCockpit({ store, atlas: propRes.atlas, threads }).catch(() => null)
+        : null;
+      return ok({ ...propRes, ...(visualCockpit ? { visualCockpit } : {}) });
     }
     if (action === "onboarding_interview") {
       const ivRes = await saveOnboardingInterviewToAtlas(store, { answers: args.answers });
@@ -2415,12 +2437,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (action === "apply") {
       const atlas = await applyAtlasProposal(store, args);
-      const snapshots = await listAtlasSnapshots();
-      return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
+      const [snapshots, visualCockpit] = await Promise.all([
+        listAtlasSnapshots(),
+        buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null),
+      ]);
+      return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots), ...(visualCockpit ? { visualCockpit } : {}) });
     }
     const atlas = await calibrateAtlasItem(store, args);
-    const snapshots = await listAtlasSnapshots();
-    return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots) });
+    const [snapshots, visualCockpit] = await Promise.all([
+      listAtlasSnapshots(),
+      buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null),
+    ]);
+    return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots), ...(visualCockpit ? { visualCockpit } : {}) });
   }
 
   if (name === "app_canvas") {

@@ -246,6 +246,7 @@ export const TOOLS_MANIFEST = [
         yearMonth: { type: "string" },
         minCount: { type: "integer" },
         answers: { type: ["array", "object"] },
+        tendencies: { type: "object" },
       },
       required: ["action"],
     },

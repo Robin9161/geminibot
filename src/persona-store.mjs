@@ -535,7 +535,8 @@ export async function generateAtlasProposal({
 
   const prompt = `请你担任主人的「个人传记观察者」，阅读以下跨维度素材，在不重复已有条目的前提下，提炼 1~3 条最值得补充进「立体自我人物志」的新发现或认知演变建议。
 请严格返回合法 JSON（不要 markdown 代码块），格式：
-{"headline":"用一句话高度概括主人当前阶段立体画像","summary":"2句综合观察","changes":[{"id":"prop-1","section":"traits|values|taste|evolution","op":"add","title":"简明标题(16字内)","detail":"立体描述(60字内)","evidence":[{"date":"YYYY-MM-DD","source":"来源角色或日记","relPath":"引用素材提供的真实 relPath（如 diaries/entries/2026-12-05.md）","quote":"必须逐字摘录自该 relPath 原文件的连续原文片段（至少6字）"}]}]}
+{"headline":"用一句话高度概括主人当前阶段立体画像","summary":"2句综合观察","changes":[{"id":"prop-1","section":"traits|values|taste|evolution","op":"add","title":"简明标题(16字内)","detail":"立体描述(60字内)","evidence":[{"date":"YYYY-MM-DD","source":"来源角色或日记","relPath":"引用素材提供的真实 relPath（如 diaries/entries/2026-12-05.md）","quote":"必须逐字摘录自该 relPath 原文件的连续原文片段（至少6字）"}]}],"focusThemes":[{"label":"2~6字干净主题名","weight":5}],"tendencyHints":{"granularity":-40,"reasoning":-50,"workflow":-30,"stance":-40}}
+（注：focusThemes 列出近期真实投入最多的 3~5 个干净主题词及相对权重 1~10；tendencyHints 四轴范围均为 -95~95，负值偏左极[直奔结论/第一性逻辑/小样快跑/犀利挑刺]，正值偏右极[语境铺垫/直觉审美/推演先行/顺向搭梯]。）
 
 素材如下：
 ${digestCtx}
@@ -582,11 +583,31 @@ ${digestCtx}
             };
           })
         );
+        let piggybackSignals = null;
+        if (Array.isArray(parsed.focusThemes) || (parsed.tendencyHints && typeof parsed.tendencyHints === "object")) {
+          const cleanThemes = (Array.isArray(parsed.focusThemes) ? parsed.focusThemes : [])
+            .map((t) => ({
+              label: String(t?.label || "").trim().slice(0, 14),
+              weight: Math.max(1, Math.min(10, Math.round(Number(t?.weight) || 3))),
+            }))
+            .filter((t) => t.label.length >= 2)
+            .slice(0, 6);
+          const rawHints = parsed.tendencyHints && typeof parsed.tendencyHints === "object" ? parsed.tendencyHints : {};
+          const cleanHints = {};
+          for (const k of ["granularity", "reasoning", "workflow", "stance"]) {
+            const n = Number(rawHints[k]);
+            if (Number.isFinite(n)) cleanHints[k] = Math.max(-95, Math.min(95, Math.round(n)));
+          }
+          if (cleanThemes.length || Object.keys(cleanHints).length) {
+            piggybackSignals = { updatedAt: today, focusThemes: cleanThemes, tendencyHints: cleanHints };
+          }
+        }
         nextProposal = {
           generatedAt: today,
           headline: parsed.headline || atlas.headline,
           summary: parsed.summary || "",
           changes: verifiedChanges,
+          ...(piggybackSignals ? { piggybackSignals } : {}),
         };
     }
   } catch (err) {
@@ -614,7 +635,11 @@ ${digestCtx}
   const atlasPath = getPersonaAtlasPath(workspaceDir);
   const savedAtlas = await withFileLock(atlasPath, async () => {
     const latest = await loadPersonaAtlasUnlocked(atlasPath, store);
-    latest.pendingProposal = nextProposal;
+    if (nextProposal.piggybackSignals) {
+      latest.piggybackSignals = nextProposal.piggybackSignals;
+    }
+    const { piggybackSignals: _pb, ...cleanProposal } = nextProposal;
+    latest.pendingProposal = cleanProposal;
     await atomicWriteJson(atlasPath, latest);
     return latest;
   });
@@ -696,8 +721,47 @@ export async function applyAtlasProposal(store, { acceptIds = [], rejectIds = []
   return updatedAtlas;
 }
 
+export const ATLAS_TENDENCY_AXES = [
+  {
+    id: "granularity",
+    title: "表达颗粒度",
+    leftLabel: "🗡️ 直奔结论",
+    rightLabel: "语境铺垫 🌊",
+    color: "#F97316",
+    promptLeft: "表达务必结论先行、一针见血，砍掉寒暄铺垫与空洞黑话",
+    promptRight: "表达注意交代背景脉络与推理层次，语气温和循序渐进",
+  },
+  {
+    id: "reasoning",
+    title: "说服逻辑",
+    leftLabel: "🔬 第一性逻辑",
+    rightLabel: "直觉与审美 ✨",
+    color: "#8B5CF6",
+    promptLeft: "说服与分析坚持第一性原理拆解，依托客观证据与数据，绝不盲目附和",
+    promptRight: "分析兼顾直觉美感、具体案例画面感与体感共鸣，避免生硬说教",
+  },
+  {
+    id: "workflow",
+    title: "推进节奏",
+    leftLabel: "⚡ 小样快跑",
+    rightLabel: "推演先行 📐",
+    color: "#10B981",
+    promptLeft: "推进方案优先给最小可感知小样或图文原型快速对焦，避免先写冗长抽象文档",
+    promptRight: "动手前先把全局边界、风险分支与步骤规格推演严密",
+  },
+  {
+    id: "stance",
+    title: "协作姿态",
+    leftLabel: "🔥 犀利挑刺",
+    rightLabel: "顺向搭梯 🤝",
+    color: "#0EA5E9",
+    promptLeft: "扮演敢说真话的审视者，主动指出方案盲区与逻辑漏洞，严禁一味讨好附和",
+    promptRight: "扮演支持型执行搭档，顺着既有方向补齐落地细节与可操作抓手",
+  },
+];
+
 export function formatAtlasForPrompt(atlas, bot) {
-  if (!atlas?.sections) return "";
+  if (!atlas || typeof atlas !== "object") return "";
   const isPersonalRole = bot?.drawerKind === "diary" || bot?.drawerKind === "reflect";
   const sectionLines = [];
   const secLabels = {
@@ -707,26 +771,40 @@ export function formatAtlasForPrompt(atlas, bot) {
     evolution: "当前阶段",
     patterns: "重复卡点模式",
   };
-  for (const [k, lbl] of Object.entries(secLabels)) {
-    const items = (atlas.sections[k] || []).filter(
-      (x) =>
-        x &&
-        !x.deletedAt &&
-        (x.status === "confirmed" || x.status === "corrected") &&
-        (!x.privateOnly || isPersonalRole)
-    );
-    if (!items.length) continue;
-    sectionLines.push(
-      `[${lbl}] ` +
-        items
-          .slice(0, 3)
-          .map((x) => `${x.title}${x.userNote ? `（主人校准：${x.userNote}）` : ""}`)
-          .join("；")
-    );
+  if (atlas.sections && typeof atlas.sections === "object") {
+    for (const [k, lbl] of Object.entries(secLabels)) {
+      const items = (atlas.sections[k] || []).filter(
+        (x) =>
+          x &&
+          !x.deletedAt &&
+          (x.status === "confirmed" || x.status === "corrected") &&
+          (!x.privateOnly || isPersonalRole)
+      );
+      if (!items.length) continue;
+      sectionLines.push(
+        `[${lbl}] ` +
+          items
+            .slice(0, 3)
+            .map((x) => `${x.title}${x.userNote ? `（主人校准：${x.userNote}）` : ""}`)
+            .join("；")
+      );
+    }
   }
-  if (!sectionLines.length) return "";
+
+  const tendencyDirectives = [];
+  if (atlas.tendencies && typeof atlas.tendencies === "object") {
+    for (const ax of ATLAS_TENDENCY_AXES) {
+      const rawV = Number(atlas.tendencies[ax.id]);
+      if (!Number.isFinite(rawV) || Math.abs(rawV) < 18) continue;
+      const strength = Math.abs(rawV) >= 58 ? "强烈偏好" : "偏好";
+      tendencyDirectives.push(`${strength}：${rawV < 0 ? ax.promptLeft : ax.promptRight}`);
+    }
+  }
+
+  if (!sectionLines.length && !tendencyDirectives.length) return "";
   const lines = [];
   if (atlas.headline) lines.push(`总体素描：${atlas.headline}`);
+  if (tendencyDirectives.length) lines.push(`[全局配合默契] ${tendencyDirectives.join("；")}`);
   lines.push(...sectionLines);
   return `【主人立体人物志（全局底层共识）】\n${lines.join("\n")}`;
 }
@@ -1909,5 +1987,537 @@ export async function saveOnboardingInterviewToAtlas(
     createdCount: created.length,
     items: created,
     atlas: savedAtlas,
+  };
+}
+
+function clampTendency(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-95, Math.min(95, Math.round(n)));
+}
+
+export async function updateAtlasTendencies(
+  store,
+  { tendencies = {}, reset = false, workspaceDir = getWorkspaceDir() } = {}
+) {
+  const atlasPath = getPersonaAtlasPath(workspaceDir);
+  return withFileLock(atlasPath, async () => {
+    const nowMs = Date.now();
+    const today = getLocalDate(nowMs);
+    const atlas = await loadPersonaAtlasUnlocked(atlasPath, store, { nowMs });
+    if (reset) {
+      delete atlas.tendencies;
+    } else if (tendencies && typeof tendencies === "object") {
+      const next = {
+        ...(atlas.tendencies && typeof atlas.tendencies === "object" ? atlas.tendencies : {}),
+        updatedAt: today,
+      };
+      for (const ax of ATLAS_TENDENCY_AXES) {
+        if (Object.hasOwn(tendencies, ax.id) && tendencies[ax.id] !== null && tendencies[ax.id] !== undefined) {
+          next[ax.id] = clampTendency(tendencies[ax.id]);
+        }
+      }
+      atlas.tendencies = next;
+      atlas.onboardingPending = false;
+    }
+    atlas.updatedAt = today;
+    await atomicWriteJson(atlasPath, atlas);
+    return atlas;
+  });
+}
+
+function mapBotToCleanDomain(bot, sectionNameById) {
+  const name = String(bot?.name || "").trim();
+  const dk = String(bot?.drawerKind || "");
+  if (dk === "diary" || /日记/.test(name)) return { label: "日常思考随笔", color: "#F59E0B", isPersonal: true };
+  if (dk === "reflect" || /反思|复盘/.test(name)) return { label: "自我复盘校准", color: "#8B5CF6", isPersonal: true };
+  if (/视频|MV|Video|剪辑|导演|Director|分镜|弹幕/i.test(name)) {
+    return { label: "视频与视觉创作", color: "#EC4899", isPersonal: false };
+  }
+  if (/选题|调研|Research|热点|情报/i.test(name)) {
+    return { label: "选题与深度调研", color: "#F97316", isPersonal: false };
+  }
+  if (/发布|运营|知乎|微信|公众号|品牌|文案|评论/i.test(name)) {
+    return { label: "内容打磨与传播", color: "#0EA5E9", isPersonal: false };
+  }
+  if (/游戏|Game/i.test(name)) {
+    return { label: "游戏与交互探索", color: "#10B981", isPersonal: false };
+  }
+  if (/健身|运动|教练|健康/i.test(name)) {
+    return { label: "运动与身心状态", color: "#14B8A6", isPersonal: true };
+  }
+  if (/代码|程序|架构|研发|工程|PM|产品/i.test(name)) {
+    return { label: "产品与工程打磨", color: "#6366F1", isPersonal: false };
+  }
+  const secName = bot?.sectionId ? sectionNameById.get(bot.sectionId) : "";
+  if (name && name.length <= 10) {
+    return { label: `${name} 协作`, color: "#F97316", isPersonal: secName === "个人日常" };
+  }
+  return { label: secName || "综合协作探索", color: "#6366F1", isPersonal: false };
+}
+
+function parseDayAge(dateStr, nowMs) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(String(dateStr))) return 14;
+  const ms = Date.parse(`${String(dateStr).slice(0, 10)}T12:00:00Z`);
+  if (!Number.isFinite(ms)) return 14;
+  return Math.max(0, (nowMs - ms) / 86_400_000);
+}
+
+function deriveArchetype(axesMap, confirmedCount, sampleCount) {
+  const g = axesMap.granularity ?? 0;
+  const r = axesMap.reasoning ?? 0;
+  const w = axesMap.workflow ?? 0;
+  const s = axesMap.stance ?? 0;
+  const maxAbs = Math.max(Math.abs(g), Math.abs(r), Math.abs(w), Math.abs(s));
+  if (maxAbs < 12 && confirmedCount === 0 && sampleCount < 3) {
+    return {
+      badge: "🌱 待调音基线",
+      title: "均衡开放型协作者",
+      subtitle: "左右拖动下方任意滑块，1 秒定下所有 AI 搭子跟你的说话与配合脾气",
+    };
+  }
+  if (r <= -20 && s <= -15) {
+    return {
+      badge: "⚡ 锋芒求真派",
+      title: w <= 0 ? "快刀证伪的破局匠人" : "严密推演的第一性思考者",
+      subtitle: "反感空洞套话与盲目附和，习惯拆穿底层逻辑后用高标准闭环交付",
+    };
+  }
+  if (r > 18) {
+    return {
+      badge: "🎨 灵感审美派",
+      title: w <= 0 ? "直觉敏锐的造浪创作者" : "细腻叙事的审美建构者",
+      subtitle: "对画面感、图文质感与直觉体验高度敏感，擅长用鲜活表达打动人心",
+    };
+  }
+  if (g <= -22 && w <= -15) {
+    return {
+      badge: "🗡️ 极简实干派",
+      title: "结论先行的敏捷推进者",
+      subtitle: "极度看重信息信噪比与落地速度，偏好先看小样快速迭代拍板",
+    };
+  }
+  if (w > 20) {
+    return {
+      badge: "♟️ 稳健架构派",
+      title: "谋定后动的系统规划者",
+      subtitle: "重视全局边界与确定性，习惯把风险与步骤推演扎实再稳步推进",
+    };
+  }
+  return {
+    badge: "🧭 务实平衡派",
+    title: "张弛有度的复合协作者",
+    subtitle: "在逻辑拆解与直觉体感之间保持灵活弹性，按任务场景切换节奏",
+  };
+}
+
+export async function buildAtlasVisualCockpit({
+  store = null,
+  atlas = null,
+  threads = null,
+  workspaceDir = getWorkspaceDir(),
+  nowMs = Date.now(),
+} = {}) {
+  const safeAtlas = atlas || (await loadPersonaAtlas(store, { workspaceDir }));
+  const [diaries, topicCards, timeline, decisions, privateSet] = await Promise.all([
+    listMdFiles("diaries/entries", true, { workspaceDir }).catch(() => []),
+    loadTopicCards({ workspaceDir }).catch(() => []),
+    loadTimeline({ workspaceDir }).catch(() => []),
+    listDecisionRecords({ workspaceDir }).catch(() => []),
+    getPrivateDiaryRelPaths(workspaceDir).catch(() => new Set()),
+  ]);
+
+  const bots = Array.isArray(store?.bots) ? store.bots.filter((b) => b && !b.archived) : [];
+  const sectionNameById = new Map(
+    (Array.isArray(store?.sections) ? store.sections : []).map((s) => [s.id, String(s.name || "")])
+  );
+
+  // 1) Collect recent thread user turn stats (14-day exponential decay, 35-day window)
+  const cutoff35dMs = nowMs - 35 * 86_400_000;
+  const threadStatsByBot = new Map();
+  let totalUserMsgs = 0;
+  let weightedShortMsgs = 0;
+  let weightedLongMsgs = 0;
+  let weightedMsgWeightSum = 0;
+  let logicCueHits = 0;
+  let intuitionCueHits = 0;
+  let directCueHits = 0;
+  let detailCueHits = 0;
+  let challengerCueHits = 0;
+  let rapidDemoCueHits = 0;
+
+  const inspectMessages = (botId, msgs) => {
+    if (!Array.isArray(msgs) || !msgs.length) return;
+    let botWeight = 0;
+    let botTurns = 0;
+    for (const m of msgs) {
+      if (!m || m.sender !== "user") continue;
+      const ts = Number(m.ts) || nowMs;
+      if (ts < cutoff35dMs) continue;
+      const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
+      const w = Math.exp(-ageDays / 14);
+      const txt = String(m.text || "").trim();
+      if (!txt) continue;
+      botTurns += 1;
+      botWeight += w;
+      totalUserMsgs += 1;
+      weightedMsgWeightSum += w;
+      if (txt.length <= 42) weightedShortMsgs += w;
+      else if (txt.length >= 160) weightedLongMsgs += w;
+
+      if (/直接|简短|简洁|结论|别废话|口语化|精简|太长|枯燥/.test(txt)) directCueHits += w;
+      if (/详细|展开|背景|一步步|完整脉络/.test(txt)) detailCueHits += w;
+      if (/第一性|逻辑|证据|为什么|本质|测试|严谨|数据|拆解/.test(txt)) logicCueHits += w;
+      if (/审美|好看|直观|图文|视觉|画面|灵感|感觉|故事|风格/.test(txt)) intuitionCueHits += w;
+      if (/不要.*附和|挑刺|漏洞|盲区|反驳|质疑|风险|bug/i.test(txt)) challengerCueHits += w;
+      if (/原型|小样|先看|试试|预览|快/.test(txt)) rapidDemoCueHits += w;
+    }
+    if (botTurns > 0) {
+      threadStatsByBot.set(botId, { turns: botTurns, weight: botWeight });
+    }
+  };
+
+  for (const b of bots) {
+    const memMsgs = threads && Array.isArray(threads[b.id]) ? threads[b.id] : null;
+    if (memMsgs && memMsgs.length) {
+      inspectMessages(b.id, memMsgs);
+    } else {
+      const fp = path.join(workspaceDir, "state", "threads", `${b.id}.jsonl`);
+      const st = await fs.stat(fp).catch(() => null);
+      if (st && st.mtimeMs >= cutoff35dMs && st.size <= 2_500_000) {
+        const loaded = await readThread(b.id, { workspaceDir, limit: 120 }).catch(() => null);
+        if (loaded?.messages?.length) inspectMessages(b.id, loaded.messages);
+      }
+    }
+  }
+
+  // 2) Inspect confirmed/corrected Atlas items + bot craft memories for semantic signals
+  const activeTexts = [];
+  for (const sec of VALID_SECTIONS) {
+    for (const it of safeAtlas?.sections?.[sec] || []) {
+      if (!it || it.deletedAt || (it.status !== "confirmed" && it.status !== "corrected")) continue;
+      activeTexts.push(`${it.title || ""} ${it.detail || ""} ${it.userNote || ""}`);
+    }
+  }
+  for (const b of bots) {
+    for (const mem of b.memories || []) {
+      const mt = typeof mem === "string" ? mem : mem?.text || "";
+      if (mt) activeTexts.push(mt);
+    }
+  }
+  const corpus = activeTexts.join("\n");
+  const countMatches = (re) => (corpus.match(re) || []).length;
+
+  // Slider-weighted baseline from active bots
+  let sliderWeightSum = 0;
+  let conciseWeighted = 60;
+  let bluntWeighted = 55;
+  if (bots.length) {
+    let cSum = 0;
+    let bSum = 0;
+    for (const b of bots) {
+      const actW = (threadStatsByBot.get(b.id)?.weight || 0.25);
+      const c = Number(b.styleSliders?.concise ?? 60);
+      const bl = Number(b.styleSliders?.blunt ?? 55);
+      cSum += c * actW;
+      bSum += bl * actW;
+      sliderWeightSum += actW;
+    }
+    if (sliderWeightSum > 0) {
+      conciseWeighted = cSum / sliderWeightSum;
+      bluntWeighted = bSum / sliderWeightSum;
+    }
+  }
+
+  const pbHints = safeAtlas?.piggybackSignals?.tendencyHints || {};
+  const sampleCount = totalUserMsgs + activeTexts.length;
+
+  // Compute observed [-90, 90] for each of the 4 axes
+  const shortBias = weightedMsgWeightSum > 0 ? ((weightedShortMsgs - weightedLongMsgs) / weightedMsgWeightSum) * 34 : 0;
+  const granFromSliders = -(conciseWeighted - 52) * 1.15;
+  const granFromCues = (detailCueHits - directCueHits) * 14 + (countMatches(/铺陈|详尽|叙事/g) - countMatches(/简洁|直接|结论|凝练|精炼|口语/g)) * 12;
+  let obsGranularity = clampTendency(granFromSliders * 0.45 + shortBias * 0.35 + granFromCues);
+  if (Number.isFinite(Number(pbHints.granularity))) {
+    obsGranularity = clampTendency(obsGranularity * 0.6 + Number(pbHints.granularity) * 0.4);
+  }
+
+  const logicScore = logicCueHits * 13 + countMatches(/第一性|逻辑|证据|实证|严谨|拆解|本质|数据/g) * 14;
+  const intuitionScore = intuitionCueHits * 11 + countMatches(/审美|视觉|图文|直觉|画面|质感|故事|氛围/g) * 12;
+  let obsReasoning = clampTendency(intuitionScore - logicScore);
+  if (Number.isFinite(Number(pbHints.reasoning))) {
+    obsReasoning = clampTendency(obsReasoning * 0.6 + Number(pbHints.reasoning) * 0.4);
+  }
+
+  const fastIterScore = rapidDemoCueHits * 14 + shortBias * 0.5 + countMatches(/快速|试错|迭代|小样|原型|敏捷|先干/g) * 13;
+  const planFirstScore = decisions.length * 6 + countMatches(/推演|规划|周全|三思|放一晚|方案先行/g) * 14;
+  let obsWorkflow = clampTendency(planFirstScore - fastIterScore);
+  if (Number.isFinite(Number(pbHints.workflow))) {
+    obsWorkflow = clampTendency(obsWorkflow * 0.6 + Number(pbHints.workflow) * 0.4);
+  }
+
+  const bluntBias = -(bluntWeighted - 50) * 1.25;
+  const reflectWeight = bots
+    .filter((b) => b.drawerKind === "reflect")
+    .reduce((acc, b) => acc + (threadStatsByBot.get(b.id)?.turns || 0), 0);
+  const stanceRaw =
+    bluntBias * 0.5 +
+    (countMatches(/温和|鼓励|陪伴|顺向/g) - countMatches(/挑刺|毒舌|真话|不附和|盲区|犀利/g)) * 13 -
+    challengerCueHits * 12 -
+    Math.min(18, reflectWeight * 1.5);
+  let obsStance = clampTendency(stanceRaw);
+  if (Number.isFinite(Number(pbHints.stance))) {
+    obsStance = clampTendency(obsStance * 0.6 + Number(pbHints.stance) * 0.4);
+  }
+
+  const observedMap = {
+    granularity: sampleCount >= 2 ? obsGranularity : 0,
+    reasoning: sampleCount >= 2 ? obsReasoning : 0,
+    workflow: sampleCount >= 2 ? obsWorkflow : 0,
+    stance: sampleCount >= 2 ? obsStance : 0,
+  };
+
+  const userTendencies = safeAtlas?.tendencies && typeof safeAtlas.tendencies === "object" ? safeAtlas.tendencies : {};
+  const effectiveMap = {};
+  const tendencyAxes = ATLAS_TENDENCY_AXES.map((ax) => {
+    const hasUser = Object.hasOwn(userTendencies, ax.id) && Number.isFinite(Number(userTendencies[ax.id]));
+    const userVal = hasUser ? clampTendency(userTendencies[ax.id]) : null;
+    const observedVal = observedMap[ax.id];
+    const effectiveVal = userVal !== null ? userVal : sampleCount >= 3 ? observedVal : 0;
+    effectiveMap[ax.id] = effectiveVal;
+    const hasDriftAnchor = Boolean(userVal !== null && sampleCount >= 4 && Math.abs(observedVal - userVal) >= 25);
+    const leanLabel = observedVal < 0 ? ax.leftLabel : ax.rightLabel;
+    const evidenceReason =
+      sampleCount < 3
+        ? "当前交互样本尚少，可直接拖动滑块定下你的偏好基线"
+        : `基于近 30 天 ${totalUserMsgs} 轮对话习惯与 ${activeTexts.length} 条已生效记忆实测偏向「${leanLabel}」`;
+    return {
+      ...ax,
+      effectiveVal,
+      observedVal,
+      userVal,
+      isUserCalibrated: hasUser,
+      hasDriftAnchor,
+      sampleCount,
+      evidenceReason,
+    };
+  });
+
+  const confirmedCount = VALID_SECTIONS.reduce(
+    (sum, s) =>
+      sum +
+      (safeAtlas?.sections?.[s] || []).filter(
+        (x) => x && !x.deletedAt && (x.status === "confirmed" || x.status === "corrected")
+      ).length,
+    0
+  );
+  const archetype = deriveArchetype(effectiveMap, confirmedCount, sampleCount);
+
+  // 3) Build 30-Day Exponential-Decay Focus Star Clusters ( strictly excluding private:true diaries! )
+  const clusterMap = new Map();
+  const addClusterWeight = (label, weight, { color = "#F97316", isPersonal = false, countInc = 1, sourceHint = "" } = {}) => {
+    const clean = String(label || "").trim().slice(0, 14);
+    if (!clean || weight <= 0) return;
+    const cur = clusterMap.get(clean) || {
+      label: clean,
+      weight: 0,
+      rawCount: 0,
+      color,
+      isPersonal,
+      sources: new Set(),
+    };
+    cur.weight += weight;
+    cur.rawCount += countInc;
+    if (isPersonal) cur.isPersonal = true;
+    if (sourceHint) cur.sources.add(sourceHint);
+    clusterMap.set(clean, cur);
+  };
+
+  // A) Thread interactions per companion domain
+  for (const b of bots) {
+    const st = threadStatsByBot.get(b.id);
+    if (!st || st.weight <= 0) continue;
+    const dom = mapBotToCleanDomain(b, sectionNameById);
+    addClusterWeight(dom.label, st.weight * 1.4, {
+      color: dom.color,
+      isPersonal: dom.isPersonal,
+      countInc: st.turns,
+      sourceHint: b.name,
+    });
+  }
+
+  // B) Public diaries (#tags + personal reflection cluster, strictly skipping d.private!)
+  for (const d of diaries) {
+    if (!d || d.private || privateSet.has(d.relPath)) continue;
+    const age = parseDayAge(d.date, nowMs);
+    if (age > 35) continue;
+    const w = Math.exp(-age / 14);
+    const tags = Array.isArray(d.tags) ? d.tags.filter((t) => t && String(t).length >= 2 && String(t).length <= 10) : [];
+    if (tags.length) {
+      for (const tg of tags.slice(0, 2)) {
+        addClusterWeight(`#${tg}`, w * 1.6, { color: "#F59E0B", isPersonal: true, countInc: 1, sourceHint: "日记标签" });
+      }
+    } else {
+      addClusterWeight("日常思考随笔", w * 1.3, { color: "#F59E0B", isPersonal: true, countInc: 1, sourceHint: "日记归档" });
+    }
+  }
+
+  // C) Kanban topicCards
+  for (const tc of topicCards) {
+    if (!tc) continue;
+    const age = parseDayAge(tc.createdAt, nowMs);
+    if (age > 45) continue;
+    const w = Math.exp(-age / 14);
+    const cat = String(tc.category || "选题策划").trim().slice(0, 12);
+    addClusterWeight(cat, w * 1.5, { color: "#F97316", isPersonal: false, countInc: 1, sourceHint: "选题看板" });
+  }
+
+  // D) Public timeline items (fallback signal when threads aren't in memory)
+  for (const tl of timeline) {
+    if (!tl || isPrivateDiaryRef(tl, privateSet)) continue;
+    const age = parseDayAge(tl.date, nowMs);
+    if (age > 35) continue;
+    const w = Math.exp(-age / 14) * 0.7;
+    if (tl.domain === "briefs") {
+      addClusterWeight("每日热点简报", w, { color: "#0EA5E9", isPersonal: false, countInc: 1, sourceHint: "早报归档" });
+    } else if (tl.domain === "board") {
+      addClusterWeight("选题与内容看板", w, { color: "#F97316", isPersonal: false, countInc: 1, sourceHint: "看板动态" });
+    }
+  }
+
+  // E) Piggybacked clean semantic themes from generateAtlasProposal
+  const pbThemes = Array.isArray(safeAtlas?.piggybackSignals?.focusThemes) ? safeAtlas.piggybackSignals.focusThemes : [];
+  const pbAge = parseDayAge(safeAtlas?.piggybackSignals?.updatedAt, nowMs);
+  if (pbThemes.length && pbAge <= 21) {
+    const palette = ["#F97316", "#8B5CF6", "#10B981", "#0EA5E9", "#EC4899"];
+    pbThemes.forEach((t, idx) => {
+      addClusterWeight(t.label, Number(t.weight || 3) * 0.9, {
+        color: palette[idx % palette.length],
+        isPersonal: false,
+        countInc: 1,
+        sourceHint: "画像主题提炼",
+      });
+    });
+  }
+
+  const sortedClusters = [...clusterMap.values()]
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 5);
+  const totalClusterWeight = sortedClusters.reduce((s, c) => s + c.weight, 0);
+
+  // Detect up to 2 dormant commitments (open >= 2 days, no overlap with active cluster labels/timeline)
+  const recentActivityHay = [
+    ...sortedClusters.map((c) => c.label),
+    ...timeline.filter((t) => parseDayAge(t?.date, nowMs) <= 14 && !isPrivateDiaryRef(t, privateSet)).map((t) => t?.headline || ""),
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const dormantFlags = [];
+  for (const dec of decisions) {
+    if (!dec || dec.status !== "open") continue;
+    if (dec.kind !== "commitment" && dec.kind !== "decision") continue;
+    const age = parseDayAge(dec.createdAt, nowMs);
+    if (age < 2) continue;
+    const cleanTitle = String(dec.title || "").trim();
+    if (!cleanTitle) continue;
+    const probeKey = cleanTitle.replace(/[^\p{L}\p{N}]/gu, "").slice(0, 4).toLowerCase();
+    if (probeKey.length >= 2 && recentActivityHay.includes(probeKey)) continue;
+    dormantFlags.push({
+      id: dec.id,
+      label: cleanTitle.length > 9 ? `${cleanTitle.slice(0, 8)}…` : cleanTitle,
+      fullTitle: cleanTitle,
+      reviewAt: dec.reviewAt || "",
+    });
+    if (dormantFlags.length >= 2) break;
+  }
+
+  // Collision-free orbital layout inside 380 x 214 SVG
+  const activeSlots =
+    sortedClusters.length === 1 && dormantFlags.length === 0
+      ? [{ cx: 186, cy: 98 }]
+      : [
+          { cx: 146, cy: 104 },
+          { cx: 248, cy: 84 },
+          { cx: 230, cy: 158 },
+          { cx: 74, cy: 66 },
+          { cx: 76, cy: 154 },
+        ];
+  const dormantSlots = [
+    { cx: 332, cy: 56 },
+    { cx: 328, cy: 162 },
+  ];
+
+  const stars = sortedClusters.map((c, idx) => {
+    const sharePct = totalClusterWeight > 0 ? Math.max(4, Math.round((c.weight / totalClusterWeight) * 100)) : 20;
+    const r = idx === 0 ? Math.min(42, Math.max(28, 22 + Math.round(sharePct * 0.36))) : Math.min(32, Math.max(17, 14 + Math.round(sharePct * 0.32)));
+    const slot = activeSlots[idx] || { cx: 190, cy: 108 };
+    const srcList = [...c.sources].slice(0, 2).join("、");
+    return {
+      id: `star-${idx}`,
+      label: c.label,
+      sharePct,
+      rawCount: c.rawCount,
+      cx: slot.cx,
+      cy: slot.cy,
+      r,
+      color: c.color,
+      isPersonal: c.isPersonal,
+      dormant: false,
+      detail: `近 30 天心力占比约 ${sharePct}%（累计 ${c.rawCount} 次活跃留痕${srcList ? ` · 来源：${srcList}` : ""}）`,
+    };
+  });
+
+  const dormantStars = dormantFlags.map((df, idx) => {
+    const slot = dormantSlots[idx] || { cx: 330, cy: 110 };
+    return {
+      id: `dormant-${df.id}`,
+      label: df.label,
+      sharePct: 0,
+      rawCount: 0,
+      cx: slot.cx,
+      cy: slot.cy,
+      r: 18,
+      color: "#94A3B8",
+      isPersonal: true,
+      dormant: true,
+      detail: `待点亮目标：「${df.fullTitle}」（已立项但近 14 天暂无关联推进留痕${df.reviewAt ? ` · 计划复盘 ${df.reviewAt}` : ""}）`,
+    };
+  });
+
+  // 4) Build desensitized Desk-Safe Collaboration Manual text for 1-click colleague sharing
+  const publicBeliefs = [];
+  for (const sec of ["values", "taste", "traits"]) {
+    for (const it of safeAtlas?.sections?.[sec] || []) {
+      if (!it || it.deletedAt || it.privateOnly) continue;
+      if (it.status !== "confirmed" && it.status !== "corrected") continue;
+      publicBeliefs.push(it.title);
+      if (publicBeliefs.length >= 4) break;
+    }
+    if (publicBeliefs.length >= 4) break;
+  }
+
+  const nick = store?.studio?.userProfile?.nickname || "我";
+  const shareLines = [
+    `🪪【${nick} 的协作与沟通说明书】`,
+    `风格原型：${archetype.badge} · ${archetype.title}`,
+    ...tendencyAxes.map((ax) => {
+      if (Math.abs(ax.effectiveVal) < 12) return `• ${ax.title}：左右均衡（视场景灵活切换）`;
+      const pole = ax.effectiveVal < 0 ? ax.leftLabel : ax.rightLabel;
+      const deg = Math.abs(ax.effectiveVal) >= 55 ? "强烈偏向" : "偏向";
+      return `• ${ax.title}：${deg} ${pole}`;
+    }),
+    ...(publicBeliefs.length ? [`核心做事信条：${publicBeliefs.join(" ｜ ")}`] : []),
+  ];
+
+  return {
+    archetype,
+    tendencyAxes,
+    hasUserTendencies: Object.keys(userTendencies).some((k) => k !== "updatedAt"),
+    focusNebula: {
+      totalSamples: totalUserMsgs + diaries.length + topicCards.length,
+      stars,
+      dormantStars,
+    },
+    shareManualText: shareLines.join("\n"),
   };
 }

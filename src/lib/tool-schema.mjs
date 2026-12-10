@@ -479,6 +479,8 @@ export const TOOL_SCHEMAS = {
         "snapshots",
         "detect_patterns",
         "onboarding_interview",
+        "set_tendencies",
+        "reset_tendencies",
       ]),
       section: z.string().nullish(),
       itemId: z.string().nullish(),
@@ -491,6 +493,7 @@ export const TOOL_SCHEMAS = {
       yearMonth: z.string().nullish(),
       minCount: z.number().int().min(2).max(20).nullish(),
       answers: z.union([z.array(z.unknown()), openObject]).nullish(),
+      tendencies: openObject.nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {
@@ -509,6 +512,13 @@ export const TOOL_SCHEMAS = {
           code: "custom",
           path: ["answers"],
           message: "onboarding_interview 需要 answers",
+        });
+      }
+      if (val.action === "set_tendencies" && (!val.tendencies || typeof val.tendencies !== "object")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tendencies"],
+          message: "set_tendencies 需要 tendencies 对象",
         });
       }
     }),
