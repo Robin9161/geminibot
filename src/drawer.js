@@ -7,6 +7,7 @@ import {
   pickWorkflowGroup,
   renderViewFeedback,
   showToast as defaultShowToast,
+  withButtonBusy,
 } from "./ui/common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached } from "./ui/markdown.js";
 
@@ -116,7 +117,12 @@ export function renderDrawerInner(state, activeBot) {
   let subBar = "";
   let bodyHtml = "";
 
-  if (state.drawerSearchHits !== null && state.drawerSearchHits !== undefined) {
+  if (state.drawerSearching) {
+    bodyHtml = renderViewFeedback({
+      loading: true,
+      loadingText: `正在检索「${state.drawerQuery || ""}」…`,
+    });
+  } else if (state.drawerSearchHits !== null && state.drawerSearchHits !== undefined) {
     if (state.drawerSearchError) {
       bodyHtml = renderViewFeedback({
         error: state.drawerSearchError,
@@ -234,7 +240,8 @@ export function renderDrawerInner(state, activeBot) {
     };
     subBar = `
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <input id="gb-new-topic-in" class="gb-input" style="flex:1;min-width:140px;padding:5px 9px;font-size:12px;" placeholder="+ 随手记一条新卡片，回车添加…" />
+        <input id="gb-new-topic-in" class="gb-input" style="flex:1;min-width:120px;padding:5px 9px;font-size:12px;" placeholder="+ 随手记一条新卡片，回车添加…" />
+        <button type="button" id="btn-new-topic-add" class="gb-mini-btn" style="color:var(--accent);font-weight:600;">+ 添加</button>
         <button type="button" id="btn-toggle-done-tp" class="gb-mini-btn">${showDone ? "看进行中" : "已发布/完结"}</button>
       </div>
       ${
@@ -377,12 +384,13 @@ export function renderDrawerInner(state, activeBot) {
     const pendingMems = activeBot?.pendingMemories || [];
     subBar = `<div style="font-size:11.5px;color:var(--fg-2);">「${escapeHtml(activeBot?.name || "当前角色")}」职能专属记忆（只记录本职责口味与合作默契）：</div>
       <div style="display:flex;gap:5px;flex-wrap:wrap;">
-        <input id="gb-new-mem-in" class="gb-input" style="padding:5px 9px;font-size:12px;flex:1;min-width:140px;" placeholder="+ 新增职能偏好（回车保存）…" />
+        <input id="gb-new-mem-in" class="gb-input" style="padding:5px 9px;font-size:12px;flex:1;min-width:120px;" placeholder="+ 新增职能偏好（回车保存）…" />
         <select id="gb-mem-exp" class="gb-input" style="width:92px;padding:4px 6px;font-size:11px;" aria-label="记忆有效期">
           <option value="long">长期有效</option>
           <option value="7">7天短期</option>
           <option value="30">30天阶段</option>
         </select>
+        <button type="button" id="btn-new-mem-add" class="gb-mini-btn" style="color:var(--accent);font-weight:600;">+ 添加</button>
       </div>`;
     const pendingHtml = pendingMems.length
       ? `<div style="margin-bottom:12px;padding:9px;border-radius:10px;border:1px dashed var(--accent);background:var(--accent-soft);">
@@ -443,6 +451,7 @@ export function renderDrawerInner(state, activeBot) {
       </div>
       <div style="display:flex;gap:6px;">
         <input id="gb-drawer-search" class="gb-input" style="padding:7px 11px;font-size:12.5px;" value="${escapeHtml(state.drawerQuery || "")}" placeholder="搜索记录、看板、简报…" aria-label="搜索工作区档案" />
+        <button type="button" id="btn-d-search-go" class="gb-mini-btn" ${state.drawerSearching ? "disabled" : ""}>${state.drawerSearching ? `<span class="gb-spinner" aria-hidden="true"></span>` : icon("search", 12)}<span>${state.drawerSearching ? "检索中" : "搜索"}</span></button>
         ${state.drawerSearchHits !== null && state.drawerSearchHits !== undefined ? `<button type="button" id="btn-d-clear" class="gb-mini-btn">清除</button>` : ""}
       </div>
       ${state.drawerSearchHits === null || state.drawerSearchHits === undefined ? subBar : ""}
@@ -517,76 +526,95 @@ export function bindDrawerDOM({
     })
   );
   host.querySelectorAll("[data-drawer-mood]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       if (!state.drawerRelPath || state.drawerReadOnly) return;
-      const n = Number(b.dataset.drawerMood);
-      const cur = state.drawerParsedDiary?.mood ?? null;
-      const nextMood = cur === n ? null : n;
+      void withButtonBusy(b, "", async () => {
+        const n = Number(b.dataset.drawerMood);
+        const cur = state.drawerParsedDiary?.mood ?? null;
+        const nextMood = cur === n ? null : n;
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "set_diary_mood", relPath: state.drawerRelPath, mood: nextMood },
+          { actionLabel: "保存情绪自评", showToast }
+        );
+        if (!res.ok) return;
+        await openDrawer(
+          { app, state, renderDrawerDOM, showToast },
+          { tab: state.drawerTab, relPath: state.drawerRelPath, forceRefreshIndex: true }
+        );
+        showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
+      });
+    })
+  );
+  host.querySelector("#btn-drawer-toggle-private")?.addEventListener("click", (e) => {
+    if (!state.drawerRelPath || state.drawerReadOnly) return;
+    const btn = e.currentTarget;
+    const nextPriv = btn?.dataset?.drawerPrivate === "1";
+    void withButtonBusy(btn, "切换中…", async () => {
       const res = await callTool(
         app,
         "app_drawer",
-        { action: "set_diary_mood", relPath: state.drawerRelPath, mood: nextMood },
-        { actionLabel: "保存情绪自评", showToast }
+        { action: "set_diary_private", relPath: state.drawerRelPath, private: nextPriv },
+        { actionLabel: "更新日记私密状态", showToast }
       );
       if (!res.ok) return;
       await openDrawer(
         { app, state, renderDrawerDOM, showToast },
         { tab: state.drawerTab, relPath: state.drawerRelPath, forceRefreshIndex: true }
       );
-      showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
-    })
-  );
-  host.querySelector("#btn-drawer-toggle-private")?.addEventListener("click", async (e) => {
-    if (!state.drawerRelPath || state.drawerReadOnly) return;
-    const nextPriv = e.currentTarget?.dataset?.drawerPrivate === "1";
-    const res = await callTool(
-      app,
-      "app_drawer",
-      { action: "set_diary_private", relPath: state.drawerRelPath, private: nextPriv },
-      { actionLabel: "更新日记私密状态", showToast }
-    );
-    if (!res.ok) return;
-    await openDrawer(
-      { app, state, renderDrawerDOM, showToast },
-      { tab: state.drawerTab, relPath: state.drawerRelPath, forceRefreshIndex: true }
-    );
-    showToast(nextPriv ? "🔒 已设为仅本地私密（绝不送入模型/摘要/飞书）" : "🔓 已恢复参与反思与摘要");
+      showToast(nextPriv ? "🔒 已设为仅本地私密（绝不送入模型/摘要/飞书）" : "🔓 已恢复参与反思与摘要");
+    });
   });
-  host.querySelector("#btn-d-save")?.addEventListener("click", async () => {
+  host.querySelector("#btn-d-save")?.addEventListener("click", (ev) => {
     if (state.drawerReadOnly) return showToast("只读汇总视图不允许覆盖保存");
-    const val = host.querySelector("#gb-d-editor")?.value ?? "";
-    const res = await callTool(
-      app,
-      "app_drawer",
-      { action: "save", relPath: state.drawerRelPath, content: val },
-      { actionLabel: "保存记录", showToast }
-    );
-    if (!res.ok) return;
-    state.drawerEditing = false;
-    await openDrawer(
-      { app, state, renderDrawerDOM, showToast },
-      { tab: state.drawerTab, relPath: state.drawerRelPath }
-    );
-    showToast("已保存修改");
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const val = host.querySelector("#gb-d-editor")?.value ?? "";
+      const res = await callTool(
+        app,
+        "app_drawer",
+        { action: "save", relPath: state.drawerRelPath, content: val },
+        { actionLabel: "保存记录", showToast }
+      );
+      if (!res.ok) return;
+      state.drawerEditing = false;
+      await openDrawer(
+        { app, state, renderDrawerDOM, showToast },
+        { tab: state.drawerTab, relPath: state.drawerRelPath }
+      );
+      showToast("已保存修改");
+    });
   });
 
   const runSearch = async (q) => {
     state.drawerQuery = q;
     state.drawerSearchError = "";
     if (!q) {
+      state.drawerSearching = false;
       state.drawerSearchHits = null;
       renderDrawerDOM();
       return;
     }
-    const res = await callTool(app, "app_drawer", { action: "search", query: q }, { silent: true });
-    if (!res.ok) {
-      state.drawerSearchHits = [];
-      state.drawerSearchError = res.error;
-      showToast(`⚠️ 搜索失败：${res.error}`);
-    } else {
-      state.drawerSearchHits = res.data?.results || [];
-    }
+    state.drawerSearching = true;
     renderDrawerDOM();
+    try {
+      const res = await callTool(
+        app,
+        "app_drawer",
+        { action: "search", query: q },
+        { silent: true, trackActivity: true, actionLabel: "搜索工作区档案" }
+      );
+      if (!res.ok) {
+        state.drawerSearchHits = [];
+        state.drawerSearchError = res.error;
+        showToast(`⚠️ 搜索失败：${res.error}`);
+      } else {
+        state.drawerSearchHits = res.data?.results || [];
+      }
+    } finally {
+      state.drawerSearching = false;
+      renderDrawerDOM();
+    }
   };
 
   const sIn = host.querySelector("#gb-drawer-search");
@@ -594,48 +622,61 @@ export function bindDrawerDOM({
     if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
     await runSearch(sIn.value.trim());
   });
+  host.querySelector("#btn-d-search-go")?.addEventListener("click", () => {
+    void runSearch((sIn?.value || "").trim());
+  });
   host.querySelector("#btn-drawer-search-retry")?.addEventListener("click", () => {
     void runSearch(state.drawerQuery || "");
   });
   host.querySelector("#btn-d-clear")?.addEventListener("click", () => {
     state.drawerQuery = "";
+    state.drawerSearching = false;
     state.drawerSearchHits = null;
     state.drawerSearchError = "";
     renderDrawerDOM();
   });
   host.querySelectorAll("[data-hit]").forEach((el) =>
-    el.addEventListener("click", async () => {
+    el.addEventListener("click", () => {
       const rel = el.dataset.hit;
-      state.drawerSearchHits = null;
-      state.drawerSearchError = "";
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "read", relPath: rel },
-        { actionLabel: "打开命中文档", showToast }
-      );
-      if (!res.ok) return;
-      openDrawer({ app, state, renderDrawerDOM, showToast }, { rawOverride: `# ${rel}\n\n${res.data?.text || ""}` });
+      void withButtonBusy(el, "打开中…", async () => {
+        state.drawerSearchHits = null;
+        state.drawerSearchError = "";
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "read", relPath: rel },
+          { actionLabel: "打开命中文档", showToast }
+        );
+        if (!res.ok) return;
+        openDrawer({ app, state, renderDrawerDOM, showToast }, { rawOverride: `# ${rel}\n\n${res.data?.text || ""}` });
+      });
     })
   );
 
   const tpIn = host.querySelector("#gb-new-topic-in");
-  tpIn?.addEventListener("keydown", async (e) => {
+  const submitNewTopic = (triggerBtn = null) => {
+    const title = tpIn?.value.trim() || "";
+    if (!title) return showToast("⚠️ 请先输入看板卡片内容");
+    void withButtonBusy(triggerBtn || host.querySelector("#btn-new-topic-add"), "添加中…", async () => {
+      const res = await callTool(
+        app,
+        "app_drawer",
+        { action: "topic_add", data: { title } },
+        { actionLabel: "新增看板卡片", showToast }
+      );
+      if (!res.ok) return;
+      if (tpIn) tpIn.value = "";
+      await syncDrawerIndex();
+      await refreshBootstrap?.();
+      renderDrawerDOM();
+      showToast("已加入看板");
+    });
+  };
+  tpIn?.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || !tpIn.value.trim()) return;
-    const title = tpIn.value.trim();
-    const res = await callTool(
-      app,
-      "app_drawer",
-      { action: "topic_add", data: { title } },
-      { actionLabel: "新增看板卡片", showToast }
-    );
-    if (!res.ok) return;
-    tpIn.value = "";
-    await syncDrawerIndex();
-    await refreshBootstrap?.();
-    renderDrawerDOM();
-    showToast("已加入看板");
+    submitNewTopic();
   });
+  host.querySelector("#btn-new-topic-add")?.addEventListener("click", (ev) => submitNewTopic(ev.currentTarget));
   host.querySelector("#btn-toggle-done-tp")?.addEventListener("click", () => {
     state.showDoneTopics = !state.showDoneTopics;
     renderDrawerDOM();
@@ -645,21 +686,27 @@ export function bindDrawerDOM({
   });
   host.querySelectorAll("[data-tp-stage]").forEach((sel) =>
     sel.addEventListener("change", async () => {
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "topic_update", topicId: sel.dataset.tpStage, data: { status: sel.value } },
-        { actionLabel: "更新卡片进度", showToast }
-      );
-      if (!res.ok) {
+      sel.disabled = true;
+      try {
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "topic_update", topicId: sel.dataset.tpStage, data: { status: sel.value } },
+          { actionLabel: "更新卡片进度", showToast }
+        );
+        if (!res.ok) {
+          renderDrawerDOM();
+          return;
+        }
+        state.drawerIndex ||= { diaries: [], dailyReports: [], topicCards: [], artifacts: [] };
+        state.drawerIndex.topicCards = res.data?.topicCards || [];
+        await syncDrawerIndex();
+        await refreshBootstrap?.();
         renderDrawerDOM();
-        return;
+        showToast("✓ 已更新看板卡片进度");
+      } finally {
+        if (sel.isConnected) sel.disabled = false;
       }
-      state.drawerIndex ||= { diaries: [], dailyReports: [], topicCards: [], artifacts: [] };
-      state.drawerIndex.topicCards = res.data?.topicCards || [];
-      await syncDrawerIndex();
-      await refreshBootstrap?.();
-      renderDrawerDOM();
     })
   );
   host.querySelectorAll("[data-tp-met-tog]").forEach((b) =>
@@ -669,29 +716,31 @@ export function bindDrawerDOM({
     })
   );
   host.querySelectorAll("[data-tp-met-save]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const tid = b.dataset.tpMetSave;
-      const views = Number(host.querySelector(`#tp-m-views-${tid}`)?.value || 0);
-      const likes = Number(host.querySelector(`#tp-m-likes-${tid}`)?.value || 0);
-      const reflection = host.querySelector(`#tp-m-refl-${tid}`)?.value.trim() || "";
-      const res = await callTool(
-        app,
-        "app_drawer",
-        {
-          action: "topic_update",
-          topicId: tid,
-          data: { status: "published", feedbackToBots: true, metrics: { views, likes, reflection } },
-        },
-        { actionLabel: "保存复盘数据", showToast }
-      );
-      if (!res.ok) return;
-      state.drawerIndex ||= { diaries: [], dailyReports: [], topicCards: [], artifacts: [] };
-      state.drawerIndex.topicCards = res.data?.topicCards || [];
-      state.topicMetricId = null;
-      await syncDrawerIndex();
-      await refreshBootstrap?.();
-      renderDrawerDOM();
-      showToast("🔄 已记录真实发布表现，并自动回流给「选题师」与「反思师」！");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "保存中…", async () => {
+        const tid = b.dataset.tpMetSave;
+        const views = Number(host.querySelector(`#tp-m-views-${tid}`)?.value || 0);
+        const likes = Number(host.querySelector(`#tp-m-likes-${tid}`)?.value || 0);
+        const reflection = host.querySelector(`#tp-m-refl-${tid}`)?.value.trim() || "";
+        const res = await callTool(
+          app,
+          "app_drawer",
+          {
+            action: "topic_update",
+            topicId: tid,
+            data: { status: "published", feedbackToBots: true, metrics: { views, likes, reflection } },
+          },
+          { actionLabel: "保存复盘数据", showToast }
+        );
+        if (!res.ok) return;
+        state.drawerIndex ||= { diaries: [], dailyReports: [], topicCards: [], artifacts: [] };
+        state.drawerIndex.topicCards = res.data?.topicCards || [];
+        state.topicMetricId = null;
+        await syncDrawerIndex();
+        await refreshBootstrap?.();
+        renderDrawerDOM();
+        showToast("🔄 已记录真实发布表现，并自动回流给「选题师」与「反思师」！");
+      });
     })
   );
   host.querySelectorAll("[data-tp-canvas]").forEach((b) =>
@@ -818,37 +867,46 @@ export function bindDrawerDOM({
   );
 
   const memIn = host.querySelector("#gb-new-mem-in");
-  memIn?.addEventListener("keydown", async (e) => {
+  const submitNewMem = (triggerBtn = null) => {
+    if (!activeBot) return;
+    const raw = memIn?.value.trim() || "";
+    if (!raw) return showToast("⚠️ 请先输入要添加的职能记忆");
+    void withButtonBusy(triggerBtn || host.querySelector("#btn-new-mem-add"), "添加中…", async () => {
+      const expVal = host.querySelector("#gb-mem-exp")?.value || "long";
+      let item = raw;
+      if (expVal !== "long") {
+        const days = Number(expVal);
+        const tz = state.studio?.timezone && isValidTimezone(state.studio.timezone) ? state.studio.timezone : undefined;
+        const expDate = getLocalDate(Date.now() + days * 86400 * 1000, tz);
+        item = {
+          id: `cm-${Date.now()}`,
+          text: item,
+          createdAt: getLocalDate(Date.now(), tz),
+          expiresAt: expDate,
+          kind: "short",
+          source: "drawer",
+          status: "active",
+        };
+      }
+      const next = [...(activeBot.memories || []), item];
+      const res = await callTool(
+        app,
+        "app_manage_bot",
+        { action: "update_memories", botId: activeBot.id, data: { memories: next } },
+        { actionLabel: "添加角色记忆", showToast }
+      );
+      if (!res.ok) return;
+      if (memIn) memIn.value = "";
+      await refreshBootstrap?.();
+      renderDrawerDOM();
+      showToast("已添加本角色职能记忆");
+    });
+  };
+  memIn?.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || !memIn.value.trim() || !activeBot) return;
-    const expVal = host.querySelector("#gb-mem-exp")?.value || "long";
-    let item = memIn.value.trim();
-    if (expVal !== "long") {
-      const days = Number(expVal);
-      const tz = state.studio?.timezone && isValidTimezone(state.studio.timezone) ? state.studio.timezone : undefined;
-      const expDate = getLocalDate(Date.now() + days * 86400 * 1000, tz);
-      item = {
-        id: `cm-${Date.now()}`,
-        text: item,
-        createdAt: getLocalDate(Date.now(), tz),
-        expiresAt: expDate,
-        kind: "short",
-        source: "drawer",
-        status: "active",
-      };
-    }
-    const next = [...(activeBot.memories || []), item];
-    const res = await callTool(
-      app,
-      "app_manage_bot",
-      { action: "update_memories", botId: activeBot.id, data: { memories: next } },
-      { actionLabel: "添加角色记忆", showToast }
-    );
-    if (!res.ok) return;
-    memIn.value = "";
-    await refreshBootstrap?.();
-    renderDrawerDOM();
-    showToast("已添加本角色职能记忆");
+    submitNewMem();
   });
+  host.querySelector("#btn-new-mem-add")?.addEventListener("click", (ev) => submitNewMem(ev.currentTarget));
   host.querySelectorAll("[data-mem-del]").forEach((b) =>
     b.addEventListener("click", () => {
       if (!activeBot) return;
@@ -877,24 +935,26 @@ export function bindDrawerDOM({
     })
   );
   host.querySelectorAll("[data-d-pm-act]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       if (!activeBot) return;
       const act = b.dataset.dPmAct;
-      const res = await callTool(
-        app,
-        "app_manage_bot",
-        {
-          action: act,
-          botId: activeBot.id,
-          memoryId: b.dataset.dPmId || undefined,
-          text: b.dataset.dPmText || undefined,
-        },
-        { actionLabel: act === "approve_memory" ? "确认记忆" : "忽略记忆", showToast }
-      );
-      if (!res.ok) return;
-      await refreshBootstrap?.();
-      renderDrawerDOM();
-      showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+      void withButtonBusy(b, act === "approve_memory" ? "确认中…" : "忽略中…", async () => {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          {
+            action: act,
+            botId: activeBot.id,
+            memoryId: b.dataset.dPmId || undefined,
+            text: b.dataset.dPmText || undefined,
+          },
+          { actionLabel: act === "approve_memory" ? "确认记忆" : "忽略记忆", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap?.();
+        renderDrawerDOM();
+        showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+      });
     })
   );
   host.querySelectorAll("a").forEach((a) =>

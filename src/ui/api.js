@@ -1,4 +1,9 @@
-import { extractErrorMessage, showToast as defaultShowToast } from "./common.js";
+import {
+  beginGlobalActivity,
+  endGlobalActivity,
+  extractErrorMessage,
+  showToast as defaultShowToast,
+} from "./common.js";
 import { shouldShowOnboarding } from "./onboarding.js";
 import { setCachedThreadSnapshot } from "./state.js";
 
@@ -75,12 +80,19 @@ export async function callTool(
   app,
   name,
   args = {},
-  { silent = false, actionLabel = "", onRetry = null, showToast = defaultShowToast } = {}
+  {
+    silent = false,
+    trackActivity = !silent,
+    actionLabel = "",
+    onRetry = null,
+    showToast = defaultShowToast,
+  } = {}
 ) {
   if (!app || typeof app.callServerTool !== "function") {
     const errMsg = "MCP 客户端尚未就绪";
     if (!silent && typeof showToast === "function") {
       showToast(`⚠️ ${actionLabel ? `${actionLabel}失败：` : ""}${errMsg}`, {
+        type: "error",
         actionLabel: onRetry ? "重试" : "",
         onAction: onRetry || null,
       });
@@ -88,6 +100,7 @@ export async function callTool(
     return { ok: false, data: {}, raw: null, error: errMsg };
   }
 
+  const actToken = trackActivity ? beginGlobalActivity(actionLabel || "正在请求") : null;
   try {
     const raw = await app.callServerTool({ name, arguments: args });
     const sc = raw?.structuredContent && typeof raw.structuredContent === "object" ? raw.structuredContent : {};
@@ -95,6 +108,7 @@ export async function callTool(
       const errMsg = extractErrorMessage(raw, `${actionLabel || name}失败`);
       if (!silent && typeof showToast === "function") {
         showToast(`⚠️ ${actionLabel ? `${actionLabel}失败：` : ""}${errMsg}`, {
+          type: "error",
           actionLabel: onRetry ? "重试" : "",
           onAction: onRetry || null,
         });
@@ -106,11 +120,14 @@ export async function callTool(
     const errMsg = extractErrorMessage(err, `${actionLabel || name}请求异常`);
     if (!silent && typeof showToast === "function") {
       showToast(`⚠️ ${actionLabel ? `${actionLabel}失败：` : ""}${errMsg}`, {
+        type: "error",
         actionLabel: onRetry ? "重试" : "",
         onAction: onRetry || null,
       });
     }
     return { ok: false, data: {}, raw: null, error: errMsg };
+  } finally {
+    if (actToken !== null) endGlobalActivity(actToken);
   }
 }
 

@@ -27,6 +27,7 @@ export function mountShell() {
   const root = document.getElementById("app");
   if (!root) return;
   root.innerHTML = `
+    <div id="gb-top-progress" class="gb-top-progress" aria-hidden="true"><div class="gb-top-progress-bar"></div></div>
     <div class="gb-layout gb-shell">
       <div id="gb-sb-backdrop" class="gb-sb-backdrop" aria-hidden="true"></div>
       <aside class="gb-sidebar" id="gb-sidebar-host" aria-label="侧边栏导航"></aside>

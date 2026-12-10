@@ -12,6 +12,7 @@ import {
   getFocusableElements,
   manageDialogFocus,
   openConfirmDialog,
+  withButtonBusy,
 } from "./ui/common.js";
 import { escapeHtml, renderMdCached, sanitizeHexColor } from "./ui/markdown.js";
 import { setThreadDraft } from "./ui/state.js";
@@ -63,7 +64,7 @@ export async function openTierCardModal({ app, state, renderModalHost, showToast
     app,
     "app_insights",
     { action: "ai_work_tier_card", days: safeDays },
-    { silent: true }
+    { silent: true, trackActivity: true, actionLabel: `测算近 ${safeDays} 天协作段位卡` }
   );
   if (!state.modal || state.modal.kind !== "tier_card" || state.modal.days !== safeDays) return;
   state.modal.loading = false;
@@ -931,7 +932,7 @@ export function renderModal(state) {
         <div class="gb-modal-foot">
           <span></span>
           <div style="display:flex;gap:6px;">
-            <button type="button" id="m-hl-refresh" class="gb-btn">🔄 重新体检（含配额）</button>
+            <button type="button" id="m-hl-refresh" class="gb-btn ${state.modal.loading ? "is-busy" : ""}" ${state.modal.loading ? "disabled" : ""}>${state.modal.loading ? `<span class="gb-spinner" aria-hidden="true"></span><span>体检与配额刷新中…</span>` : "🔄 重新体检（含配额）"}</button>
             <button type="button" id="btn-m-cancel" class="gb-btn gb-btn-primary">完成</button>
           </div>
         </div>
@@ -947,8 +948,9 @@ export function renderModal(state) {
         <div class="gb-modal-head">
           <span id="gb-modal-title" class="gb-row-inline">${icon("sparkles", 15)}<span>AI 协作流派与五维段位鉴定卡（100% 本地脱敏）</span></span>
           <div style="display:flex;gap:6px;align-items:center;">
-            <button type="button" class="gb-mini-btn ${curDays === 7 ? "active" : ""}" data-tier-days="7" style="${curDays === 7 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 7 天</button>
-            <button type="button" class="gb-mini-btn ${curDays === 30 ? "active" : ""}" data-tier-days="30" style="${curDays === 30 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 30 天</button>
+            ${state.modal.loading && card ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>刷新中…</span></span>` : ""}
+            <button type="button" class="gb-mini-btn ${curDays === 7 ? "active" : ""}" data-tier-days="7" ${state.modal.loading ? "disabled" : ""} style="${curDays === 7 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 7 天</button>
+            <button type="button" class="gb-mini-btn ${curDays === 30 ? "active" : ""}" data-tier-days="30" ${state.modal.loading ? "disabled" : ""} style="${curDays === 30 ? "border-color:var(--accent);color:var(--accent);" : ""}">近 30 天</button>
             <button type="button" id="btn-m-close" class="gb-mini-btn" aria-label="关闭弹窗">✕</button>
           </div>
         </div>
@@ -959,7 +961,7 @@ export function renderModal(state) {
               : state.modal.error && !card
               ? `<div role="alert" style="padding:12px;border-radius:10px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.4);color:#FCA5A5;font-size:12.5px;">⚠️ ${escapeHtml(state.modal.error)}</div>`
               : card
-              ? `<div id="gb-tier-card-poster" style="padding:18px 20px;border-radius:16px;background:linear-gradient(135deg,#0B1120 0%,#151E36 60%,#1B1433 100%);border:1.5px solid ${accent};color:#F8FAFC;display:flex;flex-direction:column;gap:14px;box-shadow:0 12px 32px rgba(0,0,0,0.32);">
+              ? `<div id="gb-tier-card-poster" class="${state.modal.loading ? "gb-is-dimmed" : ""}" style="padding:18px 20px;border-radius:16px;background:linear-gradient(135deg,#0B1120 0%,#151E36 60%,#1B1433 100%);border:1.5px solid ${accent};color:#F8FAFC;display:flex;flex-direction:column;gap:14px;box-shadow:0 12px 32px rgba(0,0,0,0.32);">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                       <span style="padding:3px 10px;border-radius:99px;background:rgba(255,255,255,0.1);color:${accent};font-weight:800;font-size:12.5px;">🏆 ${escapeHtml(card.tierTitle)}</span>
@@ -1154,13 +1156,13 @@ export function renderModal(state) {
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
               ${
                 hasUpdate && !pendingVer && info.canAutoUpdate
-                  ? `<button type="button" id="btn-upd-apply" class="gb-btn gb-btn-primary" ${state.updateInstalling ? "disabled" : ""}>
-                      ${icon(state.updateInstalling ? "clock" : "download", 14)}<span>${state.updateInstalling ? "正在下载并校验 SHA-256…" : `⚡ 一键下载更新到 v${escapeHtml(latest.version)}`}</span>
+                  ? `<button type="button" id="btn-upd-apply" class="gb-btn gb-btn-primary ${state.updateInstalling ? "is-busy" : ""}" ${state.updateInstalling ? "disabled" : ""}>
+                      ${state.updateInstalling ? `<span class="gb-spinner" aria-hidden="true"></span>` : icon("download", 14)}<span>${state.updateInstalling ? "正在下载并校验 SHA-256…" : `⚡ 一键下载更新到 v${escapeHtml(latest.version)}`}</span>
                     </button>`
                   : ""
               }
-              <button type="button" id="btn-upd-check" class="gb-btn" ${state.updateChecking || state.updateInstalling ? "disabled" : ""}>
-                ${icon("refresh", 13)}<span>${state.updateChecking ? "正在检查…" : "立即检查更新"}</span>
+              <button type="button" id="btn-upd-check" class="gb-btn ${state.updateChecking ? "is-busy" : ""}" ${state.updateChecking || state.updateInstalling ? "disabled" : ""}>
+                ${state.updateChecking ? `<span class="gb-spinner" aria-hidden="true"></span>` : icon("refresh", 13)}<span>${state.updateChecking ? "正在检查…" : "立即检查更新"}</span>
               </button>
               ${
                 hasUpdate && !pendingVer
@@ -1527,27 +1529,29 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
     };
     host.querySelector("#m-role-token-btn")?.addEventListener("click", runImportRoleCard);
 
-    host.querySelector("#btn-b-share-card")?.addEventListener("click", async () => {
+    host.querySelector("#btn-b-share-card")?.addEventListener("click", (ev) => {
       syncDraft();
       const bid = state.modal.botId;
-      const res = await callTool(
-        app,
-        "app_manage_bot",
-        { action: "export_card", botId: bid },
-        { actionLabel: "生成角色分享卡", showToast }
-      );
-      if (!res.ok) return;
-      state.modal.exportedRoleCard = {
-        token: res.data?.token || "",
-        shareSnippet: res.data?.shareSnippet || res.data?.token || "",
-      };
-      try {
-        await navigator.clipboard?.writeText(state.modal.exportedRoleCard.shareSnippet);
-        showToast("🪪 已生成灵魂分享卡并复制推荐文案+口令到剪贴板！");
-      } catch {
-        showToast("🪪 已生成灵魂分享卡，可复制下方口令发给同事！");
-      }
-      renderModalHost();
+      void withButtonBusy(ev.currentTarget, "生成中…", async () => {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          { action: "export_card", botId: bid },
+          { actionLabel: "生成角色分享卡", showToast }
+        );
+        if (!res.ok) return;
+        state.modal.exportedRoleCard = {
+          token: res.data?.token || "",
+          shareSnippet: res.data?.shareSnippet || res.data?.token || "",
+        };
+        try {
+          await navigator.clipboard?.writeText(state.modal.exportedRoleCard.shareSnippet);
+          showToast("🪪 已生成灵魂分享卡并复制推荐文案+口令到剪贴板！");
+        } catch {
+          showToast("🪪 已生成灵魂分享卡，可复制下方口令发给同事！");
+        }
+        renderModalHost();
+      });
     });
     host.querySelector("#btn-copy-role-snippet")?.addEventListener("click", async () => {
       const txt = state.modal.exportedRoleCard?.shareSnippet || "";
@@ -1684,13 +1688,15 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       })
     );
 
-    host.querySelector("#btn-rt-now")?.addEventListener("click", async () => {
+    host.querySelector("#btn-rt-now")?.addEventListener("click", (ev) => {
       const bid = state.modal.botId;
-      const res = await callTool(app, "app_manage_bot", { action: "run_routine_now", botId: bid }, { actionLabel: "立即试跑", showToast });
-      if (!res.ok) return;
-      closeModal();
-      await selectThread(bid, false, true);
-      showToast("⏰ 已触发立即执行例行任务！");
+      void withButtonBusy(ev.currentTarget, "试跑中…", async () => {
+        const res = await callTool(app, "app_manage_bot", { action: "run_routine_now", botId: bid }, { actionLabel: "立即试跑", showToast });
+        if (!res.ok) return;
+        closeModal();
+        await selectThread(bid, false, true);
+        showToast("⏰ 已触发立即执行例行任务！");
+      });
     });
 
     host.querySelector("#btn-b-save")?.addEventListener("click", async (ev) => {
@@ -1746,14 +1752,16 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       ["#btn-b-pin", "toggle_pin", "已更新置顶"],
       ["#btn-b-arch", "toggle_archive", "已更新归档状态"],
     ]) {
-      host.querySelector(id)?.addEventListener("click", async () => {
+      host.querySelector(id)?.addEventListener("click", (ev) => {
         const bid = state.modal.botId;
-        const res = await callTool(app, "app_manage_bot", { action: act, botId: bid }, { actionLabel: "更新角色状态", showToast });
-        if (!res.ok) return;
-        closeModal();
-        await refreshBootstrap();
-        renderAll();
-        showToast(msg);
+        void withButtonBusy(ev.currentTarget, "处理中…", async () => {
+          const res = await callTool(app, "app_manage_bot", { action: act, botId: bid }, { actionLabel: "更新角色状态", showToast });
+          if (!res.ok) return;
+          closeModal();
+          await refreshBootstrap();
+          renderAll();
+          showToast(msg);
+        });
       });
     }
 
@@ -1942,10 +1950,16 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       });
     });
     host.querySelector("#m-hl-refresh")?.addEventListener("click", async () => {
+      if (state.modal.loading) return;
       state.modal.loading = true;
       state.modal.error = "";
       renderModalHost();
-      const res = await callTool(app, "app_health", { action: "check", forceRefresh: true }, { silent: true });
+      const res = await callTool(
+        app,
+        "app_health",
+        { action: "check", forceRefresh: true },
+        { silent: true, trackActivity: true, actionLabel: "重新体检与刷新配额" }
+      );
       if (!state.modal || state.modal.kind !== "health") return;
       state.modal.loading = false;
       if (!res.ok) {
@@ -1959,13 +1973,15 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       }
       renderModalHost();
     });
-    host.querySelector("#m-hl-missed")?.addEventListener("click", async () => {
-      const res = await callTool(app, "app_health", { action: "run_missed_routines" }, { actionLabel: "补跑例行任务", showToast });
-      if (!res.ok) return;
-      closeModal();
-      await refreshBootstrap();
-      renderAll();
-      showToast(`⏰ 已后台补跑：${(res.data?.started || []).join("、")}`);
+    host.querySelector("#m-hl-missed")?.addEventListener("click", (ev) => {
+      void withButtonBusy(ev.currentTarget, "补跑中…", async () => {
+        const res = await callTool(app, "app_health", { action: "run_missed_routines" }, { actionLabel: "补跑例行任务", showToast });
+        if (!res.ok) return;
+        closeModal();
+        await refreshBootstrap();
+        renderAll();
+        showToast(`⏰ 已后台补跑：${(res.data?.started || []).join("、")}`);
+      });
     });
   }
 
@@ -2041,12 +2057,14 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
     const latestVer = info.latest?.version || curVer;
     const manualGuide = info.manualGuide || buildManualUpgradeGuide({ version: latestVer });
 
-    host.querySelector("#btn-upd-ack-whats-new")?.addEventListener("click", async () => {
-      const res = await callTool(app, "app_studio_config", { action: "ack_whats_new", version: curVer }, { silent: true });
-      if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
-      else if (state.updateInfo) state.updateInfo.shouldShowWhatsNew = false;
-      state.modal = null;
-      renderAll?.();
+    host.querySelector("#btn-upd-ack-whats-new")?.addEventListener("click", (ev) => {
+      void withButtonBusy(ev.currentTarget, "进入中…", async () => {
+        const res = await callTool(app, "app_studio_config", { action: "ack_whats_new", version: curVer }, { silent: true });
+        if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+        else if (state.updateInfo) state.updateInfo.shouldShowWhatsNew = false;
+        state.modal = null;
+        renderAll?.();
+      });
     });
 
     host.querySelector("#btn-upd-switch-check")?.addEventListener("click", async () => {
@@ -2064,7 +2082,12 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       state.updateInstallError = "";
       renderModalHost();
       try {
-        const res = await callTool(app, "app_studio_config", { action: "check_update", force: true }, { silent: true });
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "check_update", force: true },
+          { silent: true, trackActivity: true, actionLabel: "检查版本更新" }
+        );
         if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
         if (!res.ok) {
           state.updateInstallError = res.error || res.data?.error || "检查更新失败";
@@ -2086,7 +2109,12 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       state.updateInstallError = "";
       renderModalHost();
       try {
-        const res = await callTool(app, "app_studio_config", { action: "apply_update" }, { silent: true });
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "apply_update" },
+          { silent: true, trackActivity: true, actionLabel: "下载并校验新版安装包" }
+        );
         if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
         if (!res.ok || res.data?.ok === false) {
           state.updateInstallError = res.data?.error || res.error || "自动更新失败，请使用下方兜底升级方式";
@@ -2102,18 +2130,20 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       }
     });
 
-    host.querySelector("#btn-upd-dismiss")?.addEventListener("click", async () => {
+    host.querySelector("#btn-upd-dismiss")?.addEventListener("click", (ev) => {
       if (!info.latest?.version) return;
-      const res = await callTool(
-        app,
-        "app_studio_config",
-        { action: "update_prefs", dismissVersion: info.latest.version },
-        { actionLabel: "忽略此版本提醒", showToast }
-      );
-      if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
-      state.modal = null;
-      renderAll?.();
-      showToast(`已暂不提醒 v${info.latest.version}，随时可在 DIY → 版本与更新 中查看`);
+      void withButtonBusy(ev.currentTarget, "处理中…", async () => {
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "update_prefs", dismissVersion: info.latest.version },
+          { actionLabel: "忽略此版本提醒", showToast }
+        );
+        if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+        state.modal = null;
+        renderAll?.();
+        showToast(`已暂不提醒 v${info.latest.version}，随时可在 DIY → 版本与更新 中查看`);
+      });
     });
 
     host.querySelector("#btn-upd-goto-diy")?.addEventListener("click", () => {

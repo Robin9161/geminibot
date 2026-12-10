@@ -11,6 +11,7 @@ import {
   renderViewFeedback,
   scrollToBottom,
   showToast,
+  withButtonBusy,
 } from "./common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached, sanitizeImageSrc } from "./markdown.js";
 import { setCachedThreadSnapshot } from "./state.js";
@@ -57,6 +58,46 @@ function buildCommittedSig(state) {
   return parts.join("|");
 }
 
+function formatElapsedSec(startedAtMs) {
+  const sec = Math.max(0, Math.floor((Date.now() - Number(startedAtMs || Date.now())) / 1000));
+  if (sec < 60) return `已等待 ${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `已等待 ${m}m ${s}s`;
+}
+
+let streamElapsedTimer = null;
+
+function stopStreamElapsedTicker() {
+  if (streamElapsedTimer !== null) {
+    clearInterval(streamElapsedTimer);
+    streamElapsedTimer = null;
+  }
+}
+
+function ensureStreamElapsedTicker() {
+  if (typeof document === "undefined") return;
+  if (streamElapsedTimer !== null) return;
+  const tick = () => {
+    if (typeof document === "undefined") {
+      stopStreamElapsedTicker();
+      return;
+    }
+    const el = document.querySelector("[data-streaming-bubble]");
+    if (!el || !el.isConnected) {
+      stopStreamElapsedTicker();
+      return;
+    }
+    const startMs = Number(el.dataset.startedAt || 0);
+    const out = el.querySelector("[data-stream-elapsed]");
+    if (out && startMs > 0) {
+      out.textContent = formatElapsedSec(startMs);
+    }
+  };
+  streamElapsedTimer = setInterval(tick, 1000);
+  if (typeof streamElapsedTimer?.unref === "function") streamElapsedTimer.unref();
+}
+
 function buildStreamingInnerHtml(j, ent, state) {
   const safeJobScreen = sanitizeImageSrc(j.screenPreview);
   const streamHtml = j.streamText
@@ -64,12 +105,16 @@ function buildStreamingInnerHtml(j, ent, state) {
         loadedRemoteUrls: state.loadedRemoteImages,
       })
     : "";
+  const modelTag = j.modelId || j.modelUsed || "";
+  const startedAt = Number(j.startedAt || j.createdAt || Date.now());
   return `
     <div class="gb-avatar-slot" data-stream-avatar="1">${renderAvatarHtml(j, 30, true)}</div>
     <div class="gb-msg-content">
       <div class="gb-msg-meta">
         <strong data-stream-bot-name="1" style="color:var(--fg-0);">${escapeHtml(j.botName || ent.name)}</strong>
-        <span data-stream-phase="1" style="color:var(--accent);">${escapeHtml(j.phaseLabel || "正在思考…")}</span>
+        ${modelTag ? `<span class="gb-badge-sm" data-stream-model="1">${escapeHtml(modelTag)}</span>` : ""}
+        <span data-stream-phase="1" class="gb-row-inline" style="gap:5px;color:var(--accent);"><span class="gb-spinner" aria-hidden="true"></span><span>${escapeHtml(j.phaseLabel || "正在思考…")}</span></span>
+        <span class="gb-thinking-elapsed" data-stream-elapsed="1">${escapeHtml(formatElapsedSec(startedAt))}</span>
         <span data-stream-queued="1">${j.queuedCount ? `· 队列待答 +${j.queuedCount}` : ""}</span>
         <button type="button" id="btn-stop-live" class="gb-mini-btn">停止</button>
       </div>
@@ -102,19 +147,24 @@ function bindLinksAndImages(container, app, state) {
 
 function bindStopButton(streamEl, ctx) {
   const { app, state } = ctx;
-  streamEl?.querySelector("#btn-stop-live")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_stop_job",
-      { threadId: state.activeThreadId },
-      { actionLabel: "停止生成", showToast }
-    );
-    if (!res.ok) return;
-    state.activeJob = null;
-    renderMessagesDOM(ctx);
-    renderPipeRailDOM(ctx);
-    renderHeaderDOM(ctx);
-  });
+  const stopBtn = streamEl?.querySelector("#btn-stop-live");
+  stopBtn?.addEventListener("click", () =>
+    void withButtonBusy(stopBtn, "停止中…", async () => {
+      const res = await callTool(
+        app,
+        "app_stop_job",
+        { threadId: state.activeThreadId },
+        { actionLabel: "停止生成", showToast }
+      );
+      if (!res.ok) return;
+      state.activeJob = null;
+      stopStreamElapsedTicker();
+      renderMessagesDOM(ctx);
+      renderPipeRailDOM(ctx);
+      renderHeaderDOM(ctx);
+      showToast("⏹ 已停止本轮生成");
+    })
+  );
 }
 
 export function updateStreamingBubbleDOM(streamEl, j, ent, ctx) {
@@ -131,9 +181,15 @@ export function updateStreamingBubbleDOM(streamEl, j, ent, ctx) {
 
   const phaseEl = streamEl.querySelector("[data-stream-phase]");
   const nextPhase = j.phaseLabel || "正在思考…";
-  if (phaseEl && phaseEl.textContent !== nextPhase) {
-    phaseEl.textContent = nextPhase;
+  if (phaseEl && phaseEl.dataset.phaseText !== nextPhase) {
+    phaseEl.dataset.phaseText = nextPhase;
+    phaseEl.innerHTML = `<span class="gb-spinner" aria-hidden="true"></span><span>${escapeHtml(nextPhase)}</span>`;
   }
+  const startMs = Number(j.startedAt || j.createdAt || streamEl.dataset.startedAt || Date.now());
+  streamEl.dataset.startedAt = String(startMs);
+  const elapsedEl = streamEl.querySelector("[data-stream-elapsed]");
+  if (elapsedEl) elapsedEl.textContent = formatElapsedSec(startMs);
+  ensureStreamElapsedTicker();
 
   const queuedEl = streamEl.querySelector("[data-stream-queued]");
   const nextQueued = j.queuedCount ? `· 队列待答 +${j.queuedCount}` : "";
@@ -277,17 +333,19 @@ export function renderHeaderDOM(ctx) {
     openDrawerFor({ tab: "memories" });
     renderHeaderDOM(ctx);
   });
-  host.querySelector("#btn-topic-div")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_msg_action",
-      { action: "insert_divider", threadId: ent.id },
-      { actionLabel: "开启新话题", showToast }
-    );
-    if (!res.ok) return;
-    state.forceFullPoll = true;
-    await selectThread(ent.id, false, true);
-    showToast("🌿 已开启新话题起点（历史可查阅，上下文已重置）");
+  host.querySelector("#btn-topic-div")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "开启中…", async () => {
+      const res = await callTool(
+        app,
+        "app_msg_action",
+        { action: "insert_divider", threadId: ent.id },
+        { actionLabel: "开启新话题", showToast }
+      );
+      if (!res.ok) return;
+      state.forceFullPoll = true;
+      await selectThread(ent.id, false, true);
+      showToast("🌿 已开启新话题起点（历史可查阅，上下文已重置）");
+    });
   });
   host.querySelector("#btn-tog-drawer")?.addEventListener("click", () => {
     if (state.drawerOpen) {
@@ -355,49 +413,56 @@ export function renderPipeRailDOM(ctx) {
   }`;
 
   host.querySelectorAll("[data-pipe-bp]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "…", async () => {
+        const res = await callTool(
+          app,
+          "app_manage_group",
+          { action: "toggle_pause_node", groupId: ent.id, botId: b.dataset.pipeBp },
+          { actionLabel: "切换流水线断点", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        renderPipeRailDOM(ctx);
+        showToast("已切换流水线拍板断点");
+      })
+    )
+  );
+  host.querySelector("#btn-pipe-go")?.addEventListener("click", (ev) =>
+    void withButtonBusy(ev.currentTarget, "继续中…", async () => {
+      const fb = host.querySelector("#inp-pipe-fb")?.value.trim() || "";
       const res = await callTool(
         app,
-        "app_manage_group",
-        { action: "toggle_pause_node", groupId: ent.id, botId: b.dataset.pipeBp },
-        { actionLabel: "切换流水线断点", showToast }
+        "app_pipeline_control",
+        { groupId: ent.id, action: "approve", feedbackText: fb },
+        { actionLabel: "继续流水线", showToast }
       );
       if (!res.ok) return;
-      await refreshBootstrap();
+      if (state.activeJob) {
+        state.activeJob.status = "running";
+        state.activeJob.pausedState = null;
+      }
       renderPipeRailDOM(ctx);
-      showToast("已切换流水线拍板断点");
+      renderMessagesDOM(ctx);
+      schedulePoll?.();
+      showToast("✅ 已通过并交给下一棒处理");
     })
   );
-  host.querySelector("#btn-pipe-go")?.addEventListener("click", async () => {
-    const fb = host.querySelector("#inp-pipe-fb")?.value.trim() || "";
-    const res = await callTool(
-      app,
-      "app_pipeline_control",
-      { groupId: ent.id, action: "approve", feedbackText: fb },
-      { actionLabel: "继续流水线", showToast }
-    );
-    if (!res.ok) return;
-    if (state.activeJob) {
-      state.activeJob.status = "running";
-      state.activeJob.pausedState = null;
-    }
-    renderPipeRailDOM(ctx);
-    renderMessagesDOM(ctx);
-    schedulePoll?.();
-  });
-  host.querySelector("#btn-pipe-stop")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_pipeline_control",
-      { groupId: ent.id, action: "cancel" },
-      { actionLabel: "结束流水线", showToast }
-    );
-    if (!res.ok) return;
-    state.activeJob = null;
-    renderPipeRailDOM(ctx);
-    renderMessagesDOM(ctx);
-    showToast("已在当前节点结束本轮流水线");
-  });
+  host.querySelector("#btn-pipe-stop")?.addEventListener("click", (ev) =>
+    void withButtonBusy(ev.currentTarget, "结束中…", async () => {
+      const res = await callTool(
+        app,
+        "app_pipeline_control",
+        { groupId: ent.id, action: "cancel" },
+        { actionLabel: "结束流水线", showToast }
+      );
+      if (!res.ok) return;
+      state.activeJob = null;
+      renderPipeRailDOM(ctx);
+      renderMessagesDOM(ctx);
+      showToast("已在当前节点结束本轮流水线");
+    })
+  );
 }
 
 export async function loadOlderMessages(ctx) {
@@ -478,11 +543,36 @@ export function renderMessagesDOM(ctx) {
   const sameThread = inner.dataset.renderedThread === String(state.activeThreadId || "");
   const sameCommitted = sameThread && inner.dataset.committedSig === committedSig;
 
+  const showSendingPlaceholder = Boolean(
+    !state.activeJob && state.chatSending && state.chatSendingThreadId === state.activeThreadId
+  );
+
   // 局部流式气泡增量 DOM 更新：不销毁历史消息节点，也不重建流式气泡容器本身
   if (sameCommitted) {
+    const existingSending = inner.querySelector("[data-sending-bubble]");
+    if (!showSendingPlaceholder && existingSending) existingSending.remove();
+
     const existingStream = inner.querySelector("[data-streaming-bubble]");
     if (!state.activeJob) {
-      if (existingStream) existingStream.remove();
+      if (existingStream) {
+        existingStream.remove();
+        stopStreamElapsedTicker();
+      }
+      if (showSendingPlaceholder && !existingSending) {
+        const sDiv = document.createElement("div");
+        sDiv.className = "gb-msg bot";
+        sDiv.style.marginTop = "12px";
+        sDiv.setAttribute("data-sending-bubble", "1");
+        sDiv.innerHTML = `<div class="gb-avatar-slot">${renderAvatarHtml(ent, 30, true)}</div>
+          <div class="gb-msg-content">
+            <div class="gb-msg-meta">
+              <strong style="color:var(--fg-0);">${escapeHtml(ent.name)}</strong>
+              <span class="gb-row-inline" style="gap:5px;color:var(--accent);"><span class="gb-spinner" aria-hidden="true"></span><span>正在提交并连接伙伴…</span></span>
+            </div>
+            <div class="gb-shimmer"></div>
+          </div>`;
+        inner.appendChild(sDiv);
+      }
       return;
     }
     if (existingStream) {
@@ -494,10 +584,12 @@ export function renderMessagesDOM(ctx) {
     streamDiv.style.marginTop = "12px";
     streamDiv.setAttribute("data-streaming-bubble", "1");
     streamDiv.dataset.lastStreamText = String(state.activeJob.streamText || "");
+    streamDiv.dataset.startedAt = String(state.activeJob.startedAt || state.activeJob.createdAt || Date.now());
     streamDiv.innerHTML = buildStreamingInnerHtml(state.activeJob, ent, state);
     inner.appendChild(streamDiv);
     bindStopButton(streamDiv, ctx);
     bindLinksAndImages(streamDiv, app, state);
+    ensureStreamElapsedTicker();
     return;
   }
 
@@ -705,8 +797,8 @@ export function renderMessagesDOM(ctx) {
                   <button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-fwd="${i}">${icon("arrowRight", 11)}<span>转发</span></button>
                   <button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-pin="${i}">${icon("pin", 11)}<span>看板</span></button>
                   ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-cvs="${i}">${icon("fileText", 11)}<span>画布</span></button>` : ""}
-                  ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-alt="${i}">${icon("brain", 11)}<span>对比</span></button>` : ""}
-                  ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;color:var(--accent);" data-act-blind="${i}">${icon("sparkles", 11)}<span>盲盒PK</span></button>` : ""}
+                  ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-alt="${i}" ${isComparing ? "disabled" : ""}>${icon("brain", 11)}<span>${isComparing ? "对比中…" : "对比"}</span></button>` : ""}
+                  ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;color:var(--accent);" data-act-blind="${i}" ${isBlindPkRunning ? "disabled" : ""}>${icon("sparkles", 11)}<span>${isBlindPkRunning ? "召唤中…" : "盲盒PK"}</span></button>` : ""}
                   ${!isUser ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-art="${i}">${icon("star", 11)}<span>存成品</span></button>` : ""}
                   <button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-copy="${i}">${icon("copy", 11)}<span>复制</span></button>
                   ${i >= msgs.length - 2 ? `<button type="button" class="gb-hbar-btn gb-row-inline" style="gap:4px;" data-act-regen="${i}">${icon("refresh", 11)}<span>重说</span></button>` : ""}
@@ -805,9 +897,23 @@ export function renderMessagesDOM(ctx) {
 
   if (state.activeJob) {
     const j = state.activeJob;
+    const startedAt = Number(j.startedAt || j.createdAt || Date.now());
     htmlParts.push(`
-      <div class="gb-msg bot" style="margin-top:12px;" data-streaming-bubble="1" data-last-stream-text="${escapeHtml(j.streamText || "")}">
+      <div class="gb-msg bot" style="margin-top:12px;" data-streaming-bubble="1" data-started-at="${startedAt}" data-last-stream-text="${escapeHtml(j.streamText || "")}">
         ${buildStreamingInnerHtml(j, ent, state)}
+      </div>
+    `);
+  } else if (showSendingPlaceholder) {
+    htmlParts.push(`
+      <div class="gb-msg bot" style="margin-top:12px;" data-sending-bubble="1">
+        <div class="gb-avatar-slot">${renderAvatarHtml(ent, 30, true)}</div>
+        <div class="gb-msg-content">
+          <div class="gb-msg-meta">
+            <strong style="color:var(--fg-0);">${escapeHtml(ent.name)}</strong>
+            <span class="gb-row-inline" style="gap:5px;color:var(--accent);"><span class="gb-spinner" aria-hidden="true"></span><span>正在提交并连接伙伴…</span></span>
+          </div>
+          <div class="gb-shimmer"></div>
+        </div>
       </div>
     `);
   }
@@ -815,6 +921,8 @@ export function renderMessagesDOM(ctx) {
   inner.innerHTML = htmlParts.join("");
   inner.dataset.renderedThread = String(state.activeThreadId || "");
   inner.dataset.committedSig = committedSig;
+  if (state.activeJob) ensureStreamElapsedTicker();
+  else stopStreamElapsedTicker();
 
   inner.querySelector("#btn-load-older")?.addEventListener("click", () => {
     void loadOlderMessages(ctx);
@@ -833,7 +941,7 @@ export function renderMessagesDOM(ctx) {
     })
   );
   inner.querySelectorAll("[data-wval]").forEach((b) =>
-    b.addEventListener("click", () => sendText(b.dataset.wval))
+    b.addEventListener("click", () => void withButtonBusy(b, "发送中…", () => sendText(b.dataset.wval)))
   );
   inner.querySelectorAll("[data-open-doc]").forEach((b) =>
     b.addEventListener("click", () => openDrawerFor({ relPath: b.dataset.openDoc }))
@@ -851,45 +959,49 @@ export function renderMessagesDOM(ctx) {
     })
   );
   inner.querySelectorAll("[data-act-pin]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.actPin)];
-      if (!m) return;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        {
-          action: "pin_topic",
-          title: m.text.split(/\n+/)[0].replace(/[#*>]/g, "").slice(0, 44),
-          text: m.text,
-        },
-        { actionLabel: "存入看板", showToast }
-      );
-      if (!res.ok) return;
-      await Promise.all([refreshDrawerIndex(), refreshBootstrap()]);
-      showToast("📌 已存入看板！");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "存入中…", async () => {
+        const m = msgs[Number(b.dataset.actPin)];
+        if (!m) return;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          {
+            action: "pin_topic",
+            title: m.text.split(/\n+/)[0].replace(/[#*>]/g, "").slice(0, 44),
+            text: m.text,
+          },
+          { actionLabel: "存入看板", showToast }
+        );
+        if (!res.ok) return;
+        await Promise.all([refreshDrawerIndex(), refreshBootstrap()]);
+        showToast("📌 已存入看板！");
+      })
+    )
   );
   inner.querySelectorAll("[data-act-art]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.actArt)];
-      if (!m) return;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        {
-          action: "save_artifact",
-          threadId: state.activeThreadId,
-          sourceRoleId: m.botId || "",
-          sourceRoleName: m.senderName || ent.name,
-          text: m.text,
-        },
-        { actionLabel: "存成品", showToast }
-      );
-      if (!res.ok) return;
-      await Promise.all([refreshDrawerIndex(), refreshBootstrap()]);
-      if (state.drawerOpen) openDrawerFor({ tab: "artifacts" });
-      showToast("⭐ 已采纳存入「成品库」！");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "保存中…", async () => {
+        const m = msgs[Number(b.dataset.actArt)];
+        if (!m) return;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          {
+            action: "save_artifact",
+            threadId: state.activeThreadId,
+            sourceRoleId: m.botId || "",
+            sourceRoleName: m.senderName || ent.name,
+            text: m.text,
+          },
+          { actionLabel: "存成品", showToast }
+        );
+        if (!res.ok) return;
+        await Promise.all([refreshDrawerIndex(), refreshBootstrap()]);
+        if (state.drawerOpen) openDrawerFor({ tab: "artifacts" });
+        showToast("⭐ 已采纳存入「成品库」！");
+      })
+    )
   );
   inner.querySelectorAll("[data-act-fwd]").forEach((b) =>
     b.addEventListener("click", () => {
@@ -916,7 +1028,7 @@ export function renderMessagesDOM(ctx) {
   inner.querySelectorAll("[data-act-alt]").forEach((b) =>
     b.addEventListener("click", async () => {
       const m = msgs[Number(b.dataset.actAlt)];
-      if (!m) return;
+      if (!m || state.altComparingIds.has(m.id)) return;
       const altModelId = String(m.modelUsed || "").includes("claude")
         ? "gemini-4-neon-medium"
         : "claude-sonnet-5-5-medium";
@@ -937,28 +1049,30 @@ export function renderMessagesDOM(ctx) {
     })
   );
   inner.querySelectorAll("[data-adopt-alt]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.adoptAlt)];
-      if (!m?.altReply) return;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        { action: "adopt_alt", threadId: state.activeThreadId, msgId: m.id },
-        { actionLabel: "采纳对比版", showToast }
-      );
-      if (!res.ok) return;
-      if (res.data?.msg) Object.assign(m, res.data.msg);
-      delete m.altReply;
-      state.forceFullPoll = true;
-      renderMessagesDOM(ctx);
-      showToast("✅ 已采纳对比版作为正式回复");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "采纳中…", async () => {
+        const m = msgs[Number(b.dataset.adoptAlt)];
+        if (!m?.altReply) return;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          { action: "adopt_alt", threadId: state.activeThreadId, msgId: m.id },
+          { actionLabel: "采纳对比版", showToast }
+        );
+        if (!res.ok) return;
+        if (res.data?.msg) Object.assign(m, res.data.msg);
+        delete m.altReply;
+        state.forceFullPoll = true;
+        renderMessagesDOM(ctx);
+        showToast("✅ 已采纳对比版作为正式回复");
+      })
+    )
   );
   inner.querySelectorAll("[data-act-blind]").forEach((b) =>
     b.addEventListener("click", async () => {
       const m = msgs[Number(b.dataset.actBlind)];
-      if (!m) return;
       state.blindPkRunningIds ||= new Set();
+      if (!m || state.blindPkRunningIds.has(m.id)) return;
       state.blindPkRunningIds.add(m.id);
       renderMessagesDOM(ctx);
       try {
@@ -979,66 +1093,72 @@ export function renderMessagesDOM(ctx) {
     })
   );
   inner.querySelectorAll("[data-blind-vote]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.blindVote)];
-      const vote = b.dataset.vote;
-      if (!m || !vote) return;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        { action: "blind_pk_vote", threadId: state.activeThreadId, msgId: m.id, vote },
-        { actionLabel: "盲盒投票揭晓", showToast }
-      );
-      if (!res.ok) return;
-      if (res.data?.blindPk) m.blindPk = res.data.blindPk;
-      if (res.data?.blindPkStats) state.blindPkStats = res.data.blindPkStats;
-      renderMessagesDOM(ctx);
-      const winModel = res.data?.blindPk?.winnerModelId;
-      showToast(winModel ? `🎉 揭晓！你盲选胜出的是 ${winModel}` : "🤝 揭晓！本局记为旗鼓相当");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "揭晓中…", async () => {
+        const m = msgs[Number(b.dataset.blindVote)];
+        const vote = b.dataset.vote;
+        if (!m || !vote) return;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          { action: "blind_pk_vote", threadId: state.activeThreadId, msgId: m.id, vote },
+          { actionLabel: "盲盒投票揭晓", showToast }
+        );
+        if (!res.ok) return;
+        if (res.data?.blindPk) m.blindPk = res.data.blindPk;
+        if (res.data?.blindPkStats) state.blindPkStats = res.data.blindPkStats;
+        renderMessagesDOM(ctx);
+        const winModel = res.data?.blindPk?.winnerModelId;
+        showToast(winModel ? `🎉 揭晓！你盲选胜出的是 ${winModel}` : "🤝 揭晓！本局记为旗鼓相当");
+      })
+    )
   );
   inner.querySelectorAll("[data-adopt-blind]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.adoptBlind)];
-      if (!m?.blindPk) return;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        { action: "adopt_blind_pk", threadId: state.activeThreadId, msgId: m.id },
-        { actionLabel: "采纳盲测挑战版", showToast }
-      );
-      if (!res.ok) return;
-      if (res.data?.msg) Object.assign(m, res.data.msg);
-      state.forceFullPoll = true;
-      renderMessagesDOM(ctx);
-      showToast("🏆 已采纳盲测挑战版作为正式回复！");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "采纳中…", async () => {
+        const m = msgs[Number(b.dataset.adoptBlind)];
+        if (!m?.blindPk) return;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          { action: "adopt_blind_pk", threadId: state.activeThreadId, msgId: m.id },
+          { actionLabel: "采纳盲测挑战版", showToast }
+        );
+        if (!res.ok) return;
+        if (res.data?.msg) Object.assign(m, res.data.msg);
+        state.forceFullPoll = true;
+        renderMessagesDOM(ctx);
+        showToast("🏆 已采纳盲测挑战版作为正式回复！");
+      })
+    )
   );
   inner.querySelectorAll("[data-craft-fb]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const m = msgs[Number(b.dataset.craftFb)];
-      if (!m) return;
-      const fb = b.dataset.fb;
-      const res = await callTool(
-        app,
-        "app_msg_action",
-        {
-          action: "craft_feedback",
-          threadId: state.activeThreadId,
-          msgId: m.id,
-          sourceRoleId: m.botId || state.activeThreadId,
-          feedback: fb,
-          text: m.text,
-        },
-        { actionLabel: "记录偏好反馈", showToast }
-      );
-      if (!res.ok) return;
-      m.craftFeedback = fb;
-      state.forceFullPoll = true;
-      await refreshBootstrap();
-      renderMessagesDOM(ctx);
-      showToast(fb === "positive" ? "👍 已沉淀喜好偏好至本角色职能记忆" : "👎 已记录避雷偏好");
-    })
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "记录中…", async () => {
+        const m = msgs[Number(b.dataset.craftFb)];
+        if (!m) return;
+        const fb = b.dataset.fb;
+        const res = await callTool(
+          app,
+          "app_msg_action",
+          {
+            action: "craft_feedback",
+            threadId: state.activeThreadId,
+            msgId: m.id,
+            sourceRoleId: m.botId || state.activeThreadId,
+            feedback: fb,
+            text: m.text,
+          },
+          { actionLabel: "记录偏好反馈", showToast }
+        );
+        if (!res.ok) return;
+        m.craftFeedback = fb;
+        state.forceFullPoll = true;
+        await refreshBootstrap();
+        renderMessagesDOM(ctx);
+        showToast(fb === "positive" ? "👍 已沉淀喜好偏好至本角色职能记忆" : "👎 已记录避雷偏好");
+      })
+    )
   );
   inner.querySelectorAll("[data-act-regen]").forEach((b) =>
     b.addEventListener("click", () => {
@@ -1065,31 +1185,33 @@ export function renderMessagesDOM(ctx) {
     })
   );
   inner.querySelectorAll("[data-msg-pm-act]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const act = b.dataset.msgPmAct;
       const bid = b.dataset.msgPmBot;
       if (!bid) return;
-      const res = await callTool(
-        app,
-        "app_manage_bot",
-        {
-          action: act,
-          botId: bid,
-          memoryId: b.dataset.msgPmId || undefined,
-          text: b.dataset.msgPmText || undefined,
-        },
-        { actionLabel: act === "approve_memory" ? "确认记忆" : "忽略记忆", showToast }
-      );
-      if (!res.ok) return;
-      await refreshBootstrap?.();
-      renderHeaderDOM(ctx);
-      renderMessagesDOM(ctx);
-      if (state.drawerOpen) ctx.renderDrawerDOM?.();
-      showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+      void withButtonBusy(b, act === "approve_memory" ? "写入中…" : "忽略中…", async () => {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          {
+            action: act,
+            botId: bid,
+            memoryId: b.dataset.msgPmId || undefined,
+            text: b.dataset.msgPmText || undefined,
+          },
+          { actionLabel: act === "approve_memory" ? "确认记忆" : "忽略记忆", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap?.();
+        renderHeaderDOM(ctx);
+        renderMessagesDOM(ctx);
+        if (state.drawerOpen) ctx.renderDrawerDOM?.();
+        showToast(act === "approve_memory" ? "✓ 已确认写入职能记忆" : "已忽略该条待确认记忆");
+      });
     })
   );
   inner.querySelectorAll("[data-dec-confirm]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const decisionId = b.dataset.decConfirm;
       const msgId = b.dataset.decMsg;
       const msg = msgs.find((x) => x && x.id === msgId);
@@ -1105,8 +1227,7 @@ export function renderMessagesDOM(ctx) {
       if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
         return showToast("⚠️ 复盘日期格式需为 YYYY-MM-DD");
       }
-      b.disabled = true;
-      try {
+      void withButtonBusy(b, "记入中…", async () => {
         const res = await callTool(
           app,
           "app_msg_action",
@@ -1130,20 +1251,17 @@ export function renderMessagesDOM(ctx) {
         await Promise.all([refreshBootstrap?.(), refreshDrawerIndex?.()]);
         renderMessagesDOM(ctx);
         showToast("✅ 已记入复盘账本");
-      } finally {
-        if (b.isConnected) b.disabled = false;
-      }
+      });
     })
   );
   inner.querySelectorAll("[data-dec-dismiss]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const decisionId = b.dataset.decDismiss;
       const msgId = b.dataset.decMsg;
       const msg = msgs.find((x) => x && x.id === msgId);
       const pd = (msg?.pendingDecisions || []).find((d) => d && d.id === decisionId);
       if (!msg || !pd) return;
-      b.disabled = true;
-      try {
+      void withButtonBusy(b, "处理中…", async () => {
         const res = await callTool(
           app,
           "app_msg_action",
@@ -1159,9 +1277,7 @@ export function renderMessagesDOM(ctx) {
         pd.status = "dismissed";
         renderMessagesDOM(ctx);
         showToast("已忽略该条识别卡片");
-      } finally {
-        if (b.isConnected) b.disabled = false;
-      }
+      });
     })
   );
   bindLinksAndImages(inner, app, state);

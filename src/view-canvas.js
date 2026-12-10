@@ -1,6 +1,11 @@
 import { icon } from "./icons.js";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
-import { openConfirmDialog, renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
+import {
+  openConfirmDialog,
+  renderViewFeedback,
+  showToast as defaultShowToast,
+  withButtonBusy,
+} from "./ui/common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached } from "./ui/markdown.js";
 
 const DIFF_DP_CELL_LIMIT = 250_000;
@@ -254,6 +259,7 @@ export function renderCanvasPane(state) {
       <div class="gb-canvas-head" style="flex-wrap:wrap;">
         <input id="cvs-title" class="gb-input" style="font-weight:700;font-size:13.5px;flex:1;min-width:110px;" value="${escapeHtml(doc.title)}" ${rewriting ? "disabled" : ""} aria-label="画布文档标题" />
         <span id="cvs-dirty-badge" class="gb-badge-sm" style="display:${dirty ? "inline-flex" : "none"};color:#F59E0B;border-color:rgba(245,158,11,0.45);">未保存</span>
+        ${state.canvasLoading ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>切换草稿中…</span></span>` : ""}
         <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
           <button type="button" id="cvs-tog-mode" class="gb-mini-btn">${preview ? "✍️ 编辑" : "📖 预览"}</button>
           <button type="button" id="cvs-save" class="gb-mini-btn" style="color:var(--accent);" ${rewriting ? "disabled" : ""}>💾 存版本</button>
@@ -446,6 +452,7 @@ export function bindCanvasPane({
   const switchCanvasDoc = async (targetDocId) => {
     state.canvasLoading = true;
     state.canvasError = "";
+    renderMain();
     const res = await callTool(
       app,
       "app_canvas",
@@ -486,21 +493,23 @@ export function bindCanvasPane({
     void switchCanvasDoc(nextId);
   });
 
-  pane.querySelector("#cvs-save")?.addEventListener("click", async () => {
-    const title = (titleIn ? titleIn.value : doc.title).trim() || doc.lastSavedTitle || "未命名草稿";
-    const content = ed ? ed.value : doc.content;
-    const res = await callTool(
-      app,
-      "app_canvas",
-      { action: "save", docId: doc.id, title, content, label: "手动保存快照" },
-      { actionLabel: "保存画布版本", showToast }
-    );
-    if (!res.ok) return;
-    state.activeCanvasDoc = initCanvasBaseline(res.data?.doc || { ...doc, title, content });
-    if (Array.isArray(res.data?.docs)) state.canvasDocs = res.data.docs;
-    state.canvasError = "";
-    renderMain();
-    showToast("💾 已保存新版本快照");
+  pane.querySelector("#cvs-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const title = (titleIn ? titleIn.value : doc.title).trim() || doc.lastSavedTitle || "未命名草稿";
+      const content = ed ? ed.value : doc.content;
+      const res = await callTool(
+        app,
+        "app_canvas",
+        { action: "save", docId: doc.id, title, content, label: "手动保存快照" },
+        { actionLabel: "保存画布版本", showToast }
+      );
+      if (!res.ok) return;
+      state.activeCanvasDoc = initCanvasBaseline(res.data?.doc || { ...doc, title, content });
+      if (Array.isArray(res.data?.docs)) state.canvasDocs = res.data.docs;
+      state.canvasError = "";
+      renderMain();
+      showToast("💾 已保存新版本快照");
+    });
   });
 
   pane.querySelector("#cvs-ver-restore")?.addEventListener("click", () => {
@@ -542,21 +551,23 @@ export function bindCanvasPane({
     }
   });
 
-  pane.querySelector("#cvs-to-art")?.addEventListener("click", async () => {
-    const title = (titleIn ? titleIn.value : doc.title).trim() || doc.lastSavedTitle || "画布定稿";
-    const content = ed ? ed.value : doc.content;
-    const res = await callTool(
-      app,
-      "app_drawer",
-      {
-        action: "artifact_add",
-        data: { title, category: "画布定稿", content, sourceRoleName: doc.sourceRoleName || "协同画布" },
-      },
-      { actionLabel: "存入成品库", showToast }
-    );
-    if (!res.ok) return;
-    await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap?.()]);
-    showToast("⭐ 已定稿存入「成品库」！");
+  pane.querySelector("#cvs-to-art")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "存入中…", async () => {
+      const title = (titleIn ? titleIn.value : doc.title).trim() || doc.lastSavedTitle || "画布定稿";
+      const content = ed ? ed.value : doc.content;
+      const res = await callTool(
+        app,
+        "app_drawer",
+        {
+          action: "artifact_add",
+          data: { title, category: "画布定稿", content, sourceRoleName: doc.sourceRoleName || "协同画布" },
+        },
+        { actionLabel: "存入成品库", showToast }
+      );
+      if (!res.ok) return;
+      await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap?.()]);
+      showToast("⭐ 已定稿存入「成品库」！");
+    });
   });
 
   const runRewrite = async (instruction) => {

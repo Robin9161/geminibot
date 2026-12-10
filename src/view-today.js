@@ -12,6 +12,7 @@ import {
   renderViewFeedback,
   showToast as defaultShowToast,
   startReflectReviewForDecision,
+  withButtonBusy,
 } from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
 
@@ -555,8 +556,8 @@ export function bindTodayView(ctx) {
   host.querySelector("#today-boot-retry")?.addEventListener("click", () => {
     onRetryBoot?.();
   });
-  host.querySelector("#today-index-retry")?.addEventListener("click", async () => {
-    await refreshDrawerIndex({ app, state, showToast, renderMain });
+  host.querySelector("#today-index-retry")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "加载中…", () => refreshDrawerIndex({ app, state, showToast, renderMain }));
   });
 
   host.querySelector("#today-atlas-review")?.addEventListener("click", () => setView("atlas"));
@@ -569,29 +570,39 @@ export function bindTodayView(ctx) {
     state.diyTab = "nas";
     setView("diy");
   });
-  host.querySelector("#today-sync-nas")?.addEventListener("click", async () => {
+  host.querySelector("#today-sync-nas")?.addEventListener("click", (ev) => {
     const cfg = state.studio?.nasBackup || {};
     if (!cfg.webdavUrl && !cfg.mountPath && !cfg.sshHost) {
       state.diyTab = "nas";
       setView("diy");
       return showToast("请先填写 NAS 连接地址或同步文件夹路径");
     }
-    showToast("🔄 正在备份到 NAS…");
-    const res = await callTool(app, "app_nas_backup", { action: "sync_now" }, { actionLabel: "NAS 备份", showToast });
-    if (!res.ok) return;
-    await refreshBootstrap?.();
-    showToast(`✅ ${res.data?.message || "备份完成"}`);
-  });
-  host.querySelector("#today-run-missed")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_health",
-      { action: "run_missed_routines" },
-      { actionLabel: "补跑例行任务", showToast }
+    void withButtonBusy(
+      ev.currentTarget,
+      "同步中…",
+      async () => {
+        const res = await callTool(app, "app_nas_backup", { action: "sync_now" }, { actionLabel: "NAS 备份", showToast });
+        if (!res.ok) return;
+        await refreshBootstrap?.();
+        renderMain?.();
+        showToast(`✅ ${res.data?.message || "备份完成"}`);
+      },
+      { loadingToast: "🔄 正在同步到绿联 NAS…", showToast }
     );
-    if (!res.ok) return;
-    await refreshBootstrap?.();
-    showToast(`⏰ 已开始补跑：${(res.data?.started || []).join("、")}`);
+  });
+  host.querySelector("#today-run-missed")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "补跑中…", async () => {
+      const res = await callTool(
+        app,
+        "app_health",
+        { action: "run_missed_routines" },
+        { actionLabel: "补跑例行任务", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap?.();
+      renderMain?.();
+      showToast(`⏰ 已开始补跑：${(res.data?.started || []).join("、")}`);
+    });
   });
   host.querySelector("#today-go-cal")?.addEventListener("click", () => setView("calendar"));
   host.querySelector("#today-catchup-btn")?.addEventListener("click", () => setView("calendar"));
@@ -650,61 +661,71 @@ export function bindTodayView(ctx) {
   host.querySelector("#today-new-arena")?.addEventListener("click", () => ctx.openNewGroupModal?.());
 
   const capIn = host.querySelector("#today-cap-in");
-  const sendCapture = async (targetBotId = null) => {
+  const sendCapture = async (targetBotId = null, triggerBtn = null) => {
     const rawVal = capIn ? capIn.value : state.todayCaptureDraft || "";
     const val = rawVal.trim();
     if (!val) return showToast("先输入一句话想法");
 
     const sendBtn = host.querySelector("#today-cap-send");
-    if (sendBtn) sendBtn.disabled = true;
-    let res;
-    try {
-      res = await callTool(
-        app,
-        "app_quick_capture",
-        { text: val, targetBotId },
-        {
-          actionLabel: "发送随手记",
-          showToast,
-          onRetry: () => sendCapture(targetBotId),
-        }
-      );
-    } finally {
-      if (sendBtn) sendBtn.disabled = false;
-    }
+    const capBotBtns = [...host.querySelectorAll("[data-cap-bot]")];
+    const activeBtn = triggerBtn || sendBtn;
+    return withButtonBusy(activeBtn, "发送中…", async () => {
+      if (sendBtn && sendBtn !== activeBtn) sendBtn.disabled = true;
+      capBotBtns.forEach((el) => {
+        if (el !== activeBtn) el.disabled = true;
+      });
+      let res;
+      try {
+        res = await callTool(
+          app,
+          "app_quick_capture",
+          { text: val, targetBotId },
+          {
+            actionLabel: "发送随手记",
+            showToast,
+            onRetry: () => sendCapture(targetBotId),
+          }
+        );
+      } finally {
+        if (sendBtn && sendBtn !== activeBtn && sendBtn.isConnected) sendBtn.disabled = false;
+        capBotBtns.forEach((el) => {
+          if (el !== activeBtn && el.isConnected) el.disabled = false;
+        });
+      }
 
-    if (!res.ok) {
-      state.todayCaptureDraft = rawVal;
-      if (capIn) capIn.value = rawVal;
+      if (!res.ok) {
+        state.todayCaptureDraft = rawVal;
+        if (capIn) capIn.value = rawVal;
+        return res;
+      }
+
+      state.todayCaptureDraft = "";
+      if (capIn) capIn.value = "";
+      const out = res.data || {};
+      await Promise.all([
+        refreshDrawerIndex({ app, state }),
+        refreshBootstrap ? refreshBootstrap() : Promise.resolve(),
+      ]);
+      renderMain?.();
+
+      const isGroupTarget = Boolean(out.targetIsGroup || (state.groups || []).some((g) => g.id === out.targetId));
+      showToast(`⚡ 已发给「${out.targetName || "伙伴"}」并记入阅历`, {
+        actionLabel: out.targetId ? "点此前往对话" : "",
+        onAction: out.targetId ? () => selectThread(out.targetId, isGroupTarget, true) : null,
+      });
       return res;
-    }
-
-    state.todayCaptureDraft = "";
-    if (capIn) capIn.value = "";
-    const out = res.data || {};
-    await Promise.all([
-      refreshDrawerIndex({ app, state }),
-      refreshBootstrap ? refreshBootstrap() : Promise.resolve(),
-    ]);
-    renderMain?.();
-
-    const isGroupTarget = Boolean(out.targetIsGroup || (state.groups || []).some((g) => g.id === out.targetId));
-    showToast(`⚡ 已发给「${out.targetName || "伙伴"}」并记入阅历`, {
-      actionLabel: out.targetId ? "点此前往对话" : "",
-      onAction: out.targetId ? () => selectThread(out.targetId, isGroupTarget, true) : null,
     });
-    return res;
   };
 
   capIn?.addEventListener("input", () => {
     state.todayCaptureDraft = capIn.value;
   });
-  host.querySelector("#today-cap-send")?.addEventListener("click", () => sendCapture(null));
+  host.querySelector("#today-cap-send")?.addEventListener("click", (ev) => void sendCapture(null, ev.currentTarget));
   capIn?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) sendCapture(null);
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) void sendCapture(null, host.querySelector("#today-cap-send"));
   });
   host.querySelectorAll("[data-cap-bot]").forEach((b) => {
-    b.addEventListener("click", () => sendCapture(b.dataset.capBot));
+    b.addEventListener("click", () => void sendCapture(b.dataset.capBot, b));
   });
 
   host.querySelectorAll("[data-card-profile]").forEach((el) => {
@@ -727,22 +748,24 @@ export function bindTodayView(ctx) {
     openDrawerFor({ tab: "records", relPath: state.drawerIndex?.diaries?.[0]?.relPath });
   });
   host.querySelectorAll("[data-today-mood]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const n = Number(b.dataset.todayMood);
-      const cur = b.dataset.todayMoodCur ? Number(b.dataset.todayMoodCur) : null;
-      const nextMood = cur === n ? null : n;
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "set_diary_mood", relPath: b.dataset.todayMoodRel, mood: nextMood },
-        { actionLabel: "保存情绪自评", showToast }
-      );
-      if (!res.ok) return;
-      await refreshDrawerIndex({ app, state });
-      await refreshBootstrap?.();
-      if (renderMain) renderMain();
-      else setView("today");
-      showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "", async () => {
+        const n = Number(b.dataset.todayMood);
+        const cur = b.dataset.todayMoodCur ? Number(b.dataset.todayMoodCur) : null;
+        const nextMood = cur === n ? null : n;
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "set_diary_mood", relPath: b.dataset.todayMoodRel, mood: nextMood },
+          { actionLabel: "保存情绪自评", showToast }
+        );
+        if (!res.ok) return;
+        await refreshDrawerIndex({ app, state });
+        await refreshBootstrap?.();
+        if (renderMain) renderMain();
+        else setView("today");
+        showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除情绪自评");
+      });
     });
   });
   host.querySelector("#today-ask-diary")?.addEventListener("click", () => {
@@ -841,10 +864,8 @@ export function bindTodayView(ctx) {
     }
 
     const submitBtn = host.querySelector("#today-dec-submit");
-    if (submitBtn) submitBtn.disabled = true;
-    let res;
-    try {
-      res = await callTool(
+    return withButtonBusy(submitBtn, "记入中…", async () => {
+      const res = await callTool(
         app,
         "app_insights",
         {
@@ -857,26 +878,24 @@ export function bindTodayView(ctx) {
         },
         { actionLabel: "记入复盘账本", showToast }
       );
-    } finally {
-      if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
-    }
 
-    if (!res.ok) {
-      // 失败严格保留用户输入草稿
-      draft.error = res.error || "保存失败，请检查输入后重试";
-      state.todayDecisionFormOpen = true;
+      if (!res.ok) {
+        // 失败严格保留用户输入草稿
+        draft.error = res.error || "保存失败，请检查输入后重试";
+        state.todayDecisionFormOpen = true;
+        renderMain?.();
+        return res;
+      }
+
+      state.todayDecisionDraft = null;
+      state.todayDecisionFormOpen = false;
+      if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+      if (res.data?.calibration) state.decisionsOverview = res.data;
+      await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
       renderMain?.();
+      showToast("✅ 已记入复盘账本");
       return res;
-    }
-
-    state.todayDecisionDraft = null;
-    state.todayDecisionFormOpen = false;
-    if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
-    if (res.data?.calibration) state.decisionsOverview = res.data;
-    await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
-    renderMain?.();
-    showToast("✅ 已记入复盘账本");
-    return res;
+    });
   });
 
   const summaryItems = (state.decisionsOverview?.decisionSummary || state.decisionSummary)?.dueItems || [];
@@ -893,24 +912,26 @@ export function bindTodayView(ctx) {
     })
   );
   host.querySelectorAll("[data-today-rev-save]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const id = b.dataset.todayRevSave;
-      const box = b.closest("[data-today-due-card]");
-      const val = box?.querySelector("[data-rev-res]")?.value || "true";
-      const outcomeNote = box?.querySelector("[data-rev-note]")?.value.trim() || "";
-      const deviationNote = box?.querySelector("[data-rev-dev]")?.value.trim() || "";
-      const payload =
-        val === "cancelled"
-          ? { action: "decision_review", decisionId: id, status: "cancelled", outcome: null, outcomeNote, deviationNote }
-          : { action: "decision_review", decisionId: id, outcome: val === "true", outcomeNote, deviationNote };
-      const res = await callTool(app, "app_insights", payload, { actionLabel: "保存复盘结论", showToast });
-      if (!res.ok) return;
-      state.todayReviewOpenId = null;
-      if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
-      if (res.data?.calibration) state.decisionsOverview = res.data;
-      await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
-      renderMain?.();
-      showToast("✅ 已更新复盘结论");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "保存中…", async () => {
+        const id = b.dataset.todayRevSave;
+        const box = b.closest("[data-today-due-card]");
+        const val = box?.querySelector("[data-rev-res]")?.value || "true";
+        const outcomeNote = box?.querySelector("[data-rev-note]")?.value.trim() || "";
+        const deviationNote = box?.querySelector("[data-rev-dev]")?.value.trim() || "";
+        const payload =
+          val === "cancelled"
+            ? { action: "decision_review", decisionId: id, status: "cancelled", outcome: null, outcomeNote, deviationNote }
+            : { action: "decision_review", decisionId: id, outcome: val === "true", outcomeNote, deviationNote };
+        const res = await callTool(app, "app_insights", payload, { actionLabel: "保存复盘结论", showToast });
+        if (!res.ok) return;
+        state.todayReviewOpenId = null;
+        if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+        if (res.data?.calibration) state.decisionsOverview = res.data;
+        await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap ? refreshBootstrap() : Promise.resolve()]);
+        renderMain?.();
+        showToast("✅ 已更新复盘结论");
+      });
     })
   );
   host.querySelectorAll("[data-today-reflect]").forEach((b) =>

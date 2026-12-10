@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
@@ -181,6 +182,58 @@ export function getPlaintextWebdavWarning(cfg = {}) {
 
 let cachedNasEnvInfo = null;
 
+export function parseWindowsNetUseDrives(output = "") {
+  const drives = [];
+  const seen = new Set();
+  for (const rawLine of String(output || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^([^\\:]*?)\b([A-Za-z]:)\s+(\\\\[^\s]+)/);
+    if (!m) continue;
+    const status = (m[1] || "").trim().toLowerCase();
+    if (/^(unavailable|disconnected|不可用|已断开|断开)/.test(status)) continue;
+    const root = `${m[2].toUpperCase()}\\`;
+    if (!seen.has(root)) {
+      seen.add(root);
+      drives.push(root);
+    }
+  }
+  return drives.sort();
+}
+
+function detectWindowsUgreenApp() {
+  const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const candidates = [
+    path.join(process.env.ProgramFiles || "C:\\Program Files", "UGREEN NAS"),
+    process.env["ProgramFiles(x86)"] ? path.join(process.env["ProgramFiles(x86)"], "UGREEN NAS") : "",
+    path.join(appData, "UGREEN_Nas_Pro"),
+    path.join(appData, "com.ugreen.desktop"),
+    path.join(localAppData, "com.ugreen.desktop-updater"),
+  ].filter(Boolean);
+  return candidates.some((p) => {
+    try {
+      return fsSync.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function detectWindowsMountedVolumes() {
+  try {
+    const out = execFileSync("net", ["use"], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseWindowsNetUseDrives(out);
+  } catch {
+    return [];
+  }
+}
+
 export function getNasEnvironmentInfo() {
   const wsPath = getWorkspaceDir();
   const cacheKey = `${process.platform}|${process.env.GEMINIBOT_RSYNC_BIN || ""}|${process.env.GEMINIBOT_SSH_BIN || ""}|${wsPath}`;
@@ -192,7 +245,12 @@ export function getNasEnvironmentInfo() {
     };
   }
 
-  const hasUgreenApp = process.platform === "darwin" && fsSync.existsSync("/Applications/UGREEN NAS.app");
+  const hasUgreenApp =
+    process.platform === "darwin"
+      ? fsSync.existsSync("/Applications/UGREEN NAS.app")
+      : process.platform === "win32"
+      ? detectWindowsUgreenApp()
+      : false;
   let mountedVolumes = [];
   if (process.platform === "darwin") {
     try {
@@ -201,6 +259,8 @@ export function getNasEnvironmentInfo() {
         .filter((v) => v && v !== "Macintosh HD" && !v.startsWith("."))
         .map((v) => path.join("/Volumes", v));
     } catch {}
+  } else if (process.platform === "win32") {
+    mountedVolumes = detectWindowsMountedVolumes();
   }
 
   const rsyncPath = process.env.GEMINIBOT_RSYNC_BIN

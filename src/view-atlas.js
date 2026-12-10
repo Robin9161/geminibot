@@ -1,6 +1,11 @@
 import { icon } from "./icons.js";
 import { callTool } from "./ui/api.js";
-import { renderViewFeedback, showToast as defaultShowToast, startReflectReviewForDecision } from "./ui/common.js";
+import {
+  renderViewFeedback,
+  showToast as defaultShowToast,
+  startReflectReviewForDecision,
+  withButtonBusy,
+} from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
 
 const SECTION_META = [
@@ -1260,13 +1265,20 @@ export async function loadAtlasDecisionsData({ app, state, renderMain }) {
 export async function loadAtlasData({ app, state, renderMain }) {
   const startView = state.view;
   const seq = (state.atlasLoadSeq = (state.atlasLoadSeq || 0) + 1);
-  state.atlasLoading = true;
+  state.atlasFetching = true;
   if (!state.atlas) {
     state.atlasError = "";
+  } else if (state.view === startView) {
+    renderMain();
   }
-  const res = await callTool(app, "app_persona", { action: "get" }, { silent: true });
+  const res = await callTool(
+    app,
+    "app_persona",
+    { action: "get" },
+    { silent: true, trackActivity: true, actionLabel: "加载个人画像" }
+  );
   if (seq !== state.atlasLoadSeq) return;
-  state.atlasLoading = false;
+  state.atlasFetching = false;
   if (!res.ok) {
     state.atlasError = res.error || "加载画像失败";
     if (!res.data?.atlas) state.atlas = null;
@@ -1336,6 +1348,7 @@ export function renderAtlasView(state) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:800;">${icon("user", 20)}<span>我的画像</span></h1>
               <span class="gb-badge-sm" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));font-weight:700;">${escapeHtml(arch.badge || "🧭 协作基线")} · ${escapeHtml(arch.title || "")}</span>
+              ${state.atlasFetching ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>刷新画像数据中…</span></span>` : ""}
             </div>
             <div style="font-size:12px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(arch.subtitle || "仅注入你已确认或校准的条目给 AI 伙伴；全部图表均由本机真实行为实测生成")}</div>
           </div>
@@ -1759,19 +1772,23 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     });
   });
   host.querySelectorAll("[data-tendency-snap]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const axisId = btn.dataset.tendencySnap;
       const obsVal = Number(btn.dataset.obsVal || 0);
-      await callAtlasAction(
-        { action: "set_tendencies", tendencies: { [axisId]: obsVal } },
-        { onSuccess: () => showToast("✨ 已将滑块吸附同步至近期真实行为位置") }
+      void withButtonBusy(btn, "", () =>
+        callAtlasAction(
+          { action: "set_tendencies", tendencies: { [axisId]: obsVal } },
+          { onSuccess: () => showToast("✨ 已将滑块吸附同步至近期真实行为位置") }
+        )
       );
     })
   );
-  host.querySelector("#atlas-reset-tendencies")?.addEventListener("click", async () => {
-    await callAtlasAction(
-      { action: "reset_tendencies" },
-      { onSuccess: () => showToast("♻️ 已恢复为本地对话自动实测倾向") }
+  host.querySelector("#atlas-reset-tendencies")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "恢复中…", () =>
+      callAtlasAction(
+        { action: "reset_tendencies" },
+        { onSuccess: () => showToast("♻️ 已恢复为本地对话自动实测倾向") }
+      )
     );
   });
   host.querySelectorAll("[data-nebula-star]").forEach((g) =>
@@ -1831,24 +1848,26 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     state.atlasAddMode = false;
     renderMain();
   });
-  host.querySelector("#atlas-new-save")?.addEventListener("click", async () => {
+  host.querySelector("#atlas-new-save")?.addEventListener("click", (ev) => {
     const title = host.querySelector("#atlas-new-title")?.value.trim();
     const detail = host.querySelector("#atlas-new-detail")?.value.trim();
     if (!title) return showToast("请输入标题");
-    await callAtlasAction(
-      {
-        action: "add",
-        section: host.querySelector("#atlas-new-sec")?.value || "traits",
-        title,
-        detail: detail || title,
-        privateOnly: Boolean(host.querySelector("#atlas-new-priv")?.checked),
-      },
-      {
-        onSuccess: () => {
-          state.atlasAddMode = false;
-          showToast("🪞 已添加到我的画像");
+    void withButtonBusy(ev.currentTarget, "保存中…", () =>
+      callAtlasAction(
+        {
+          action: "add",
+          section: host.querySelector("#atlas-new-sec")?.value || "traits",
+          title,
+          detail: detail || title,
+          privateOnly: Boolean(host.querySelector("#atlas-new-priv")?.checked),
         },
-      }
+        {
+          onSuccess: () => {
+            state.atlasAddMode = false;
+            showToast("🪞 已添加到我的画像");
+          },
+        }
+      )
     );
   });
 
@@ -1877,13 +1896,16 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
   host.querySelector("#atlas-detect-patterns")?.addEventListener("click", runDetectPatterns);
   host.querySelector("#atlas-patterns-scan")?.addEventListener("click", runDetectPatterns);
 
-  host.querySelector("#atlas-refresh-cal")?.addEventListener("click", async () => {
-    const res = await callTool(app, "app_insights", { action: "decisions_overview" }, { actionLabel: "刷新校准数据", showToast });
-    if (!res.ok) return;
-    state.decisionsOverview = res.data || null;
-    if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
-    state.decisionsError = "";
-    renderMain();
+  host.querySelector("#atlas-refresh-cal")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "刷新中…", async () => {
+      const res = await callTool(app, "app_insights", { action: "decisions_overview" }, { actionLabel: "刷新校准数据", showToast });
+      if (!res.ok) return;
+      state.decisionsOverview = res.data || null;
+      if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+      state.decisionsError = "";
+      renderMain();
+      showToast("✓ 已刷新校准统计与言行对照");
+    });
   });
 
   host.querySelectorAll("[data-dec-filt]").forEach((b) =>
@@ -1906,24 +1928,26 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     })
   );
   host.querySelectorAll("[data-atlas-rev-save]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const id = b.dataset.atlasRevSave;
-      const row = b.closest("[data-atlas-dec-row]");
-      const val = row?.querySelector("[data-atlas-rev-outcome]")?.value || "true";
-      const outcomeNote = row?.querySelector("[data-atlas-rev-note]")?.value?.trim() || "";
-      const deviationNote = row?.querySelector("[data-atlas-rev-dev]")?.value?.trim() || "";
-      const payload =
-        val === "cancelled"
-          ? { action: "decision_review", decisionId: id, status: "cancelled", outcome: null, outcomeNote, deviationNote }
-          : { action: "decision_review", decisionId: id, outcome: val === "true", outcomeNote, deviationNote };
-      const res = await callTool(app, "app_insights", payload, { actionLabel: "保存复盘", showToast });
-      if (!res.ok) return;
-      state.atlasReviewOpenId = null;
-      state.decisionsOverview = res.data || state.decisionsOverview;
-      if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
-      await refreshBootstrap?.();
-      renderMain();
-      showToast("✓ 已更新复盘与校准统计");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "保存中…", async () => {
+        const id = b.dataset.atlasRevSave;
+        const row = b.closest("[data-atlas-dec-row]");
+        const val = row?.querySelector("[data-atlas-rev-outcome]")?.value || "true";
+        const outcomeNote = row?.querySelector("[data-atlas-rev-note]")?.value?.trim() || "";
+        const deviationNote = row?.querySelector("[data-atlas-rev-dev]")?.value?.trim() || "";
+        const payload =
+          val === "cancelled"
+            ? { action: "decision_review", decisionId: id, status: "cancelled", outcome: null, outcomeNote, deviationNote }
+            : { action: "decision_review", decisionId: id, outcome: val === "true", outcomeNote, deviationNote };
+        const res = await callTool(app, "app_insights", payload, { actionLabel: "保存复盘", showToast });
+        if (!res.ok) return;
+        state.atlasReviewOpenId = null;
+        state.decisionsOverview = res.data || state.decisionsOverview;
+        if (res.data?.decisionSummary) state.decisionSummary = res.data.decisionSummary;
+        await refreshBootstrap?.();
+        renderMain();
+        showToast("✓ 已更新复盘与校准统计");
+      });
     })
   );
   host.querySelectorAll("[data-atlas-reflect-dec]").forEach((b) =>
@@ -1934,19 +1958,35 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     })
   );
 
-  host.querySelector("#atlas-prop-all")?.addEventListener("click", async () => {
+  host.querySelector("#atlas-prop-all")?.addEventListener("click", (ev) => {
     const ids = (state.atlas?.pendingProposal?.changes || []).filter((c) => !c.unverified).map((c) => c.id);
     if (!ids.length) return;
-    await callAtlasAction(
-      { action: "apply", acceptIds: ids, rejectIds: [] },
-      { onSuccess: () => showToast("✅ 已采纳全部已核实建议！") }
+    void withButtonBusy(ev.currentTarget, "采纳中…", () =>
+      callAtlasAction(
+        { action: "apply", acceptIds: ids, rejectIds: [] },
+        { onSuccess: () => showToast("✅ 已采纳全部已核实建议！") }
+      )
     );
   });
   host.querySelectorAll("[data-prop-acc]").forEach((b) =>
-    b.addEventListener("click", () => callAtlasAction({ action: "apply", acceptIds: [b.dataset.propAcc], rejectIds: [] }))
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "采纳中…", () =>
+        callAtlasAction(
+          { action: "apply", acceptIds: [b.dataset.propAcc], rejectIds: [] },
+          { onSuccess: () => showToast("✅ 已采纳该条画像建议") }
+        )
+      )
+    )
   );
   host.querySelectorAll("[data-prop-rej]").forEach((b) =>
-    b.addEventListener("click", () => callAtlasAction({ action: "apply", acceptIds: [], rejectIds: [b.dataset.propRej] }))
+    b.addEventListener("click", () =>
+      void withButtonBusy(b, "忽略中…", () =>
+        callAtlasAction(
+          { action: "apply", acceptIds: [], rejectIds: [b.dataset.propRej] },
+          { onSuccess: () => showToast("已忽略该条画像建议") }
+        )
+      )
+    )
   );
 
   host.querySelectorAll("[data-rev-tog]").forEach((b) =>
@@ -1960,9 +2000,11 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
 
   host.querySelectorAll("[data-at-restore]").forEach((b) =>
     b.addEventListener("click", () =>
-      callAtlasAction(
-        { action: "restore_deleted", section: b.dataset.atSec || "traits", itemId: b.dataset.atRestore },
-        { onSuccess: () => showToast("♻️ 已从回收站恢复") }
+      void withButtonBusy(b, "恢复中…", () =>
+        callAtlasAction(
+          { action: "restore_deleted", section: b.dataset.atSec || "traits", itemId: b.dataset.atRestore },
+          { onSuccess: () => showToast("♻️ 已从回收站恢复") }
+        )
       )
     )
   );
@@ -1977,36 +2019,47 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     state.atlasEditId = null;
     renderMain();
   });
-  host.querySelector("#atlas-ed-save")?.addEventListener("click", async (e) => {
+  host.querySelector("#atlas-ed-save")?.addEventListener("click", (e) => {
     const btn = e.currentTarget;
-    await callAtlasAction(
-      {
-        action: "correct",
-        section: btn.dataset.sec,
-        itemId: btn.dataset.id,
-        title: host.querySelector("#atlas-ed-title")?.value.trim(),
-        detail: host.querySelector("#atlas-ed-detail")?.value.trim(),
-        userNote: host.querySelector("#atlas-ed-note")?.value.trim(),
-      },
-      {
-        onSuccess: () => {
-          state.atlasEditId = null;
-          showToast("✓ 已同步你的认知校准");
+    void withButtonBusy(btn, "保存中…", () =>
+      callAtlasAction(
+        {
+          action: "correct",
+          section: btn.dataset.sec,
+          itemId: btn.dataset.id,
+          title: host.querySelector("#atlas-ed-title")?.value.trim(),
+          detail: host.querySelector("#atlas-ed-detail")?.value.trim(),
+          userNote: host.querySelector("#atlas-ed-note")?.value.trim(),
         },
-      }
+        {
+          onSuccess: () => {
+            state.atlasEditId = null;
+            showToast("✓ 已同步你的认知校准");
+          },
+        }
+      )
     );
   });
 
+  const ATLAS_ACT_TOASTS = {
+    confirm: "✓ 已确认该条画像特质",
+    archive_past: "🕰️ 已归档至「以前」",
+    restore_active: "♻️ 已恢复为当前特质",
+    toggle_private: "🔒 已更新该条目的可见范围",
+    delete: "🗑️ 已移入 30 天回收站",
+  };
   host.querySelectorAll("[data-at-act]").forEach((b) =>
     b.addEventListener("click", () => {
       const act = b.dataset.atAct;
-      return callAtlasAction(
-        { action: act, section: b.dataset.sec, itemId: b.dataset.id },
-        {
-          onSuccess: () => {
-            if (act === "delete") showToast("🗑️ 已移入 30 天回收站");
-          },
-        }
+      void withButtonBusy(b, act === "delete" ? "" : "处理中…", () =>
+        callAtlasAction(
+          { action: act, section: b.dataset.sec, itemId: b.dataset.id },
+          {
+            onSuccess: () => {
+              if (ATLAS_ACT_TOASTS[act]) showToast(ATLAS_ACT_TOASTS[act]);
+            },
+          }
+        )
       );
     })
   );

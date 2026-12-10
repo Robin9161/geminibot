@@ -317,31 +317,205 @@ export function updateJumpBtn(state) {
   if (btn) btn.style.display = state?.hasUnreadBelow ? "inline-flex" : "none";
 }
 
-export function showToast(msg, opts = {}) {
+let toastSeq = 0;
+
+function inferToastType(text, explicitType) {
+  if (explicitType) return explicitType;
+  const s = String(text || "").trim();
+  if (/^(❌|🔴)/.test(s) || /失败|异常|错误/.test(s.slice(0, 16))) return "error";
+  if (/^⚠️/.test(s)) return "warning";
+  if (/^(🔄|⏳)|正在(?:同步|备份|抓取|装载|采集|加载|检测|连接|测试|保存|发送|处理|执行|检查|下载)/.test(s)) return "loading";
+  if (/^(✅|✓|🎉|✨|💾|📋|📌|⭐|👍|🔑|🔐|📸|♻️|🪞|🌿|⚡)/.test(s)) return "success";
+  return "info";
+}
+
+export function dismissToast(targetSeq = null) {
   if (typeof document === "undefined") return;
   const el = document.getElementById("gb-toast");
   if (!el) return;
-  el.setAttribute("role", "status");
-  el.setAttribute("aria-live", "polite");
+  if (targetSeq !== null && Number(el.dataset.toastSeq || 0) !== targetSeq) return;
+  clearTimeout(el._t);
+  el.classList.remove("visible");
+}
+
+export function showToast(msg, opts = {}) {
+  const noopHandle = { dismiss: () => {}, update: () => {} };
+  if (typeof document === "undefined") return noopHandle;
+  const el = document.getElementById("gb-toast");
+  if (!el) return noopHandle;
+
+  const mySeq = ++toastSeq;
+  el.dataset.toastSeq = String(mySeq);
+  const text = String(msg ?? "");
+  const type = inferToastType(text, opts?.type);
+  const isError = type === "error" || type === "warning";
+  el.setAttribute("role", isError ? "alert" : "status");
+  el.setAttribute("aria-live", isError ? "assertive" : "polite");
   el.setAttribute("aria-atomic", "true");
 
-  const text = String(msg ?? "");
+  el.classList.remove("gb-toast-info", "gb-toast-success", "gb-toast-warning", "gb-toast-error", "gb-toast-loading");
+  el.classList.add(`gb-toast-${type}`);
+
   const hasAction = Boolean(opts?.actionLabel && typeof opts?.onAction === "function");
-  if (hasAction) {
-    el.innerHTML = `<span class="gb-toast-text">${escapeHtml(text)}</span><button type="button" class="gb-mini-btn gb-toast-action">${escapeHtml(opts.actionLabel)}</button>`;
-    el.querySelector(".gb-toast-action")?.addEventListener("click", () => {
-      el.classList.remove("visible");
-      clearTimeout(el._t);
-      opts.onAction();
-    });
+  const spinnerHtml = type === "loading" ? `<span class="gb-spinner" aria-hidden="true"></span>` : "";
+  if (hasAction || spinnerHtml) {
+    el.innerHTML = `${spinnerHtml}<span class="gb-toast-text">${escapeHtml(text)}</span>${
+      hasAction ? `<button type="button" class="gb-mini-btn gb-toast-action">${escapeHtml(opts.actionLabel)}</button>` : ""
+    }`;
+    if (hasAction) {
+      el.querySelector(".gb-toast-action")?.addEventListener("click", () => {
+        el.classList.remove("visible");
+        clearTimeout(el._t);
+        opts.onAction();
+      });
+    }
   } else {
     el.textContent = text;
   }
 
   el.classList.add("visible");
   clearTimeout(el._t);
-  const timeoutMs = Number(opts?.duration) || (hasAction ? 5000 : 2600);
-  el._t = setTimeout(() => el.classList.remove("visible"), timeoutMs);
+  const sticky = opts?.sticky !== undefined ? Boolean(opts.sticky) : type === "loading";
+  if (!sticky) {
+    const defaultMs = hasAction ? 5200 : isError ? 4200 : 2800;
+    const timeoutMs = Number(opts?.duration) || defaultMs;
+    el._t = setTimeout(() => {
+      if (Number(el.dataset.toastSeq || 0) === mySeq) {
+        el.classList.remove("visible");
+      }
+    }, timeoutMs);
+    if (typeof el._t?.unref === "function") el._t.unref();
+  }
+
+  return {
+    seq: mySeq,
+    dismiss: () => dismissToast(mySeq),
+    update: (nextMsg, nextOpts = {}) => showToast(nextMsg, nextOpts),
+  };
+}
+
+/**
+ * 统一按钮异步执行态封装：
+ * - 立即禁用防连点、挂载旋转 Spinner 与进行中文案
+ * - 支持可选持久 loading Toast（请求结束时自动收起，不覆盖后续结果 Toast）
+ * - DOM 被重绘移除后安全跳过复原，零报错
+ */
+export async function withButtonBusy(btn, busyText, fn, opts = {}) {
+  if (typeof fn !== "function") return undefined;
+  const el = btn && typeof btn === "object" && "disabled" in btn ? btn : null;
+  if (el?.dataset?.gbBusy === "1") return undefined;
+
+  let prevDisabled = false;
+  let prevHtml = "";
+  if (el) {
+    prevDisabled = Boolean(el.disabled);
+    prevHtml = el.innerHTML;
+    el.dataset.gbBusy = "1";
+    el.disabled = true;
+    el.classList.add("is-busy");
+    el.setAttribute("aria-busy", "true");
+    if (busyText !== null && busyText !== undefined) {
+      const labelHtml = busyText ? `<span>${escapeHtml(busyText)}</span>` : "";
+      el.innerHTML = `<span class="gb-spinner" aria-hidden="true"></span>${labelHtml}`;
+    }
+  }
+
+  const notify = typeof opts.showToast === "function" ? opts.showToast : showToast;
+  const loadingToastHandle = opts.loadingToast
+    ? notify(opts.loadingToast, { type: "loading", sticky: true })
+    : null;
+
+  try {
+    return await fn();
+  } finally {
+    if (loadingToastHandle && typeof loadingToastHandle.dismiss === "function") {
+      loadingToastHandle.dismiss();
+    }
+    if (el) {
+      delete el.dataset.gbBusy;
+      if (el.isConnected) {
+        el.disabled = prevDisabled;
+        el.classList.remove("is-busy");
+        el.removeAttribute("aria-busy");
+        if (busyText !== null && busyText !== undefined) {
+          el.innerHTML = prevHtml;
+        }
+      }
+    }
+  }
+}
+
+const activeGlobalActivities = new Map();
+let activitySeq = 0;
+let activityShowTimer = null;
+
+function syncGlobalActivityDom() {
+  if (typeof document === "undefined") return;
+  const count = activeGlobalActivities.size;
+  const bar = document.getElementById("gb-top-progress");
+  const statusEl = document.getElementById("gb-sb-activity-txt");
+  const latestLabel = count > 0 ? [...activeGlobalActivities.values()].pop() || "处理中…" : "";
+
+  if (count === 0) {
+    if (activityShowTimer !== null) {
+      clearTimeout(activityShowTimer);
+      activityShowTimer = null;
+    }
+    if (bar) {
+      bar.classList.remove("active");
+      bar.setAttribute("aria-hidden", "true");
+    }
+    if (statusEl) {
+      statusEl.textContent = statusEl.dataset.idleLabel || "插件就绪";
+      statusEl.closest?.("#gb-sb-status")?.classList.remove("is-busy");
+    }
+    return;
+  }
+
+  const applyActive = () => {
+    activityShowTimer = null;
+    if (activeGlobalActivities.size === 0 || typeof document === "undefined") return;
+    const curBar = document.getElementById("gb-top-progress");
+    const curStatus = document.getElementById("gb-sb-activity-txt");
+    const curLbl = [...activeGlobalActivities.values()].pop() || "处理中…";
+    if (curBar) {
+      curBar.classList.add("active");
+      curBar.setAttribute("aria-hidden", "false");
+    }
+    if (curStatus) {
+      curStatus.textContent = curLbl.endsWith("…") ? curLbl : `${curLbl}…`;
+      curStatus.closest?.("#gb-sb-status")?.classList.add("is-busy");
+    }
+  };
+
+  if (bar?.classList.contains("active")) {
+    applyActive();
+  } else if (activityShowTimer === null) {
+    activityShowTimer = setTimeout(applyActive, 140);
+    if (typeof activityShowTimer?.unref === "function") activityShowTimer.unref();
+  } else if (statusEl && statusEl.closest?.("#gb-sb-status")?.classList.contains("is-busy")) {
+    statusEl.textContent = latestLabel.endsWith("…") ? latestLabel : `${latestLabel}…`;
+  }
+}
+
+export function beginGlobalActivity(label = "正在处理") {
+  const id = ++activitySeq;
+  activeGlobalActivities.set(id, String(label || "正在处理"));
+  syncGlobalActivityDom();
+  return id;
+}
+
+export function endGlobalActivity(id) {
+  if (!activeGlobalActivities.has(id)) return;
+  activeGlobalActivities.delete(id);
+  syncGlobalActivityDom();
+}
+
+export function getGlobalActivityState() {
+  return {
+    count: activeGlobalActivities.size,
+    labels: [...activeGlobalActivities.values()],
+  };
 }
 
 /**

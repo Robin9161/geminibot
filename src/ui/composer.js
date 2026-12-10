@@ -7,6 +7,7 @@ import {
   scrollToBottom,
   SHORTCUT_PASTE,
   showToast,
+  withButtonBusy,
 } from "./common.js";
 import { escapeHtml, sanitizeImageSrc } from "./markdown.js";
 import {
@@ -201,7 +202,20 @@ export async function sendText(ctx, overrideText, opts = {}) {
     scrollToBottom();
   }
 
-  if (sendBtn && isCurrentThread()) sendBtn.disabled = true;
+  let prevSendHtml = "";
+  if (sendBtn && isCurrentThread()) {
+    prevSendHtml = sendBtn.innerHTML;
+    sendBtn.disabled = true;
+    sendBtn.classList.add("is-busy");
+    sendBtn.setAttribute("aria-busy", "true");
+    sendBtn.innerHTML = `<span class="gb-spinner" aria-hidden="true"></span><span>发送中…</span>`;
+  }
+  if (isCurrentThread()) {
+    state.chatSending = true;
+    state.chatSendingThreadId = tid;
+    renderMessagesDOM?.();
+    scrollToBottom();
+  }
   let res;
   try {
     res = await callTool(
@@ -232,8 +246,15 @@ export async function sendText(ctx, overrideText, opts = {}) {
       }
     );
   } finally {
+    if (state.chatSendingThreadId === tid) {
+      state.chatSending = false;
+      state.chatSendingThreadId = "";
+    }
     if (sendBtn && sendBtn.isConnected && isCurrentThread()) {
       sendBtn.disabled = false;
+      sendBtn.classList.remove("is-busy");
+      sendBtn.removeAttribute("aria-busy");
+      if (prevSendHtml) sendBtn.innerHTML = prevSendHtml;
     }
   }
 
@@ -363,7 +384,7 @@ export async function uploadBrowserFile({ app, state, file }) {
       reader.onerror = () => reject(reader.error || new Error(`读取文件 ${file.name || ""} 失败`));
       reader.readAsDataURL(file);
     });
-    showToast(`📎 正在装载 ${file.name || "文件"}…`);
+    const uploadToast = showToast(`📎 正在装载 ${file.name || "文件"}…`, { type: "loading", sticky: true });
     const res = await callTool(
       app,
       "app_upload_attachment",
@@ -374,6 +395,7 @@ export async function uploadBrowserFile({ app, state, file }) {
       },
       { actionLabel: "上传附件", showToast }
     );
+    uploadToast?.dismiss?.();
     if (!res.ok) return res;
     const att = res.data?.attachment;
     if (att) {
@@ -440,7 +462,7 @@ export function renderInputDOM(ctx) {
             <select id="sel-chat-model" class="gb-mini-btn" style="padding:0 8px;" title="本轮临时切换大脑模型" aria-label="选择本轮对话模型">
               ${(state.models || []).map((m) => `<option value="${escapeHtml(m.id)}" ${curModel === m.id ? "selected" : ""}>${escapeHtml(m.shortLabel)}</option>`).join("")}
             </select>
-            <button type="button" id="btn-mic" class="gb-icon-btn" title="语音听写" aria-label="语音听写">${icon("mic", 15)}</button>
+            <button type="button" id="btn-mic" class="gb-icon-btn ${state.recording ? "gb-mic-recording" : ""}" title="${state.recording ? "正在听写（点击停止）" : "语音听写"}" aria-label="语音听写" aria-pressed="${state.recording ? "true" : "false"}">${icon("mic", 15)}</button>
             <button type="button" id="btn-send" class="gb-btn gb-btn-primary">${icon("send", 13)}<span>发送</span></button>
           </div>
         </div>
@@ -452,7 +474,7 @@ export function renderInputDOM(ctx) {
   renderAttachmentChips(state);
 
   host.querySelectorAll("[data-qcap]").forEach((b) =>
-    b.addEventListener("click", () => sendText(ctx, b.dataset.qcap))
+    b.addEventListener("click", () => void withButtonBusy(b, "发送中…", () => sendText(ctx, b.dataset.qcap)))
   );
   host.querySelector("#sel-chat-model")?.addEventListener("change", (e) => {
     state.modelOverrides ||= {};
@@ -483,23 +505,30 @@ export function renderInputDOM(ctx) {
   const doFetchUrl = async () => {
     const fetchTid = tid;
     const u = host.querySelector("#inp-url-fetch")?.value.trim();
-    if (!u) return;
-    state.pendingUrlInput = u;
-    showToast("🔗 正在抓取网页正文…");
-    const res = await callTool(app, "app_fetch_url", { url: u }, { actionLabel: "抓取网页", showToast });
-    if (!res.ok) return;
-    const att = res.data?.attachment;
-    if (att) {
-      state.pendingAttachments ||= {};
-      state.pendingAttachments[fetchTid] ||= [];
-      state.pendingAttachments[fetchTid].push(att);
-      state.urlBarOpen = false;
-      state.pendingUrlInput = "";
-      if (state.view === "chat" && state.activeThreadId === fetchTid) {
-        renderInputDOM(ctx);
-      }
-      showToast(`✓ 已抓取《${att.name}》`);
-    }
+    if (!u) return showToast("⚠️ 请先粘贴网页链接");
+    const urlBtn = host.querySelector("#btn-url-go");
+    return withButtonBusy(
+      urlBtn,
+      "抓取中…",
+      async () => {
+        state.pendingUrlInput = u;
+        const res = await callTool(app, "app_fetch_url", { url: u }, { actionLabel: "抓取网页", showToast });
+        if (!res.ok) return;
+        const att = res.data?.attachment;
+        if (att) {
+          state.pendingAttachments ||= {};
+          state.pendingAttachments[fetchTid] ||= [];
+          state.pendingAttachments[fetchTid].push(att);
+          state.urlBarOpen = false;
+          state.pendingUrlInput = "";
+          if (state.view === "chat" && state.activeThreadId === fetchTid) {
+            renderInputDOM(ctx);
+          }
+          showToast(`✓ 已抓取《${att.name}》`);
+        }
+      },
+      { loadingToast: "🔗 正在抓取网页正文…", showToast }
+    );
   };
   host.querySelector("#btn-url-go")?.addEventListener("click", doFetchUrl);
   urlInp?.addEventListener("keydown", (e) => {
@@ -630,7 +659,14 @@ export function renderInputDOM(ctx) {
   });
 
   host.querySelector("#btn-send")?.addEventListener("click", () => sendText(ctx));
-  host.querySelector("#btn-mic")?.addEventListener("click", () => {
+  const micBtn = host.querySelector("#btn-mic");
+  const syncMicBtn = () => {
+    if (!micBtn || !micBtn.isConnected) return;
+    micBtn.classList.toggle("gb-mic-recording", Boolean(state.recording));
+    micBtn.setAttribute("aria-pressed", state.recording ? "true" : "false");
+    micBtn.title = state.recording ? "正在听写（点击停止）" : "语音听写";
+  };
+  micBtn?.addEventListener("click", () => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) return showToast("请直接按 Ctrl+M 唤起原生语音听写");
     if (state.recording && speechRec) {
@@ -638,6 +674,8 @@ export function renderInputDOM(ctx) {
         speechRec.stop();
       } catch {}
       state.recording = false;
+      syncMicBtn();
+      showToast("🎤 已停止语音听写");
       return;
     }
     try {
@@ -661,16 +699,20 @@ export function renderInputDOM(ctx) {
       };
       speechRec.onerror = () => {
         state.recording = false;
+        syncMicBtn();
         showToast("⚠️ 语音听写发生错误，请检查麦克风权限");
       };
       speechRec.onend = () => {
         state.recording = false;
+        syncMicBtn();
       };
       speechRec.start();
       state.recording = true;
-      showToast("🎤 正在听写中文语音…");
+      syncMicBtn();
+      showToast("🎤 正在听写中文语音（再点麦克风停止）", { type: "loading", sticky: false, duration: 3500 });
     } catch (err) {
       state.recording = false;
+      syncMicBtn();
       showToast(`⚠️ 启动语音听写失败：${err?.message || "设备不可用"}`);
     }
   });

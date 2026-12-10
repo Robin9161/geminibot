@@ -678,8 +678,18 @@ export function createStoreManager({
       }
       const wsDir = getWorkspaceDirFn();
       const storePath = getStorePath();
-      // 先抽取并落盘本机独占字段到 local-device.json（即使双向同步剥离 store.json，内存与本机隔离层仍保持完整）
-      const nextLocal = extractLocalFieldsFromStoreFn(store, localDeviceState);
+      // 先读取磁盘最新 local-device.json 防止覆盖 cluster-runtime/daemon 异步写入的 role/holdingFeishuHost，再抽取落盘
+      const diskLocal = await loadLocalDeviceStateFn(wsDir).catch(() => localDeviceState);
+      const baseLocal = diskLocal || localDeviceState;
+      if (
+        store?.studio?.feishu &&
+        baseLocal?.feishuLocal?.role &&
+        store.studio.feishu.localRole === localDeviceState?.feishuLocal?.role &&
+        baseLocal.feishuLocal.role !== localDeviceState?.feishuLocal?.role
+      ) {
+        store.studio.feishu.localRole = baseLocal.feishuLocal.role;
+      }
+      const nextLocal = extractLocalFieldsFromStoreFn(store, baseLocal);
       localDeviceState = nextLocal;
       await saveLocalDeviceStateFn(wsDir, nextLocal).catch((err) => {
         log.warn("写入 local-device.json 失败", { error: err });

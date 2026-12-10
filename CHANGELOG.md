@@ -4,6 +4,26 @@
 
 ---
 
+## [6.6.1] - 2026-12-10
+
+### 全链路交互反馈升级、实时状态透视与 Windows 原生适配
+- **P0 · 全局可感知交互反馈系统（`src/ui/common.js`、`src/ui/api.js`、`src/ui/shell.js`、`src/ui/sidebar.js`、`src/styles.css`）**：
+  - 统一按钮异步封装 `withButtonBusy`：点击即禁用防连点、挂载旋转 `.gb-spinner` 与进行中文案，支持可选持久 `loadingToast`（请求结束时自动收起且绝不覆盖结果提示）与 DOM 重绘后安全复原。
+  - 顶部全局不定长进度条 `#gb-top-progress`（140ms 防闪烁延迟）与 `callTool()` 活动追踪联动，慢请求自动在顶部与侧边栏同步提示当前动作。
+  - Toast 升级：迁移至顶部居中避免遮挡右下角按钮，内置 `info / success / warning / error / loading` 语义边框色、`role="alert"` 无障碍播报与持久加载态句柄。
+  - 侧边栏左下角新增实时运行状态条 `#gb-sb-status`（展示当前活动、生成中任务数与健康状态，点击直达系统体检），并修正集群徽章精准区分 `👑 主控` / `🛡️ 备援` / `⚙️ 工作机` / `⏳ 待接管`。
+  - 聊天与二次刷新零盲区：发消息瞬间显示 `[data-sending-bubble]` 连接占位气泡，流式气泡新增 1 秒跳动计时器与模型徽章；日历/AI 复盘/画像/协同画布/系统体检与段位卡弹窗全面补齐二次加载 `.gb-inline-loading-bar` 与按钮禁用态。
+- **P1 · 消除静默点击、表单未保存提示与显式触发入口（`src/view-today.js`、`src/view-calendar.js`、`src/view-atlas.js`、`src/view-diy.js`、`src/drawer.js`、`src/view-canvas.js`、`src/modals.js`、`src/ui/composer.js`、`src/ui/chat.js`）**：
+  - 全量 70+ 处异步按钮补齐 `withButtonBusy` 或明确 Toast 反馈（皮肤/强调色即时乐观切换与失败回滚、休假模式提示、AI 复盘趋势立即高亮、画像采纳/忽略/刷新校准提示、看板阶段切换提示、语音听写红色脉冲录制态）。
+  - DIY 设置 7 个分区新增 `diyDirty`「有未保存更改」提示胶囊，编辑即亮起、保存后自动消除。
+  - 抽屉检索、新建看板卡片与新增职能记忆补齐显式「搜索 / + 添加」按钮及检索加载卡片，不再强依赖键盘回车。
+- **P2 · Windows 原生 NAS 探测、跨平台行尾规范与飞书角色持久化修复（`src/nas-sync.mjs`、`src/view-diy.js`、`src/lib/cluster-runtime.mjs`、`src/lib/store-manager.mjs`、`.gitattributes`）**：
+  - `getNasEnvironmentInfo()` 在 Windows 自动检测绿联云客户端安装目录，并通过 `net use` 解析已连接的 SMB 映射盘符（兼容中英文系统并跳过已断开盘符），快捷填充路径自动使用反斜杠（如 `Z:\GeminiBot`）。
+  - 修复 `set_feishu_role` / `takeover_feishu_host` 切换本机飞书角色后未同步更新内存 `store.studio.feishu.localRole`，以及 `persistStore()` 使用旧内存快照覆盖磁盘 `local-device.json` 导致 `standby` 被重置回 `primary` 的缺陷。
+  - `.gitattributes` 补齐 `*.css` 与 `*.yml` 强制 LF 规则，确保 Win ↔ Mac 双端协同开发零换行符噪音。
+
+---
+
 ## [6.6.0] - 2026-12-10
 
 ### 自动更新提醒、通俗功能汇报与一键安全热更新（Auto-Update & What's New）

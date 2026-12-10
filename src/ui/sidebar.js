@@ -2,7 +2,14 @@ import { renderAvatarHtml } from "../avatars-data.js";
 import { icon, brandMark } from "../icons.js";
 import { APP_VERSION } from "../lib/version.mjs";
 import { callTool } from "./api.js";
-import { applyStudioTheme, botById, SHORTCUT_CMD, SHORTCUT_PRIVACY, showToast } from "./common.js";
+import {
+  applyStudioTheme,
+  botById,
+  getGlobalActivityState,
+  SHORTCUT_CMD,
+  SHORTCUT_PRIVACY,
+  showToast,
+} from "./common.js";
 import { escapeHtml } from "./markdown.js";
 
 export function renderSidebarHtml(state) {
@@ -121,16 +128,61 @@ export function renderSidebarHtml(state) {
     <div class="gb-sb-foot">
       ${
         (() => {
+          const act = getGlobalActivityState();
+          const runningJobs = Object.values(state.activeJobs || {}).filter((j) => j && j.status !== "paused_approval").length;
+          const isBusy = act.count > 0 || runningJobs > 0;
+          const healthTone = state.recoveryMode || healthOverall === "error" ? "error" : healthOverall === "warn" ? "warn" : "ok";
+          const idleLabel = state.recoveryMode
+            ? "只读恢复模式"
+            : healthTone === "error"
+            ? "状态异常"
+            : runningJobs > 0
+            ? `${runningJobs} 个对话生成中`
+            : "插件就绪";
+          const displayLabel = act.count > 0
+            ? `${act.labels[act.labels.length - 1] || "处理中"}…`
+            : idleLabel;
+          const cs = state.clusterSummary;
+          const roleBadge = cs?.holdingFeishuHost
+            ? "👑 主控"
+            : cs?.feishuRole === "standby"
+            ? "🛡️ 备援"
+            : cs?.feishuRole === "worker"
+            ? "⚙️ 工作机"
+            : state.feishuStatus?.connected
+            ? "飞书在线"
+            : state.studio?.nasBackup?.lastSyncAt
+            ? `同步 ${String(state.studio.nasBackup.lastSyncAt).slice(-5)}`
+            : "点击体检";
+          if (col) return "";
+          return `<button type="button" id="gb-sb-status" class="gb-sb-status ${isBusy ? "is-busy" : ""} tone-${healthTone}" title="插件实时运行状态（点击查看完整体检与配额）">
+            <span class="gb-sb-status-l">
+              <span class="gb-pulse-dot ${isBusy ? "busy" : healthTone}"></span>
+              <span id="gb-sb-activity-txt" data-idle-label="${escapeHtml(idleLabel)}">${escapeHtml(displayLabel)}</span>
+            </span>
+            <span class="gb-sb-status-r">${escapeHtml(roleBadge)}</span>
+          </button>`;
+        })()
+      }
+      ${
+        (() => {
           const cs = state.clusterSummary;
           if (!cs?.bidirectionalActive) return "";
           const onCnt = cs.onlineDevices || 1;
           const confCnt = cs.conflictsCount || 0;
           const isWarn = Boolean(cs.clusterMismatch || cs.lastError || confCnt > 0);
+          const roleText = cs.holdingFeishuHost
+            ? "👑 主控"
+            : cs.feishuRole === "standby"
+            ? "🛡️ 备援"
+            : cs.feishuRole === "worker"
+            ? "⚙️ 工作机"
+            : "⏳ 待接管";
           return col
-            ? `<button type="button" id="btn-sb-cluster" class="gb-icon-btn" style="margin-bottom:6px;${isWarn ? "color:#F59E0B;" : ""}" title="多设备双向同步（${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}）" aria-label="多设备同步状态">${icon("hardDrive", 15)}</button>`
+            ? `<button type="button" id="btn-sb-cluster" class="gb-icon-btn" style="margin-bottom:6px;${isWarn ? "color:#F59E0B;" : ""}" title="多设备双向同步（${onCnt} 台在线 · ${roleText}${confCnt ? ` · 冲突 ${confCnt}` : ""}）" aria-label="多设备同步状态">${icon("hardDrive", 15)}</button>`
             : `<button type="button" id="btn-sb-cluster" class="gb-mini-btn" style="width:100%;justify-content:space-between;margin-bottom:6px;padding:0 9px;${isWarn ? "border-color:rgba(245,158,11,0.55);color:#F59E0B;" : ""}" title="点击管理绿联 NAS 同步与多设备状态">
                 <span>${isWarn ? "⚠️" : "☁️"} ${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}</span>
-                <span style="font-size:10.5px;opacity:0.85;">${cs.holdingFeishuHost ? "👑 主控" : "工作机"}</span>
+                <span style="font-size:10.5px;opacity:0.85;">${roleText}</span>
               </button>`;
         })()
       }
@@ -229,11 +281,16 @@ export function renderSidebarDOM(ctx) {
     state.mobileSidebarOpen = false;
     renderSidebarDOM(ctx);
   });
-  host.querySelector("#btn-health")?.addEventListener("click", async () => {
+  const openHealthModal = async () => {
     closeMobileIfOpen();
     state.modal = { kind: "health", loading: true, error: "" };
     renderModalHost();
-    const res = await callTool(app, "app_health", { action: "check", forceRefresh: false }, { silent: true });
+    const res = await callTool(
+      app,
+      "app_health",
+      { action: "check", forceRefresh: false },
+      { silent: true, trackActivity: true, actionLabel: "运行状态体检" }
+    );
     if (!state.modal || state.modal.kind !== "health") return;
     state.modal.loading = false;
     if (!res.ok) {
@@ -242,7 +299,9 @@ export function renderSidebarDOM(ctx) {
       state.health = res.data.health;
     }
     renderModalHost();
-  });
+  };
+  host.querySelector("#btn-health")?.addEventListener("click", openHealthModal);
+  host.querySelector("#gb-sb-status")?.addEventListener("click", openHealthModal);
   host.querySelector("#btn-privacy")?.addEventListener("click", () => {
     state.privacyMode = !state.privacyMode;
     applyStudioTheme(state);

@@ -5,7 +5,13 @@ import { ROLE_PACKS } from "./lib/role-packs.mjs";
 import { getLocalDate, getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
 import { callTool } from "./ui/api.js";
-import { openConfirmDialog, renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
+import {
+  applyStudioTheme,
+  openConfirmDialog,
+  renderViewFeedback,
+  showToast as defaultShowToast,
+  withButtonBusy,
+} from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
 
 const TIMEZONE_PRESETS = [
@@ -40,6 +46,9 @@ export function renderDiyView(state) {
   const tab = state.diyTab || "appearance";
   const diyLoad = state.diyLoading || {};
   const diyErr = state.diyErrors || {};
+  const diyDirty = state.diyDirty || {};
+  const dirtyPill = (key) =>
+    `<span id="diy-dirty-${key}" class="gb-dirty-pill" style="display:${diyDirty[key] ? "inline-flex" : "none"};">● 有未保存改动</span>`;
 
   return `
     <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:18px;">
@@ -165,7 +174,10 @@ export function renderDiyView(state) {
                     })
                     .join("")}
                 </div>
-                <button type="button" id="diy-save-mods" class="gb-btn gb-btn-primary" style="margin-top:10px;">${icon("check", 14)}<span>保存模块名称</span></button>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;">
+                  <button type="button" id="diy-save-mods" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存模块名称</span></button>
+                  ${dirtyPill("appearance")}
+                </div>
               </div>
             </div>`
           : ""
@@ -185,7 +197,7 @@ export function renderDiyView(state) {
                 <input id="prof-brief-focus" class="gb-input" value="${escapeHtml(studio.briefFocus || "")}" placeholder="例如：宏观经济与产品设计、新能源产业链" />
               </div>
               <div><span class="gb-field-label">通用沟通要求</span><textarea id="prof-rules" class="gb-input" rows="3">${escapeHtml(profile.globalRules || "")}</textarea></div>
-              <div><button type="button" id="diy-save-prof" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存资料</span></button></div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;"><button type="button" id="diy-save-prof" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>保存资料</span></button>${dirtyPill("profile")}</div>
             </div>`
           : ""
       }
@@ -247,9 +259,10 @@ export function renderDiyView(state) {
                       <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="diy-aiw-src-cursor" ${srcs.cursor !== false ? "checked" : ""} /> Cursor</label>
                     </div>
                   </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                     <button type="button" id="diy-aiw-save" class="gb-btn gb-btn-primary">${icon("check", 13)}<span>保存复盘设置</span></button>
                     <button type="button" id="diy-aiw-sync-now" class="gb-btn">${icon("refresh", 13)}<span>立即同步本机快照</span></button>
+                    ${dirtyPill("routines")}
                   </div>
                 </div>`;
               })()}
@@ -424,6 +437,7 @@ export function renderDiyView(state) {
                   </div>
                   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                     <button type="button" id="diy-save-routing" class="gb-btn gb-btn-primary">保存路由与预算策略</button>
+                    ${dirtyPill("models")}
                     <span style="font-size:11.5px;color:var(--fg-2);">达到每日预算上限后自动暂停后台例行与自动提案（手动对话将展示提醒）</span>
                   </div>
                 </div>
@@ -595,7 +609,7 @@ export function renderDiyView(state) {
                   </div>
                 </div>
 
-                ${diyLoad.feishu ? `<div style="font-size:12px;color:var(--fg-2);">正在同步飞书状态…</div>` : ""}
+                ${diyLoad.feishu ? `<div class="gb-inline-loading-bar" role="status" style="width:fit-content;"><span class="gb-spinner" aria-hidden="true"></span><span>正在同步飞书状态…</span></div>` : ""}
                 ${
                   diyErr.feishu
                     ? `<div style="padding:8px 10px;border-radius:9px;background:rgba(239,68,68,0.1);color:#F87171;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;" role="alert">
@@ -642,10 +656,11 @@ export function renderDiyView(state) {
                       : ""}
                   </div>`;
                 })()}
-                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
                   <button type="button" id="fs-test" class="gb-btn">${icon("zap", 14)}<span>测试凭据</span></button>
                   <button type="button" id="fs-save" class="gb-btn gb-btn-primary">${icon("link", 14)}<span>保存并连接</span></button>
                   <button type="button" id="fs-push-test" class="gb-btn">${icon("send", 14)}<span>发一条测试消息</span></button>
+                  ${dirtyPill("feishu")}
                 </div>
 
                 <div style="padding:14px 16px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
@@ -697,7 +712,7 @@ export function renderDiyView(state) {
                   </div>
                 </div>
 
-                ${diyLoad.nas ? `<div style="font-size:12px;color:var(--fg-2);">正在探测 NAS 环境与挂载状态…</div>` : ""}
+                ${diyLoad.nas ? `<div class="gb-inline-loading-bar" role="status" style="width:fit-content;"><span class="gb-spinner" aria-hidden="true"></span><span>正在探测 NAS 环境与挂载状态…</span></div>` : ""}
                 ${
                   diyErr.nas
                     ? `<div style="padding:8px 10px;border-radius:9px;background:rgba(239,68,68,0.1);color:#F87171;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;" role="alert">
@@ -752,7 +767,13 @@ export function renderDiyView(state) {
                     : mode === "mount"
                     ? `<div style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
                         <div><span class="gb-field-label">目标路径（macOS SMB 如 <code>/Volumes/Home/GeminiBot</code>，Windows 映射盘如 <code>Z:\\GeminiBot</code>，或「绿联云」同步文件夹）</span><input id="nas-mp" class="gb-input" value="${escapeHtml(nc.mountPath || "")}" placeholder="/Volumes/Home/GeminiBot 或 Z:\\GeminiBot" /></div>
-                        ${nasEnv.mountedVolumes?.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11px;align-items:center;"><span style="color:var(--fg-3);">检测到当前已挂载：</span>${nasEnv.mountedVolumes.map((v) => `<button type="button" class="gb-mini-btn" data-pick-vol="${escapeHtml(v)}/GeminiBot">${escapeHtml(v)}</button>`).join("")}</div>` : ""}
+                        ${nasEnv.mountedVolumes?.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;font-size:11px;align-items:center;"><span style="color:var(--fg-3);">检测到当前已挂载：</span>${nasEnv.mountedVolumes.map((v) => {
+                          const isWinVol = nasEnv.platform === "win32" || /^[A-Za-z]:/.test(v) || v.includes("\\");
+                          const targetVolPath = isWinVol
+                            ? `${v.replace(/[\\/]+$/, "")}\\GeminiBot`
+                            : `${v.replace(/\/+$/, "")}/GeminiBot`;
+                          return `<button type="button" class="gb-mini-btn" data-pick-vol="${escapeHtml(targetVolPath)}">${escapeHtml(v)}</button>`;
+                        }).join("")}</div>` : ""}
                       </div>`
                     : `<div class="gb-form-4col" style="padding:10px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bd);">
                         <div><span class="gb-field-label">NAS 主机/Tailscale IP</span><input id="nas-ssh-host" class="gb-input" value="${escapeHtml(nc.sshHost || "")}" placeholder="100.x.x.x" /></div>
@@ -800,6 +821,7 @@ export function renderDiyView(state) {
                   <button type="button" id="nas-test" class="gb-btn">${icon("zap", 14)}<span>测试连接</span></button>
                   <button type="button" id="nas-save" class="gb-btn">${icon("check", 14)}<span>保存配置</span></button>
                   <button type="button" id="nas-sync" class="gb-btn gb-btn-primary">${icon("refresh", 14)}<span>${nc.syncMode === "bidirectional" ? "立即双向同步" : "立即备份到 NAS"}</span></button>
+                  ${dirtyPill("nas")}
                 </div>
 
                 <div style="font-size:11.5px;color:var(--fg-2);padding:8px 10px;border-radius:9px;background:var(--bg-1);">
@@ -1015,10 +1037,10 @@ export function renderDiyView(state) {
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
                       <button type="button" id="diy-upd-whatsnew" class="gb-btn">${icon("sparkles", 13)}<span>查看本版功能汇报</span></button>
-                      <button type="button" id="diy-upd-check" class="gb-btn" ${state.updateChecking || state.updateInstalling ? "disabled" : ""}>${icon("refresh", 13)}<span>${state.updateChecking ? "检查中…" : "立即检查更新"}</span></button>
+                      <button type="button" id="diy-upd-check" class="gb-btn${state.updateChecking ? " is-busy" : ""}" ${state.updateChecking || state.updateInstalling ? "disabled" : ""} aria-busy="${state.updateChecking ? "true" : "false"}">${state.updateChecking ? `<span class="gb-spinner" aria-hidden="true"></span>` : icon("refresh", 13)}<span>${state.updateChecking ? "检查中…" : "立即检查更新"}</span></button>
                       ${
                         hasUpdate && !pendingVer && info.canAutoUpdate
-                          ? `<button type="button" id="diy-upd-apply" class="gb-btn gb-btn-primary" ${state.updateInstalling ? "disabled" : ""}>${icon("download", 13)}<span>${state.updateInstalling ? "下载校验中…" : `⚡ 一键更新到 v${escapeHtml(latest.version)}`}</span></button>`
+                          ? `<button type="button" id="diy-upd-apply" class="gb-btn gb-btn-primary${state.updateInstalling ? " is-busy" : ""}" ${state.updateInstalling ? "disabled" : ""} aria-busy="${state.updateInstalling ? "true" : "false"}">${state.updateInstalling ? `<span class="gb-spinner" aria-hidden="true"></span>` : icon("download", 13)}<span>${state.updateInstalling ? "下载校验中…" : `⚡ 一键更新到 v${escapeHtml(latest.version)}`}</span></button>`
                           : ""
                       }
                     </div>
@@ -1064,7 +1086,8 @@ export function renderDiyView(state) {
                       <label for="diy-upd-mirror" class="gb-field-label" style="margin:0;">可选：自定义备用更新源镜像 URL（仅 HTTPS，适合公司内网或 GitHub 较慢时使用）</label>
                       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                         <input id="diy-upd-mirror" type="url" class="gb-input" style="flex:1 1 280px;" value="${escapeHtml(info.mirrorManifestUrl || "")}" placeholder="留空默认官方 GitHub Releases，或填 https://.../release-manifest.json" />
-                        <button type="button" id="diy-upd-save-prefs" class="gb-btn">保存更新设置</button>
+                        <button type="button" id="diy-upd-save-prefs" class="gb-btn ${diyDirty.updates ? "gb-btn-primary" : ""}">保存更新设置</button>
+                        ${dirtyPill("updates")}
                       </div>
                     </div>
                     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--fg-3);">
@@ -1121,7 +1144,7 @@ export async function loadDiyTabData({ app, state, renderMain, showToast = defau
         app,
         "app_studio_config",
         { action: "get_usage", ...(force ? { force: true } : {}) },
-        { silent: true }
+        { silent: true, trackActivity: true, actionLabel: "查询模型配额" }
       );
       if (!res.ok) {
         state.diyErrors.models = res.error || "配额查询失败";
@@ -1143,7 +1166,7 @@ export async function loadDiyTabData({ app, state, renderMain, showToast = defau
     state.diyErrors.feishu = "";
     renderMain?.();
     try {
-      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true });
+      const res = await callTool(app, "app_feishu", { action: "status" }, { silent: true, trackActivity: true, actionLabel: "检查飞书状态" });
       if (!res.ok) {
         state.diyErrors.feishu = res.error || "获取飞书状态失败";
       } else {
@@ -1165,7 +1188,7 @@ export async function loadDiyTabData({ app, state, renderMain, showToast = defau
     renderMain?.();
     try {
       const [res, devRes] = await Promise.all([
-        callTool(app, "app_nas_backup", { action: "status" }, { silent: true }),
+        callTool(app, "app_nas_backup", { action: "status" }, { silent: true, trackActivity: true, actionLabel: "探测 NAS 状态" }),
         callTool(app, "app_devices", { action: "list" }, { silent: true }),
       ]);
       if (!res.ok) {
@@ -1210,8 +1233,35 @@ export function bindDiyView(ctx) {
   };
 
   state.diyDrafts ||= { feishu: null, nas: null };
+  state.diyDirty ||= { appearance: false, profile: false, routines: false, models: false, feishu: false, nas: false, updates: false };
   state.diyLoading ||= { models: false, feishu: false, nas: false };
   state.diyErrors ||= { models: "", feishu: "", nas: "" };
+
+  const setDiyDirty = (sectionKey, isDirty = true) => {
+    state.diyDirty ||= {};
+    state.diyDirty[sectionKey] = Boolean(isDirty);
+    const pill = host.querySelector(`#diy-dirty-${sectionKey}`);
+    if (pill) pill.style.display = isDirty ? "inline-flex" : "none";
+    if (sectionKey === "updates") {
+      host.querySelector("#diy-upd-save-prefs")?.classList.toggle("gb-btn-primary", Boolean(isDirty));
+    }
+  };
+  host.querySelectorAll("[data-mod-name]").forEach((el) => el.addEventListener("input", () => setDiyDirty("appearance", true)));
+  for (const id of ["#prof-nick", "#prof-role", "#prof-focus", "#prof-brief-focus", "#prof-rules"]) {
+    host.querySelector(id)?.addEventListener("input", () => setDiyDirty("profile", true));
+  }
+  for (const id of ["#diy-aiw-enabled", "#diy-aiw-auto", "#diy-aiw-feishu", "#diy-aiw-time", "#diy-aiw-model", "#diy-aiw-src-antigravity", "#diy-aiw-src-geminibot", "#diy-aiw-src-codex", "#diy-aiw-src-claudeCode", "#diy-aiw-src-cursor"]) {
+    host.querySelector(id)?.addEventListener("change", () => setDiyDirty("routines", true));
+    host.querySelector(id)?.addEventListener("input", () => setDiyDirty("routines", true));
+  }
+  for (const id of ["#diy-auto-fb", "#diy-fb-th", "#diy-fb-mod", "#diy-cap-total", "#diy-cap-bg", "#diy-bg-model"]) {
+    host.querySelector(id)?.addEventListener("change", () => setDiyDirty("models", true));
+    host.querySelector(id)?.addEventListener("input", () => setDiyDirty("models", true));
+  }
+  for (const id of ["#diy-upd-auto", "#diy-upd-mirror"]) {
+    host.querySelector(id)?.addEventListener("change", () => setDiyDirty("updates", true));
+    host.querySelector(id)?.addEventListener("input", () => setDiyDirty("updates", true));
+  }
 
   const saveFeishuDraftFromDom = () => {
     const appIdEl = host.querySelector("#fs-appid");
@@ -1277,19 +1327,21 @@ export function bindDiyView(ctx) {
   });
 
   host.querySelectorAll("[data-install-role-pack]").forEach((b) => {
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const packId = b.dataset.installRolePack;
-      const res = await callTool(
-        app,
-        "app_studio_config",
-        { action: "install_role_pack", packId },
-        { actionLabel: "安装场景角色包", showToast }
-      );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      renderAll();
-      const added = (res.data?.addedBots || []).length;
-      showToast(added > 0 ? `✨ 已安装「${res.data?.pack?.name || packId}」，新增 ${added} 位伙伴！` : `✓「${res.data?.pack?.name || packId}」中的角色均已存在，未覆盖你的定制设定`);
+      void withButtonBusy(b, "安装中…", async () => {
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "install_role_pack", packId },
+          { actionLabel: "安装场景角色包", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        renderAll();
+        const added = (res.data?.addedBots || []).length;
+        showToast(added > 0 ? `✨ 已安装「${res.data?.pack?.name || packId}」，新增 ${added} 位伙伴！` : `✓「${res.data?.pack?.name || packId}」中的角色均已存在，未覆盖你的定制设定`);
+      });
     });
   });
 
@@ -1320,29 +1372,49 @@ export function bindDiyView(ctx) {
 
   host.querySelectorAll("[data-set-skin]").forEach((b) => {
     b.addEventListener("click", async () => {
+      const nextSkin = b.dataset.setSkin;
+      const prevSkin = state.studio?.theme === "paper" ? "paper" : "graphite";
+      if (nextSkin === prevSkin) return;
+      state.studio = { ...(state.studio || {}), theme: nextSkin };
+      applyStudioTheme(state);
+      renderAll?.();
       const res = await callTool(
         app,
         "app_studio_config",
-        { action: "update_studio", data: { theme: b.dataset.setSkin } },
+        { action: "update_studio", data: { theme: nextSkin } },
         { actionLabel: "切换主题皮肤", showToast }
       );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      renderAll();
+      if (!res.ok) {
+        state.studio = { ...(state.studio || {}), theme: prevSkin };
+        applyStudioTheme(state);
+        renderAll?.();
+        return;
+      }
+      showToast(nextSkin === "paper" ? "☀️ 已切换为暖纸白主题" : "🌙 已切换为深石墨黑主题");
     });
   });
 
   host.querySelectorAll("[data-set-acc]").forEach((b) => {
     b.addEventListener("click", async () => {
+      const nextAcc = b.dataset.setAcc;
+      const prevAcc = state.studio?.accent || "#E87D3E";
+      if (nextAcc === prevAcc) return;
+      state.studio = { ...(state.studio || {}), accent: nextAcc };
+      applyStudioTheme(state);
+      renderAll?.();
       const res = await callTool(
         app,
         "app_studio_config",
-        { action: "update_studio", data: { accent: b.dataset.setAcc } },
+        { action: "update_studio", data: { accent: nextAcc } },
         { actionLabel: "切换强调色", showToast }
       );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      renderAll();
+      if (!res.ok) {
+        state.studio = { ...(state.studio || {}), accent: prevAcc };
+        applyStudioTheme(state);
+        renderAll?.();
+        return;
+      }
+      showToast("🎨 已更新主题强调色");
     });
   });
 
@@ -1363,140 +1435,165 @@ export function bindDiyView(ctx) {
   });
 
   host.querySelectorAll("[data-apply-pack]").forEach((b) => {
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "切换中…", async () => {
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "apply_industry_pack", packId: b.dataset.applyPack },
+          { actionLabel: "套用场景模板", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        renderAll();
+        showToast("已切换通用模块名称方案！");
+      });
+    });
+  });
+
+  host.querySelector("#diy-save-mods")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const nextMods = JSON.parse(JSON.stringify(state.studio?.modules || {}));
+      host.querySelectorAll("[data-mod-name]").forEach((inp) => {
+        nextMods[inp.dataset.modName] ||= {};
+        nextMods[inp.dataset.modName].name = inp.value.trim() || inp.dataset.modName;
+      });
       const res = await callTool(
         app,
         "app_studio_config",
-        { action: "apply_industry_pack", packId: b.dataset.applyPack },
-        { actionLabel: "套用场景模板", showToast }
+        { action: "update_studio", data: { modules: nextMods } },
+        { actionLabel: "保存模块名称", showToast }
+      );
+      if (!res.ok) return;
+      setDiyDirty("appearance", false);
+      await refreshBootstrap();
+      renderAll();
+      showToast("✓ 模块名称已保存");
+    });
+  });
+
+  host.querySelector("#diy-save-prof")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const userProfile = {
+        nickname: host.querySelector("#prof-nick")?.value.trim() || "你",
+        role: host.querySelector("#prof-role")?.value.trim() || "",
+        currentFocus: host.querySelector("#prof-focus")?.value.trim() || "",
+        globalRules: host.querySelector("#prof-rules")?.value.trim() || "",
+      };
+      const briefEl = host.querySelector("#prof-brief-focus");
+      const payloadData = {
+        userProfile,
+        ...(briefEl ? { briefFocus: briefEl.value.trim() } : {}),
+      };
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_studio", data: payloadData },
+        { actionLabel: "保存个人资料", showToast }
+      );
+      if (!res.ok) return;
+      setDiyDirty("profile", false);
+      await refreshBootstrap();
+      showToast("✓ 已更新全角色共享个人底账");
+    });
+  });
+
+  host.querySelector("#diy-save-brief-focus")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const briefFocus = host.querySelector("#diy-brief-focus")?.value.trim() || "";
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_studio", data: { briefFocus } },
+        { actionLabel: "保存早报关注主题", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      renderMain();
+      showToast(briefFocus ? `✓ 已更新早报关注主题为「${briefFocus}」` : "✓ 已清空早报关注主题（将不再自动推送默认早报）");
+    });
+  });
+
+  host.querySelector("#diy-tog-vac")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "切换中…", async () => {
+      const res = await callTool(
+        app,
+        "app_routine_center",
+        { action: "toggle_vacation" },
+        { actionLabel: "切换休假模式", showToast }
       );
       if (!res.ok) return;
       await refreshBootstrap();
       renderAll();
-      showToast("已切换通用模块名称方案！");
+      showToast(state.studio?.vacationMode ? "🌴 已开启休假免打扰模式（定时任务暂停）" : "✅ 已关闭休假模式，恢复每日定时任务");
     });
   });
 
-  host.querySelector("#diy-save-mods")?.addEventListener("click", async () => {
-    const nextMods = JSON.parse(JSON.stringify(state.studio?.modules || {}));
-    host.querySelectorAll("[data-mod-name]").forEach((inp) => {
-      nextMods[inp.dataset.modName] ||= {};
-      nextMods[inp.dataset.modName].name = inp.value.trim() || inp.dataset.modName;
+  host.querySelector("#diy-aiw-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const aiWorkReview = {
+        enabled: Boolean(host.querySelector("#diy-aiw-enabled")?.checked),
+        autoNightly: Boolean(host.querySelector("#diy-aiw-auto")?.checked),
+        autoPushFeishu: Boolean(host.querySelector("#diy-aiw-feishu")?.checked),
+        scheduleTime: host.querySelector("#diy-aiw-time")?.value.trim() || "22:30",
+        modelId: host.querySelector("#diy-aiw-model")?.value || "claude-opus-5-5-high",
+        sources: {
+          antigravity: Boolean(host.querySelector("#diy-aiw-src-antigravity")?.checked),
+          geminibot: Boolean(host.querySelector("#diy-aiw-src-geminibot")?.checked),
+          codex: Boolean(host.querySelector("#diy-aiw-src-codex")?.checked),
+          claudeCode: Boolean(host.querySelector("#diy-aiw-src-claudeCode")?.checked),
+          cursor: Boolean(host.querySelector("#diy-aiw-src-cursor")?.checked),
+        },
+      };
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_studio", data: { aiWorkReview } },
+        { actionLabel: "保存每日 AI 协作复盘设置", showToast }
+      );
+      if (!res.ok) return;
+      setDiyDirty("routines", false);
+      await refreshBootstrap();
+      renderMain();
+      showToast("✅ 已保存每日 AI 协作复盘设置");
     });
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: { modules: nextMods } },
-      { actionLabel: "保存模块名称", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderAll();
-    showToast("✓ 模块名称已保存");
   });
 
-  host.querySelector("#diy-save-prof")?.addEventListener("click", async () => {
-    const userProfile = {
-      nickname: host.querySelector("#prof-nick")?.value.trim() || "你",
-      role: host.querySelector("#prof-role")?.value.trim() || "",
-      currentFocus: host.querySelector("#prof-focus")?.value.trim() || "",
-      globalRules: host.querySelector("#prof-rules")?.value.trim() || "",
-    };
-    const briefEl = host.querySelector("#prof-brief-focus");
-    const payloadData = {
-      userProfile,
-      ...(briefEl ? { briefFocus: briefEl.value.trim() } : {}),
-    };
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: payloadData },
-      { actionLabel: "保存个人资料", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    showToast("✓ 已更新全角色共享个人底账");
-  });
-
-  host.querySelector("#diy-save-brief-focus")?.addEventListener("click", async () => {
-    const briefFocus = host.querySelector("#diy-brief-focus")?.value.trim() || "";
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: { briefFocus } },
-      { actionLabel: "保存早报关注主题", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderMain();
-    showToast(briefFocus ? `✓ 已更新早报关注主题为「${briefFocus}」` : "✓ 已清空早报关注主题（将不再自动推送默认早报）");
-  });
-
-  host.querySelector("#diy-tog-vac")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_routine_center",
-      { action: "toggle_vacation" },
-      { actionLabel: "切换休假模式", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderAll();
-  });
-
-  host.querySelector("#diy-aiw-save")?.addEventListener("click", async () => {
-    const aiWorkReview = {
-      enabled: Boolean(host.querySelector("#diy-aiw-enabled")?.checked),
-      autoNightly: Boolean(host.querySelector("#diy-aiw-auto")?.checked),
-      autoPushFeishu: Boolean(host.querySelector("#diy-aiw-feishu")?.checked),
-      scheduleTime: host.querySelector("#diy-aiw-time")?.value.trim() || "22:30",
-      modelId: host.querySelector("#diy-aiw-model")?.value || "claude-opus-5-5-high",
-      sources: {
-        antigravity: Boolean(host.querySelector("#diy-aiw-src-antigravity")?.checked),
-        geminibot: Boolean(host.querySelector("#diy-aiw-src-geminibot")?.checked),
-        codex: Boolean(host.querySelector("#diy-aiw-src-codex")?.checked),
-        claudeCode: Boolean(host.querySelector("#diy-aiw-src-claudeCode")?.checked),
-        cursor: Boolean(host.querySelector("#diy-aiw-src-cursor")?.checked),
+  host.querySelector("#diy-aiw-sync-now")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "采集中…",
+      async () => {
+        const res = await callTool(
+          app,
+          "app_insights",
+          { action: "ai_work_sync_snapshot", force: true },
+          { actionLabel: "同步本机 AI 协作快照", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        showToast(res.data?.empty ? "✓ 本机今日暂无活跃 AI 协作记录" : "✅ 已完成本机 AI 协作快照同步");
       },
-    };
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: { aiWorkReview } },
-      { actionLabel: "保存每日 AI 协作复盘设置", showToast }
+      { loadingToast: "🔄 正在扫描本机 AI 协作日志…", showToast }
     );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderMain();
-    showToast("✅ 已保存每日 AI 协作复盘设置");
-  });
-
-  host.querySelector("#diy-aiw-sync-now")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_insights",
-      { action: "ai_work_sync_snapshot", force: true },
-      { actionLabel: "同步本机 AI 协作快照", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    showToast(res.data?.empty ? "✓ 本机今日暂无活跃 AI 协作记录" : "✅ 已完成本机 AI 协作快照同步");
   });
 
   host.querySelectorAll("[data-rt-edit]").forEach((b) =>
     b.addEventListener("click", () => openBotArchiveCard(b.dataset.rtEdit))
   );
   host.querySelectorAll("[data-rt-run]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const res = await callTool(
-        app,
-        "app_routine_center",
-        { action: "run_now", botId: b.dataset.rtRun },
-        { actionLabel: "执行例行任务", showToast }
-      );
-      if (!res.ok) return;
-      showToast("⏰ 已触发立即执行例行任务！");
-      await selectThread(b.dataset.rtRun, false, true);
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "触发中…", async () => {
+        const res = await callTool(
+          app,
+          "app_routine_center",
+          { action: "run_now", botId: b.dataset.rtRun },
+          { actionLabel: "执行例行任务", showToast }
+        );
+        if (!res.ok) return;
+        showToast("⏰ 已触发立即执行例行任务！");
+        await selectThread(b.dataset.rtRun, false, true);
+      });
     });
   });
 
@@ -1523,81 +1620,88 @@ export function bindDiyView(ctx) {
     const lbl = host.querySelector("#diy-fb-th-lbl");
     if (lbl) lbl.textContent = `${e.target.value}%`;
   });
-  host.querySelector("#diy-save-routing")?.addEventListener("click", async () => {
-    const parseCap = (id) => {
-      const el = host.querySelector(id);
-      if (!el) return undefined;
-      const v = String(el.value || "").trim();
-      if (!v || Number(v) <= 0) return null;
-      return Math.floor(Number(v));
-    };
-    const capTotal = parseCap("#diy-cap-total");
-    const capBg = parseCap("#diy-cap-bg");
-    const bgModel = host.querySelector("#diy-bg-model")?.value;
-    const modelRouting = {
-      autoFallback: Boolean(host.querySelector("#diy-auto-fb")?.checked),
-      geminiThreshold: Number(host.querySelector("#diy-fb-th")?.value || 20),
-      fallbackModel: host.querySelector("#diy-fb-mod")?.value || "claude-sonnet-5-5-medium",
-      ...(bgModel ? { backgroundModel: bgModel } : {}),
-      ...(capTotal !== undefined ? { dailyBudgetCap: capTotal } : {}),
-      ...(capBg !== undefined ? { dailyBackgroundCap: capBg } : {}),
-    };
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: { modelRouting } },
-      { actionLabel: "保存路由与预算规则", showToast }
-    );
-    if (!res.ok) return;
-    if (res.data?.quotaSummary) state.quotaSummary = res.data.quotaSummary;
-    if (state.quotaUsage && res.data?.quotaSummary) {
-      state.quotaUsage.breakdown = res.data.quotaSummary;
-      state.quotaUsage.budget = res.data.quotaSummary.budget;
-    }
-    await refreshBootstrap();
-    renderMain();
-    showToast("✓ 已保存路由与每日预算策略");
+  host.querySelector("#diy-save-routing")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const parseCap = (id) => {
+        const el = host.querySelector(id);
+        if (!el) return undefined;
+        const v = String(el.value || "").trim();
+        if (!v || Number(v) <= 0) return null;
+        return Math.floor(Number(v));
+      };
+      const capTotal = parseCap("#diy-cap-total");
+      const capBg = parseCap("#diy-cap-bg");
+      const bgModel = host.querySelector("#diy-bg-model")?.value;
+      const modelRouting = {
+        autoFallback: Boolean(host.querySelector("#diy-auto-fb")?.checked),
+        geminiThreshold: Number(host.querySelector("#diy-fb-th")?.value || 20),
+        fallbackModel: host.querySelector("#diy-fb-mod")?.value || "claude-sonnet-5-5-medium",
+        ...(bgModel ? { backgroundModel: bgModel } : {}),
+        ...(capTotal !== undefined ? { dailyBudgetCap: capTotal } : {}),
+        ...(capBg !== undefined ? { dailyBackgroundCap: capBg } : {}),
+      };
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_studio", data: { modelRouting } },
+        { actionLabel: "保存路由与预算规则", showToast }
+      );
+      if (!res.ok) return;
+      setDiyDirty("models", false);
+      if (res.data?.quotaSummary) state.quotaSummary = res.data.quotaSummary;
+      if (state.quotaUsage && res.data?.quotaSummary) {
+        state.quotaUsage.breakdown = res.data.quotaSummary;
+        state.quotaUsage.budget = res.data.quotaSummary.budget;
+      }
+      await refreshBootstrap();
+      renderMain();
+      showToast("✓ 已保存路由与每日预算策略");
+    });
   });
 
-  host.querySelector("#diy-cm-add")?.addEventListener("click", async () => {
+  host.querySelector("#diy-cm-add")?.addEventListener("click", (ev) => {
     const id = host.querySelector("#diy-cm-id")?.value.trim();
     if (!id) {
       showToast("⚠️ 请填写自定义模型 ID");
       return;
     }
-    const label = host.querySelector("#diy-cm-label")?.value.trim() || id;
-    const pool = host.querySelector("#diy-cm-pool")?.value || "other";
-    const tier = host.querySelector("#diy-cm-tier")?.value || "medium";
-    const prev = Array.isArray(state.studio?.customModels) ? [...state.studio.customModels] : [];
-    const next = [...prev.filter((m) => m.id !== id), { id, label, shortLabel: label, pool, tier, desc: "用户自定义模型" }];
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_studio", data: { customModels: next } },
-      { actionLabel: "添加自定义模型", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    renderMain();
-    showToast(`✓ 已添加自定义模型 ${label}`);
-  });
-
-  host.querySelectorAll("[data-del-custom-model]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const targetId = b.dataset.delCustomModel;
-      const next = (Array.isArray(state.studio?.customModels) ? state.studio.customModels : []).filter(
-        (m) => m.id !== targetId
-      );
+    void withButtonBusy(ev.currentTarget, "添加中…", async () => {
+      const label = host.querySelector("#diy-cm-label")?.value.trim() || id;
+      const pool = host.querySelector("#diy-cm-pool")?.value || "other";
+      const tier = host.querySelector("#diy-cm-tier")?.value || "medium";
+      const prev = Array.isArray(state.studio?.customModels) ? [...state.studio.customModels] : [];
+      const next = [...prev.filter((m) => m.id !== id), { id, label, shortLabel: label, pool, tier, desc: "用户自定义模型" }];
       const res = await callTool(
         app,
         "app_studio_config",
         { action: "update_studio", data: { customModels: next } },
-        { actionLabel: "删除自定义模型", showToast }
+        { actionLabel: "添加自定义模型", showToast }
       );
       if (!res.ok) return;
       await refreshBootstrap();
       renderMain();
-      showToast("✓ 已移除自定义模型");
+      showToast(`✓ 已添加自定义模型 ${label}`);
+    });
+  });
+
+  host.querySelectorAll("[data-del-custom-model]").forEach((b) =>
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "", async () => {
+        const targetId = b.dataset.delCustomModel;
+        const next = (Array.isArray(state.studio?.customModels) ? state.studio.customModels : []).filter(
+          (m) => m.id !== targetId
+        );
+        const res = await callTool(
+          app,
+          "app_studio_config",
+          { action: "update_studio", data: { customModels: next } },
+          { actionLabel: "删除自定义模型", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        renderMain();
+        showToast("✓ 已移除自定义模型");
+      });
     })
   );
 
@@ -1615,23 +1719,31 @@ export function bindDiyView(ctx) {
     );
   };
   for (const id of ["#fs-appid", "#fs-secret", "#fs-enabled", "#fs-push", "#fs-allow-group"]) {
-    host.querySelector(id)?.addEventListener("input", saveFeishuDraftFromDom);
-    host.querySelector(id)?.addEventListener("change", saveFeishuDraftFromDom);
+    host.querySelector(id)?.addEventListener("input", () => {
+      saveFeishuDraftFromDom();
+      setDiyDirty("feishu", true);
+    });
+    host.querySelector(id)?.addEventListener("change", () => {
+      saveFeishuDraftFromDom();
+      setDiyDirty("feishu", true);
+    });
   }
 
-  host.querySelector("#fs-pair-gen")?.addEventListener("click", async () => {
-    saveFeishuDraftFromDom();
-    const res = await callTool(
-      app,
-      "app_feishu",
-      { action: "generate_pair_code" },
-      { actionLabel: "生成配对码", showToast }
-    );
-    if (!res.ok) return;
-    const sc = res.data || {};
-    state.feishuPairCode = { active: true, code: sc.code, expiresAt: sc.expiresAt };
-    renderMain();
-    showToast(`🔑 配对码已生成：${sc.code}（10 分钟内有效）`);
+  host.querySelector("#fs-pair-gen")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "生成中…", async () => {
+      saveFeishuDraftFromDom();
+      const res = await callTool(
+        app,
+        "app_feishu",
+        { action: "generate_pair_code" },
+        { actionLabel: "生成配对码", showToast }
+      );
+      if (!res.ok) return;
+      const sc = res.data || {};
+      state.feishuPairCode = { active: true, code: sc.code, expiresAt: sc.expiresAt };
+      renderMain();
+      showToast(`🔑 配对码已生成：${sc.code}（10 分钟内有效）`);
+    });
   });
 
   host.querySelector("#fs-unbind")?.addEventListener("click", () => {
@@ -1650,6 +1762,7 @@ export function bindDiyView(ctx) {
         if (!res.ok) return;
         state.feishuPairCode = null;
         state.diyDrafts.feishu = null;
+        setDiyDirty("feishu", false);
         if (res.data?.status) state.feishuStatus = res.data.status;
         await refreshBootstrap();
         renderMain();
@@ -1658,68 +1771,93 @@ export function bindDiyView(ctx) {
     });
   });
 
-  host.querySelector("#fs-test")?.addEventListener("click", async () => {
-    const d = collectFeishu();
-    const res = await callTool(
-      app,
-      "app_feishu",
-      { action: "test", data: d },
-      { actionLabel: "测试飞书凭据", showToast }
+  host.querySelector("#fs-test")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "测试中…",
+      async () => {
+        const d = collectFeishu();
+        const res = await callTool(
+          app,
+          "app_feishu",
+          { action: "test", data: d },
+          { actionLabel: "测试飞书凭据", showToast }
+        );
+        if (!res.ok) return;
+        showToast(`✅ ${res.data?.message || "连接测试通过"}`);
+      },
+      { loadingToast: "🔗 正在验证飞书应用凭据…", showToast }
     );
-    if (!res.ok) return;
-    showToast(`✅ ${res.data?.message || "连接测试通过"}`);
   });
 
-  host.querySelector("#fs-save")?.addEventListener("click", async () => {
-    const d = collectFeishu();
-    const res = await callTool(
-      app,
-      "app_feishu",
-      { action: "save", data: d },
-      { actionLabel: "保存飞书配置", showToast }
+  host.querySelector("#fs-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "保存中…",
+      async () => {
+        const d = collectFeishu();
+        const res = await callTool(
+          app,
+          "app_feishu",
+          { action: "save", data: d },
+          { actionLabel: "保存飞书配置", showToast }
+        );
+        if (!res.ok) return;
+        state.diyDrafts.feishu = null;
+        setDiyDirty("feishu", false);
+        state.feishuStatus = res.data?.status || state.feishuStatus;
+        if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
+        await refreshBootstrap();
+        renderMain();
+        showToast(state.feishuStatus?.connected ? "🟢 飞书长连接已成功在线！" : "已保存飞书配置");
+      },
+      { loadingToast: "🔗 正在保存并连接飞书…", showToast }
     );
-    if (!res.ok) return;
-    state.diyDrafts.feishu = null;
-    state.feishuStatus = res.data?.status || state.feishuStatus;
-    if (res.data?.daemonStatus) state.daemonStatus = res.data.daemonStatus;
-    await refreshBootstrap();
-    renderMain();
-    showToast(state.feishuStatus?.connected ? "🟢 飞书长连接已成功在线！" : "已保存飞书配置");
   });
 
-  host.querySelector("#fs-push-test")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_feishu",
-      { action: "push_test" },
-      { actionLabel: "推送飞书测试消息", showToast }
-    );
-    if (!res.ok) return;
-    showToast("📤 已推送测试卡片到飞书！");
+  host.querySelector("#fs-push-test")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "推送中…", async () => {
+      const res = await callTool(
+        app,
+        "app_feishu",
+        { action: "push_test" },
+        { actionLabel: "推送飞书测试消息", showToast }
+      );
+      if (!res.ok) return;
+      showToast("📤 已推送测试卡片到飞书！");
+    });
   });
 
-  host.querySelector("#fs-daemon-start")?.addEventListener("click", async () => {
-    const d = collectFeishu();
-    const saveRes = await callTool(
-      app,
-      "app_feishu",
-      { action: "save", data: { ...d, enabled: true } },
-      { actionLabel: "保存飞书配置", showToast }
+  host.querySelector("#fs-daemon-start")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "启动中…",
+      async () => {
+        const d = collectFeishu();
+        const saveRes = await callTool(
+          app,
+          "app_feishu",
+          { action: "save", data: { ...d, enabled: true } },
+          { actionLabel: "保存飞书配置", showToast }
+        );
+        if (!saveRes.ok) return;
+        const res = await callTool(
+          app,
+          "app_feishu",
+          { action: "daemon_start" },
+          { actionLabel: "启动后台常驻服务", showToast }
+        );
+        if (!res.ok) return;
+        state.diyDrafts.feishu = null;
+        setDiyDirty("feishu", false);
+        state.daemonStatus = res.data?.daemonStatus || state.daemonStatus;
+        state.feishuStatus = res.data?.status || state.feishuStatus;
+        await refreshBootstrap();
+        renderMain();
+        showToast("🚀 已安装并启动开机常驻后台守护！");
+      },
+      { loadingToast: "🚀 正在安装并启动后台常驻守护…", showToast }
     );
-    if (!saveRes.ok) return;
-    const res = await callTool(
-      app,
-      "app_feishu",
-      { action: "daemon_start" },
-      { actionLabel: "启动后台常驻服务", showToast }
-    );
-    if (!res.ok) return;
-    state.diyDrafts.feishu = null;
-    state.daemonStatus = res.data?.daemonStatus || state.daemonStatus;
-    state.feishuStatus = res.data?.status || state.feishuStatus;
-    await refreshBootstrap();
-    renderMain();
-    showToast("🚀 已安装并启动开机常驻后台守护！");
   });
 
   host.querySelector("#fs-daemon-stop")?.addEventListener("click", () => {
@@ -1777,8 +1915,14 @@ export function bindDiyView(ctx) {
     "#nas-ssh-port",
     "#nas-ssh-dir",
   ]) {
-    host.querySelector(id)?.addEventListener("input", saveNasDraftFromDom);
-    host.querySelector(id)?.addEventListener("change", saveNasDraftFromDom);
+    host.querySelector(id)?.addEventListener("input", () => {
+      saveNasDraftFromDom();
+      setDiyDirty("nas", true);
+    });
+    host.querySelector(id)?.addEventListener("change", () => {
+      saveNasDraftFromDom();
+      setDiyDirty("nas", true);
+    });
   }
 
   host.querySelectorAll("[data-nas-mode]").forEach((b) =>
@@ -1789,6 +1933,7 @@ export function bindDiyView(ctx) {
       state.diyDrafts.nas.mode = b.dataset.nasMode;
       state.studio.nasBackup ||= {};
       state.studio.nasBackup.mode = b.dataset.nasMode;
+      setDiyDirty("nas", true);
       renderMain();
     })
   );
@@ -1798,6 +1943,7 @@ export function bindDiyView(ctx) {
       if (inp) {
         inp.value = b.dataset.pickVol;
         saveNasDraftFromDom();
+        setDiyDirty("nas", true);
       }
     })
   );
@@ -1806,66 +1952,84 @@ export function bindDiyView(ctx) {
     state.studio.nasBackup = { ...(state.studio.nasBackup || {}), ...payload };
   };
 
-  host.querySelector("#nas-test")?.addEventListener("click", async () => {
-    const nasPayload = collectNas();
-    const saveRes = await callTool(
-      app,
-      "app_nas_backup",
-      { action: "save", data: nasPayload },
-      { actionLabel: "保存 NAS 配置", showToast }
+  host.querySelector("#nas-test")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "测试中…",
+      async () => {
+        const nasPayload = collectNas();
+        const saveRes = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "save", data: nasPayload },
+          { actionLabel: "保存 NAS 配置", showToast }
+        );
+        if (!saveRes.ok) return;
+        syncSavedNasIntoStudio(nasPayload);
+        const res = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "test" },
+          { actionLabel: "测试 NAS 连接", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        state.diyDrafts.nas = null;
+        setDiyDirty("nas", false);
+        renderMain();
+        showToast(`✅ ${res.data?.message || "连接测试通过"}`);
+      },
+      { loadingToast: "🔗 正在测试 NAS 连接…", showToast }
     );
-    if (!saveRes.ok) return;
-    syncSavedNasIntoStudio(nasPayload);
-    const res = await callTool(
-      app,
-      "app_nas_backup",
-      { action: "test" },
-      { actionLabel: "测试 NAS 连接", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    state.diyDrafts.nas = null;
-    renderMain();
-    showToast(`✅ ${res.data?.message || "连接测试通过"}`);
   });
-  host.querySelector("#nas-save")?.addEventListener("click", async () => {
-    const nasPayload = collectNas();
-    const res = await callTool(
-      app,
-      "app_nas_backup",
-      { action: "save", data: nasPayload },
-      { actionLabel: "保存 NAS 配置", showToast }
-    );
-    if (!res.ok) return;
-    syncSavedNasIntoStudio(nasPayload);
-    await refreshBootstrap();
-    state.diyDrafts.nas = null;
-    renderMain();
-    showToast(res.data?.warning ? res.data.warning : "💾 已保存绿联 NAS 同步配置");
+  host.querySelector("#nas-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const nasPayload = collectNas();
+      const res = await callTool(
+        app,
+        "app_nas_backup",
+        { action: "save", data: nasPayload },
+        { actionLabel: "保存 NAS 配置", showToast }
+      );
+      if (!res.ok) return;
+      syncSavedNasIntoStudio(nasPayload);
+      await refreshBootstrap();
+      state.diyDrafts.nas = null;
+      setDiyDirty("nas", false);
+      renderMain();
+      showToast(res.data?.warning ? res.data.warning : "💾 已保存绿联 NAS 同步配置");
+    });
   });
-  host.querySelector("#nas-sync")?.addEventListener("click", async () => {
-    const nasPayload = collectNas();
-    showToast("🔄 正在同步到绿联 NAS…");
-    const saveRes = await callTool(
-      app,
-      "app_nas_backup",
-      { action: "save", data: nasPayload },
-      { actionLabel: "保存 NAS 配置", showToast }
+  host.querySelector("#nas-sync")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "同步中…",
+      async () => {
+        const nasPayload = collectNas();
+        const saveRes = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "save", data: nasPayload },
+          { actionLabel: "保存 NAS 配置", showToast }
+        );
+        if (!saveRes.ok) return;
+        syncSavedNasIntoStudio(nasPayload);
+        const res = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "sync_now" },
+          { actionLabel: "NAS 增量同步", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        await loadNasTab();
+        state.diyDrafts.nas = null;
+        setDiyDirty("nas", false);
+        renderAll?.();
+        showToast(`✅ ${res.data?.message || "同步完成"}`);
+      },
+      { loadingToast: "🔄 正在与绿联 NAS 同步…", showToast }
     );
-    if (!saveRes.ok) return;
-    syncSavedNasIntoStudio(nasPayload);
-    const res = await callTool(
-      app,
-      "app_nas_backup",
-      { action: "sync_now" },
-      { actionLabel: "NAS 增量同步", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap();
-    await loadNasTab();
-    state.diyDrafts.nas = null;
-    renderAll?.();
-    showToast(`✅ ${res.data?.message || "同步完成"}`);
   });
 
   host.querySelector("#nas-force-join")?.addEventListener("click", () => {
@@ -1886,67 +2050,83 @@ export function bindDiyView(ctx) {
   });
 
   host.querySelectorAll("[data-resolve-conflict]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const conflictRelPath = b.dataset.resolveConflict;
-      const resolution = b.dataset.resMode || "keep_remote";
-      const res = await callTool(
-        app,
-        "app_nas_backup",
-        { action: "resolve_conflict", conflictRelPath, resolution },
-        { actionLabel: "处理同步冲突", showToast }
-      );
-      if (!res.ok) return;
-      await refreshBootstrap();
-      await loadNasTab();
-      renderAll?.();
-      showToast(`✅ 冲突已处理：${res.data?.resolvedRelPath || conflictRelPath}`);
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "处理中…", async () => {
+        const conflictRelPath = b.dataset.resolveConflict;
+        const resolution = b.dataset.resMode || "keep_remote";
+        const res = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "resolve_conflict", conflictRelPath, resolution },
+          { actionLabel: "处理同步冲突", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        await loadNasTab();
+        renderAll?.();
+        showToast(`✅ 冲突已处理：${res.data?.resolvedRelPath || conflictRelPath}`);
+      });
     })
   );
 
-  host.querySelector("#dev-rename-save")?.addEventListener("click", async () => {
-    const name = host.querySelector("#dev-name")?.value.trim() || "";
-    const aliases = (host.querySelector("#dev-aliases")?.value || "")
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const res = await callTool(app, "app_devices", { action: "rename", name, aliases }, { actionLabel: "保存设备名", showToast });
-    if (!res.ok) return;
-    await refreshBootstrap();
-    await loadNasTab();
-    showToast(`✅ 本机已命名为「${res.data?.deviceIdentity?.name || name}」`);
-  });
-
-  host.querySelector("#dev-role-save")?.addEventListener("click", async () => {
-    const feishuRole = host.querySelector("#dev-feishu-role")?.value || "primary";
-    const res = await callTool(app, "app_devices", { action: "set_feishu_role", feishuRole }, { actionLabel: "切换飞书角色", showToast });
-    if (!res.ok) return;
-    await refreshBootstrap();
-    await loadNasTab();
-    showToast(`✅ 本机飞书角色已切换为 ${feishuRole}`);
-  });
-
-  host.querySelector("#dev-takeover-host")?.addEventListener("click", async () => {
-    const res = await callTool(app, "app_devices", { action: "takeover_feishu_host" }, { actionLabel: "接管飞书主控", showToast });
-    if (!res.ok) return;
-    await refreshBootstrap();
-    await loadNasTab();
-    renderSidebarDOM?.();
-    showToast("👑 本机已接管飞书长连接主控！");
-  });
-
-  host.querySelectorAll("[data-set-primary-dev]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const targetDeviceId = b.dataset.setPrimaryDev;
-      const res = await callTool(
-        app,
-        "app_devices",
-        { action: "set_feishu_role", targetDeviceId, feishuRole: "primary" },
-        { actionLabel: "指定首选主控", showToast }
-      );
+  host.querySelector("#dev-rename-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const name = host.querySelector("#dev-name")?.value.trim() || "";
+      const aliases = (host.querySelector("#dev-aliases")?.value || "")
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await callTool(app, "app_devices", { action: "rename", name, aliases }, { actionLabel: "保存设备名", showToast });
       if (!res.ok) return;
       await refreshBootstrap();
       await loadNasTab();
-      showToast("✅ 已更新集群首选飞书主控归属");
+      showToast(`✅ 本机已命名为「${res.data?.deviceIdentity?.name || name}」`);
+    });
+  });
+
+  host.querySelector("#dev-role-save")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "应用中…", async () => {
+      const feishuRole = host.querySelector("#dev-feishu-role")?.value || "primary";
+      const res = await callTool(app, "app_devices", { action: "set_feishu_role", feishuRole }, { actionLabel: "切换飞书角色", showToast });
+      if (!res.ok) return;
+      await refreshBootstrap();
+      await loadNasTab();
+      renderSidebarDOM?.();
+      showToast(`✅ 本机飞书角色已切换为 ${feishuRole}`);
+    });
+  });
+
+  host.querySelector("#dev-takeover-host")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "接管中…",
+      async () => {
+        const res = await callTool(app, "app_devices", { action: "takeover_feishu_host" }, { actionLabel: "接管飞书主控", showToast });
+        if (!res.ok) return;
+        await refreshBootstrap();
+        await loadNasTab();
+        renderSidebarDOM?.();
+        showToast("👑 本机已接管飞书长连接主控！");
+      },
+      { loadingToast: "⚡ 正在接管飞书主控租约…", showToast }
+    );
+  });
+
+  host.querySelectorAll("[data-set-primary-dev]").forEach((b) =>
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "设置中…", async () => {
+        const targetDeviceId = b.dataset.setPrimaryDev;
+        const res = await callTool(
+          app,
+          "app_devices",
+          { action: "set_feishu_role", targetDeviceId, feishuRole: "primary" },
+          { actionLabel: "指定首选主控", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap();
+        await loadNasTab();
+        showToast("✅ 已更新集群首选飞书主控归属");
+      });
     })
   );
 
@@ -1970,54 +2150,67 @@ export function bindDiyView(ctx) {
     })
   );
 
-  host.querySelector("#dev-pair-export")?.addEventListener("click", async () => {
-    const passphrase = host.querySelector("#pair-exp-pass")?.value || "";
-    const res = await callTool(
-      app,
-      "app_devices",
-      { action: "export_pairing_bundle", passphrase },
-      { actionLabel: "导出加密配对包", showToast }
-    );
-    if (!res.ok) return;
-    state.exportedPairingBundle = res.data?.bundle || "";
-    try {
-      await navigator.clipboard?.writeText(state.exportedPairingBundle);
-    } catch {}
-    renderMain();
-    showToast("🔐 已生成 15 分钟有效加密配对包并尝试复制到剪贴板");
+  host.querySelector("#dev-pair-export")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "生成中…", async () => {
+      const passphrase = host.querySelector("#pair-exp-pass")?.value || "";
+      const res = await callTool(
+        app,
+        "app_devices",
+        { action: "export_pairing_bundle", passphrase },
+        { actionLabel: "导出加密配对包", showToast }
+      );
+      if (!res.ok) return;
+      state.exportedPairingBundle = res.data?.bundle || "";
+      try {
+        await navigator.clipboard?.writeText(state.exportedPairingBundle);
+      } catch {}
+      renderMain();
+      showToast("🔐 已生成 15 分钟有效加密配对包并尝试复制到剪贴板");
+    });
   });
 
-  host.querySelector("#dev-pair-import")?.addEventListener("click", async () => {
-    const bundle = host.querySelector("#pair-imp-bundle")?.value.trim() || "";
-    const passphrase = host.querySelector("#pair-imp-pass")?.value || "";
-    const res = await callTool(
-      app,
-      "app_devices",
-      { action: "import_pairing_bundle", bundle, passphrase },
-      { actionLabel: "导入加密配对包", showToast }
+  host.querySelector("#dev-pair-import")?.addEventListener("click", (ev) => {
+    void withButtonBusy(
+      ev.currentTarget,
+      "导入中…",
+      async () => {
+        const bundle = host.querySelector("#pair-imp-bundle")?.value.trim() || "";
+        const passphrase = host.querySelector("#pair-imp-pass")?.value || "";
+        const res = await callTool(
+          app,
+          "app_devices",
+          { action: "import_pairing_bundle", bundle, passphrase },
+          { actionLabel: "导入加密配对包", showToast }
+        );
+        if (!res.ok) return;
+        state.diyDrafts.nas = null;
+        state.diyDrafts.feishu = null;
+        setDiyDirty("nas", false);
+        setDiyDirty("feishu", false);
+        await refreshBootstrap();
+        await loadNasTab();
+        renderAll?.();
+        showToast("🎉 配对包解密导入成功，已接入集群并同步密钥！");
+      },
+      { loadingToast: "🔐 正在解密导入配对包…", showToast }
     );
-    if (!res.ok) return;
-    state.diyDrafts.nas = null;
-    state.diyDrafts.feishu = null;
-    await refreshBootstrap();
-    await loadNasTab();
-    renderAll?.();
-    showToast("🎉 配对包解密导入成功，已接入集群并同步密钥！");
   });
 
-  host.querySelector("#diy-export-json")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "export_pack" },
-      { actionLabel: "导出配置模板", showToast }
-    );
-    if (!res.ok) return;
-    const json = res.data?.packJson || "";
-    try {
-      await navigator.clipboard?.writeText(json);
-    } catch {}
-    showToast("📦 已复制《工作室模板配置包 JSON》到剪贴板！");
+  host.querySelector("#diy-export-json")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "导出中…", async () => {
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "export_pack" },
+        { actionLabel: "导出配置模板", showToast }
+      );
+      if (!res.ok) return;
+      const json = res.data?.packJson || "";
+      try {
+        await navigator.clipboard?.writeText(json);
+      } catch {}
+      showToast("📦 已复制《工作室模板配置包 JSON》到剪贴板！");
+    });
   });
 
   // 版本与更新设置交互
@@ -2036,7 +2229,12 @@ export function bindDiyView(ctx) {
     state.updateInstallError = "";
     renderMain();
     try {
-      const res = await callTool(app, "app_studio_config", { action: "check_update", force: true }, { silent: true });
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "check_update", force: true },
+        { silent: true, trackActivity: true, actionLabel: "检查版本更新" }
+      );
       if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
       if (!res.ok) {
         state.updateInstallError = res.error || res.data?.error || "检查更新失败";
@@ -2057,7 +2255,12 @@ export function bindDiyView(ctx) {
     state.updateInstallError = "";
     renderMain();
     try {
-      const res = await callTool(app, "app_studio_config", { action: "apply_update" }, { silent: true });
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "apply_update" },
+        { silent: true, trackActivity: true, actionLabel: "下载并校验新版安装包" }
+      );
       if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
       if (!res.ok || res.data?.ok === false) {
         state.updateInstallError = res.data?.error || res.error || "自动更新失败";
@@ -2070,19 +2273,22 @@ export function bindDiyView(ctx) {
       renderAll?.();
     }
   });
-  host.querySelector("#diy-upd-save-prefs")?.addEventListener("click", async () => {
-    const autoCheck = Boolean(host.querySelector("#diy-upd-auto")?.checked);
-    const mirrorManifestUrl = host.querySelector("#diy-upd-mirror")?.value.trim() || "";
-    const res = await callTool(
-      app,
-      "app_studio_config",
-      { action: "update_prefs", autoCheck, mirrorManifestUrl },
-      { actionLabel: "保存更新设置", showToast }
-    );
-    if (!res.ok) return;
-    if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
-    renderAll?.();
-    showToast("✅ 更新检测与镜像设置已保存");
+  host.querySelector("#diy-upd-save-prefs")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "保存中…", async () => {
+      const autoCheck = Boolean(host.querySelector("#diy-upd-auto")?.checked);
+      const mirrorManifestUrl = host.querySelector("#diy-upd-mirror")?.value.trim() || "";
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_prefs", autoCheck, mirrorManifestUrl },
+        { actionLabel: "保存更新设置", showToast }
+      );
+      if (!res.ok) return;
+      setDiyDirty("updates", false);
+      if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+      renderAll?.();
+      showToast("✅ 更新检测与镜像设置已保存");
+    });
   });
   const diyManualGuide =
     state.updateInfo?.manualGuide ||

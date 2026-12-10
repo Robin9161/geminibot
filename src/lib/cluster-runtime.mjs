@@ -786,6 +786,10 @@ export function createClusterRuntime({
       cachedLocalState = await patchLocalDeviceState(wsDir, {
         feishuLocal: { role: feishuRole },
       });
+      const store = getStore?.();
+      if (store?.studio?.feishu && typeof store.studio.feishu === "object") {
+        store.studio.feishu.localRole = feishuRole;
+      }
       if (feishuRole === "primary" && backend) {
         await setClusterPrimaryFeishuHost(backend, { primaryDeviceId: dev.deviceId, primaryDeviceName: dev.name, nowFn });
       }
@@ -826,6 +830,9 @@ export function createClusterRuntime({
       };
     }
     cachedLocalState = await patchLocalDeviceState(wsDir, { feishuLocal: { role: "primary" } });
+    if (store?.studio?.feishu && typeof store.studio.feishu === "object") {
+      store.studio.feishu.localRole = "primary";
+    }
     return tickHeartbeatAndLease({ forceTakeover: true, setAsPrimary: true, waitIfBusy: true });
   }
 

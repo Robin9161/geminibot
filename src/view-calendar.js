@@ -3,7 +3,13 @@ import { icon } from "./icons.js";
 import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
 import { openTierCardModal } from "./modals.js";
 import { callTool, refreshDrawerIndex } from "./ui/api.js";
-import { getFrontendTz, renderViewFeedback, showToast as defaultShowToast, startFollowupChatForAiWorkReview } from "./ui/common.js";
+import {
+  getFrontendTz,
+  renderViewFeedback,
+  showToast as defaultShowToast,
+  startFollowupChatForAiWorkReview,
+  withButtonBusy,
+} from "./ui/common.js";
 import { bindRemoteImageButtons, escapeHtml, renderMdCached, sanitizeHexColor } from "./ui/markdown.js";
 
 const DOMAIN_COLORS = {
@@ -35,13 +41,13 @@ export async function loadCalendarData({ app, state, renderMain }) {
         app,
         "app_calendar",
         { action: "month", yearMonth: state.calMonth, domain: state.calFilter },
-        { silent: true }
+        { silent: true, trackActivity: true, actionLabel: "加载阅历月份" }
       ),
       callTool(
         app,
         "app_insights",
         { action: "monthly", yearMonth: state.calMonth },
-        { silent: true }
+        { silent: true, trackActivity: true, actionLabel: "加载月度统计" }
       ),
     ]);
     if (seq !== state.calLoadSeq) return;
@@ -97,7 +103,7 @@ export async function loadCalendarYearData({ app, state, renderMain }) {
       app,
       "app_calendar",
       { action: "year", year: targetYear, domain: state.calFilter || "all" },
-      { silent: true }
+      { silent: true, trackActivity: true, actionLabel: "加载年度总览" }
     );
     if (seq !== state.calYearLoadSeq) return;
     if (!res.ok) {
@@ -171,7 +177,7 @@ export async function loadAiWorkReviewData({ app, state, renderMain, date = null
 
   try {
     const [statusRes, listRes, trendRes] = await Promise.all([
-      callTool(app, "app_insights", { action: "ai_work_status", ...(reqDate ? { date: reqDate } : {}) }, { silent: true }),
+      callTool(app, "app_insights", { action: "ai_work_status", ...(reqDate ? { date: reqDate } : {}) }, { silent: true, trackActivity: true, actionLabel: "加载 AI 协作复盘" }),
       callTool(app, "app_insights", { action: "ai_work_list", limit: 60 }, { silent: true }),
       callTool(app, "app_insights", { action: "ai_work_trend", days: state.aiWorkTrendDays || 30 }, { silent: true }),
     ]);
@@ -350,7 +356,7 @@ function renderInsightsPanel(state) {
         <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">完成定稿</div><div style="font-size:22px;font-weight:800;margin-top:4px;color:var(--accent);">${fn.artifacts || 0}</div></div>
       </div>
 
-      <div class="gb-cal-split">
+      <div class="gb-cal-split ${state.calLoading ? "gb-is-dimmed" : ""}">
         <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;">
           <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("barChart", 15)}<span>本月情绪自评走势（1–5分）</span></div>
           ${buildMoodSvg(ins.moodCurve)}
@@ -373,7 +379,7 @@ function renderInsightsPanel(state) {
         </div>
       </div>
 
-      <div class="gb-cal-split">
+      <div class="gb-cal-split ${state.calLoading ? "gb-is-dimmed" : ""}">
         <div class="gb-card" style="display:flex;flex-direction:column;gap:9px;">
           <div class="gb-row-inline" style="font-weight:700;font-size:13px;">${icon("hash", 15)}<span>本月记录关键词（仅个人记录域）</span></div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
@@ -512,8 +518,11 @@ function renderYearPanel(state) {
   return `
     <div style="display:flex;flex-direction:column;gap:16px;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-        <div class="gb-row-inline" style="font-weight:700;font-size:14px;">${icon("calendar", 16)}<span>${escapeHtml(yd.year)} 年度总览与活跃热力矩阵</span></div>
-        <select id="cal-year-sel" class="gb-input" style="width:110px;padding:4px 8px;" aria-label="选择年份">
+        <div class="gb-row-inline" style="font-weight:700;font-size:14px;">
+          ${icon("calendar", 16)}<span>${escapeHtml(yd.year)} 年度总览与活跃热力矩阵</span>
+          ${state.calYearLoading ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>刷新年度数据中…</span></span>` : ""}
+        </div>
+        <select id="cal-year-sel" class="gb-input" style="width:110px;padding:4px 8px;" ${state.calYearLoading ? "disabled" : ""} aria-label="选择年份">
           ${(yd.availableYears || [yd.year]).map((y) => `<option value="${escapeHtml(y)}" ${y === yd.year ? "selected" : ""}>${escapeHtml(y)} 年</option>`).join("")}
         </select>
       </div>
@@ -584,7 +593,7 @@ function renderComparePanel(state) {
               <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">成品沉淀变化</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:20px;">${cmp.summaryA?.artifactCount ?? 0} → ${cmp.summaryB?.artifactCount ?? 0}</strong>${formatDeltaBadge(cmp.artifactDelta)}</div></div>
               <div class="gb-card"><div style="font-size:11px;color:var(--fg-3);">平均自评情绪</div><div style="margin-top:6px;display:flex;align-items:baseline;gap:8px;"><strong style="font-size:18px;">${cmp.avgMoodA ?? "无"} → ${cmp.avgMoodB ?? "无"}</strong>${formatDeltaBadge(cmp.moodDelta, "分")}</div></div>
             </div>
-            <div class="gb-cal-split">
+            <div class="gb-cal-split ${state.calLoading ? "gb-is-dimmed" : ""}">
               <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;">
                 <div style="font-weight:700;font-size:13px;">关键词增减</div>
                 <div style="font-size:12px;color:#10B981;">新增焦点：${(cmp.keywordsDiff?.addedInB || []).map((k) => `#${escapeHtml(k.word)}(${k.count})`).join("、") || "无"}</div>
@@ -687,6 +696,7 @@ function renderAiWorkPanel(state) {
           <select id="aiw-model-sel" class="gb-input" style="width:185px;max-width:100%;padding:4px 8px;" aria-label="选择复盘模型">
             ${models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`).join("")}
           </select>
+          ${state.aiWorkLoading ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>正在加载 ${escapeHtml(activeDate)} 数据…</span></span>` : ""}
         </div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;">
           <button type="button" id="aiw-open-tier-card" class="gb-btn" style="border-color:var(--accent);color:var(--accent);"><span>🪪 协作段位卡</span></button>
@@ -821,7 +831,7 @@ function renderAiWorkPanel(state) {
           }
         </div>
 
-        <div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="gb-card ${state.aiWorkLoading ? "gb-is-dimmed" : ""}" style="display:flex;flex-direction:column;gap:14px;">
           ${
             doc
               ? `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--bd);padding-bottom:10px;">
@@ -955,7 +965,10 @@ export function renderCalendarView(state) {
             )
             .join("")}
         </div>
-        <span style="font-size:11.5px;color:var(--fg-3);">本月共 ${cd.totalCount || 0} 条记录${aiWorkDaysCount > 0 ? ` · ${aiWorkDaysCount} 天 AI 协作` : ""}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${state.calLoading ? `<span class="gb-inline-loading-bar" role="status"><span class="gb-spinner" aria-hidden="true"></span><span>刷新月份数据中…</span></span>` : ""}
+          <span style="font-size:11.5px;color:var(--fg-3);">本月共 ${cd.totalCount || 0} 条记录${aiWorkDaysCount > 0 ? ` · ${aiWorkDaysCount} 天 AI 协作` : ""}</span>
+        </div>
       </div>
 
       <div class="gb-card" style="padding:0;overflow:hidden;border-color:color-mix(in srgb, var(--accent) 45%, var(--bd));">
@@ -1018,7 +1031,7 @@ export function renderCalendarView(state) {
           : ""
       }
 
-      <div class="gb-cal-split">
+      <div class="gb-cal-split ${state.calLoading ? "gb-is-dimmed" : ""}">
         <div class="gb-card" style="padding:12px;">
           <div class="gb-cal-grid" style="margin-bottom:6px;text-align:center;font-size:11px;font-weight:600;color:var(--fg-3);">
             <div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div><div>日</div>
@@ -1293,22 +1306,30 @@ export function bindCalendarView(ctx) {
   };
   host.querySelector("#aiw-generate")?.addEventListener("click", triggerAiWorkGenerate);
   host.querySelector("#aiw-merge-regen")?.addEventListener("click", triggerAiWorkGenerate);
-  host.querySelector("#aiw-push-feishu")?.addEventListener("click", async () => {
-    const targetDate = state.aiWorkActiveDoc?.date || state.aiWorkActiveDate;
-    const res = await callTool(
-      app,
-      "app_insights",
-      { action: "ai_work_push_feishu", date: targetDate },
-      { actionLabel: "推送飞书复盘摘要", showToast }
-    );
-    if (!res.ok) return;
-    showToast("📤 已将精简复盘摘要推送到飞书！");
+  host.querySelector("#aiw-push-feishu")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "推送中…", async () => {
+      const targetDate = state.aiWorkActiveDoc?.date || state.aiWorkActiveDate;
+      const res = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_push_feishu", date: targetDate },
+        { actionLabel: "推送飞书复盘摘要", showToast }
+      );
+      if (!res.ok) return;
+      showToast("📤 已将精简复盘摘要推送到飞书！");
+    });
   });
   host.querySelectorAll("[data-aiw-trend-days]").forEach((b) =>
     b.addEventListener("click", async () => {
       const days = Number(b.dataset.aiwTrendDays || 30);
       state.aiWorkTrendDays = days;
-      const res = await callTool(app, "app_insights", { action: "ai_work_trend", days }, { silent: true });
+      renderMain();
+      const res = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_trend", days },
+        { silent: true, trackActivity: true, actionLabel: `切换近 ${days} 天趋势` }
+      );
       if (res.ok && res.data?.trend) {
         state.aiWorkTrend = res.data.trend;
       }
@@ -1321,29 +1342,31 @@ export function bindCalendarView(ctx) {
     }
   });
   host.querySelectorAll("[data-aiw-commit]").forEach((b) =>
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const title = String(b.dataset.aiwCommit || "").trim();
-      const doc = state.aiWorkActiveDoc;
-      const docDate = doc?.date || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
-      const tags = ["AI协作复盘", ...(doc?.frontmatter?.problemTags || []).slice(0, 3)];
       if (!title) return;
-      const res = await callTool(
-        app,
-        "app_insights",
-        {
-          action: "decision_create",
-          kind: "commitment",
-          title,
-          confidencePct: 80,
-          reviewAt: addCalendarDays(docDate, 7),
-          rationale: `源自 ${docDate} 每日 AI 协作复盘改进建议`,
-          tags,
-        },
-        { actionLabel: "转为复盘承诺", showToast }
-      );
-      if (!res.ok) return;
-      await refreshBootstrap?.();
-      showToast("✅ 已转为「个人承诺」并设定 7 天后提醒验证");
+      void withButtonBusy(b, "转换中…", async () => {
+        const doc = state.aiWorkActiveDoc;
+        const docDate = doc?.date || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
+        const tags = ["AI协作复盘", ...(doc?.frontmatter?.problemTags || []).slice(0, 3)];
+        const res = await callTool(
+          app,
+          "app_insights",
+          {
+            action: "decision_create",
+            kind: "commitment",
+            title,
+            confidencePct: 80,
+            reviewAt: addCalendarDays(docDate, 7),
+            rationale: `源自 ${docDate} 每日 AI 协作复盘改进建议`,
+            tags,
+          },
+          { actionLabel: "转为复盘承诺", showToast }
+        );
+        if (!res.ok) return;
+        await refreshBootstrap?.();
+        showToast("✅ 已转为「个人承诺」并设定 7 天后提醒验证");
+      });
     })
   );
 
@@ -1470,17 +1493,19 @@ export function bindCalendarView(ctx) {
       renderMain();
     });
   });
-  host.querySelector("#cal-mark-read")?.addEventListener("click", async () => {
-    const res = await callTool(
-      app,
-      "app_calendar",
-      { action: "mark_read", yearMonth: state.calMonth },
-      { actionLabel: "标为已读", showToast }
-    );
-    if (!res.ok) return;
-    await refreshBootstrap?.();
-    await loadCalendarData(ctx);
-    showToast("✓ 已标记为已读");
+  host.querySelector("#cal-mark-read")?.addEventListener("click", (ev) => {
+    void withButtonBusy(ev.currentTarget, "标记中…", async () => {
+      const res = await callTool(
+        app,
+        "app_calendar",
+        { action: "mark_read", yearMonth: state.calMonth },
+        { actionLabel: "标为已读", showToast }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap?.();
+      await loadCalendarData(ctx);
+      showToast("✓ 已标记为已读");
+    });
   });
 
   const runDigest = async () => {
@@ -1531,63 +1556,71 @@ export function bindCalendarView(ctx) {
   };
   host.querySelector("#cal-gen-digest")?.addEventListener("click", runDigest);
   host.querySelector("#cal-digest-retry")?.addEventListener("click", runDigest);
-  host.querySelector("#cal-digest-mark-read")?.addEventListener("click", async () => {
+  host.querySelector("#cal-digest-mark-read")?.addEventListener("click", (ev) => {
     const ids = Array.isArray(state.calDigest?.coveredIds) ? state.calDigest.coveredIds : [];
     if (!ids.length) return;
-    const res = await callTool(
-      app,
-      "app_calendar",
-      { action: "mark_read", ids },
-      { actionLabel: "标为已读", showToast }
-    );
-    if (!res.ok) return;
-    if (state.calDigest) state.calDigest.coveredIds = [];
-    await refreshBootstrap?.();
-    await loadCalendarData(ctx);
-    showToast("✓ 已将本次总结涵盖的条目全部标为已读");
+    void withButtonBusy(ev.currentTarget, "标记中…", async () => {
+      const res = await callTool(
+        app,
+        "app_calendar",
+        { action: "mark_read", ids },
+        { actionLabel: "标为已读", showToast }
+      );
+      if (!res.ok) return;
+      if (state.calDigest) state.calDigest.coveredIds = [];
+      await refreshBootstrap?.();
+      await loadCalendarData(ctx);
+      showToast("✓ 已将本次总结涵盖的条目全部标为已读");
+    });
   });
 
   host.querySelectorAll("[data-cal-mood]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const n = Number(b.dataset.calMood);
-      const cur = b.dataset.calMoodCur ? Number(b.dataset.calMoodCur) : null;
-      const nextMood = cur === n ? null : n;
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "set_diary_mood", relPath: b.dataset.calMoodRel, mood: nextMood },
-        { actionLabel: "保存情绪自评", showToast }
-      );
-      if (!res.ok) return;
-      await loadCalendarData(ctx);
-      showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除当天情绪自评");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "", async () => {
+        const n = Number(b.dataset.calMood);
+        const cur = b.dataset.calMoodCur ? Number(b.dataset.calMoodCur) : null;
+        const nextMood = cur === n ? null : n;
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "set_diary_mood", relPath: b.dataset.calMoodRel, mood: nextMood },
+          { actionLabel: "保存情绪自评", showToast }
+        );
+        if (!res.ok) return;
+        await loadCalendarData(ctx);
+        showToast(nextMood ? `✓ 已记录情绪自评 ${nextMood}/5` : "已清除当天情绪自评");
+      });
     });
   });
   host.querySelectorAll("[data-cal-private]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const nextPriv = b.dataset.calPrivate === "1";
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "set_diary_private", relPath: b.dataset.calPrivateRel, private: nextPriv },
-        { actionLabel: "更新日记私密状态", showToast }
-      );
-      if (!res.ok) return;
-      await loadCalendarData(ctx);
-      showToast(nextPriv ? "🔒 已设为仅本地私密（不送模型/摘要）" : "🔓 已设为可参与反思摘要");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "更新中…", async () => {
+        const nextPriv = b.dataset.calPrivate === "1";
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "set_diary_private", relPath: b.dataset.calPrivateRel, private: nextPriv },
+          { actionLabel: "更新日记私密状态", showToast }
+        );
+        if (!res.ok) return;
+        await loadCalendarData(ctx);
+        showToast(nextPriv ? "🔒 已设为仅本地私密（不送模型/摘要）" : "🔓 已设为可参与反思摘要");
+      });
     });
   });
   host.querySelectorAll("[data-dig-pin]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const res = await callTool(
-        app,
-        "app_drawer",
-        { action: "topic_add", data: { title: b.dataset.digPin } },
-        { actionLabel: "存入看板", showToast }
-      );
-      if (!res.ok) return;
-      await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap?.()]);
-      showToast("📌 已存入看板！");
+    b.addEventListener("click", () => {
+      void withButtonBusy(b, "存入中…", async () => {
+        const res = await callTool(
+          app,
+          "app_drawer",
+          { action: "topic_add", data: { title: b.dataset.digPin } },
+          { actionLabel: "存入看板", showToast }
+        );
+        if (!res.ok) return;
+        await Promise.all([refreshDrawerIndex({ app, state }), refreshBootstrap?.()]);
+        showToast("📌 已存入看板！");
+      });
     });
   });
   host.querySelectorAll("[data-cal-open]").forEach((b) => {
