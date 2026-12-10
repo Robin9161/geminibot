@@ -44,7 +44,12 @@ execFileSync(process.execPath, [path.join(__dirname, "build.mjs")], {
 
 await fs.mkdir(path.join(PLUGIN_DIR, "assets"), { recursive: true });
 await fs.copyFile(path.join(ROOT_DIR, "plugin.json"), path.join(PLUGIN_DIR, "plugin.json"));
-await fs.copyFile(path.join(ROOT_DIR, "mcp_config.json"), path.join(PLUGIN_DIR, "mcp_config.json"));
+const targetMcpCfg = path.join(PLUGIN_DIR, "mcp_config.json");
+if (!fsSync.existsSync(targetMcpCfg)) {
+  await fs.copyFile(path.join(ROOT_DIR, "mcp_config.json"), targetMcpCfg);
+} else {
+  console.log(`   Preserved existing mcp_config.json at: ${targetMcpCfg}`);
+}
 await fs.copyFile(path.join(ROOT_DIR, "assets", "logo.svg"), path.join(PLUGIN_DIR, "assets", "logo.svg"));
 
 console.log(`\n✅ GeminiBot plugin installed at: ${PLUGIN_DIR}`);
