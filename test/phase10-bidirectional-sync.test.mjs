@@ -726,4 +726,116 @@ describe("Phase 10B · 绿联 NAS 异构双向无损同步（MountDir ↔ WebDAV
       await ws.cleanup();
     }
   });
+
+  it("6. forceJoinCluster 跨集群合并时重置旧 manifest/base 缓存，无损保留本地较新 persona-atlas 且支持外部 clusterId 同步", async () => {
+    const nasOldRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gb-p10-old-cluster-"));
+    const nasNewRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gb-p10-new-cluster-"));
+    const ws = await createTmpWorkspace();
+    try {
+      const beOld = createMountDirBackend(nasOldRoot);
+      const beNew = createMountDirBackend(nasNewRoot);
+      const devMac = { deviceId: "dev-mac-switch", name: "Mac-Switch", platform: "darwin" };
+      const mgr = createStoreManager({ getWorkspaceDirFn: () => ws.dir });
+      await mgr.loadStore();
+      mgr.getStore().studio.clusterId = "cluster-old-aaa";
+      await mgr.persistStore();
+
+      const atlasPath = path.join(ws.dir, "state", "persona-atlas.json");
+      const newerMacAtlas = {
+        version: 1,
+        updatedAt: "2026-12-09",
+        headline: "Mac 12月9日最新画像结论",
+        onboardingPending: false,
+        sections: {
+          traits: [{ id: "tr-mac-1", title: "深挖根因", updatedAt: "2026-12-09" }],
+          values: [],
+          taste: [],
+          evolution: [],
+          patterns: [],
+        },
+        deletedItems: [],
+        pendingProposal: null,
+      };
+      await fs.writeFile(atlasPath, JSON.stringify(newerMacAtlas, null, 2) + "\n", "utf-8");
+
+      // 先与旧集群同步，在本地建立旧集群的 manifest.files + base-cache
+      const syncOld = await runBidirectionalSync({
+        workspaceDir: ws.dir,
+        backend: beOld,
+        deviceIdentity: devMac,
+        storeMgr: mgr,
+      });
+      assert.equal(syncOld.ok, true);
+
+      // 新集群（Win 主 NAS）里有一份更旧的 12-04 画像和另一条专属条目
+      await beNew.putBuffer(
+        "sync/cluster.json",
+        Buffer.from(JSON.stringify({ version: 1, clusterId: "cluster-new-bbb", createdAt: Date.now() }, null, 2))
+      );
+      const olderWinAtlas = {
+        version: 1,
+        updatedAt: "2026-12-04",
+        headline: "Win 12月4日旧画像结论",
+        onboardingPending: false,
+        sections: {
+          traits: [{ id: "tr-win-1", title: "快速试错", updatedAt: "2026-12-04" }],
+          values: [],
+          taste: [],
+          evolution: [],
+          patterns: [],
+        },
+        deletedItems: [],
+        pendingProposal: null,
+      };
+      await beNew.putBuffer("state/persona-atlas.json", Buffer.from(JSON.stringify(olderWinAtlas, null, 2) + "\n", "utf-8"));
+
+      // 未开启 forceJoinCluster 时应触发 CLUSTER_MISMATCH
+      const blocked = await runBidirectionalSync({
+        workspaceDir: ws.dir,
+        backend: beNew,
+        deviceIdentity: devMac,
+        storeMgr: mgr,
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.error, "CLUSTER_MISMATCH");
+
+      // 开启 forceJoinCluster 合并加入新集群：必须走 3-way 无损合并，绝不能被远端 12-04 旧版静默覆盖
+      const joined = await runBidirectionalSync({
+        workspaceDir: ws.dir,
+        backend: beNew,
+        deviceIdentity: devMac,
+        storeMgr: mgr,
+        forceJoinCluster: true,
+      });
+      assert.equal(joined.ok, true);
+      assert.equal(joined.clusterId, "cluster-new-bbb");
+
+      const mergedLocalAtlas = JSON.parse(await fs.readFile(atlasPath, "utf-8"));
+      assert.equal(mergedLocalAtlas.updatedAt, "2026-12-09");
+      assert.equal(mergedLocalAtlas.headline, "Mac 12月9日最新画像结论");
+      const traitIds = mergedLocalAtlas.sections.traits.map((t) => t.id);
+      assert.equal(traitIds.includes("tr-mac-1"), true);
+      assert.equal(traitIds.includes("tr-win-1"), true);
+
+      const remoteAtlasGot = await beNew.getBuffer("state/persona-atlas.json");
+      const mergedRemoteAtlas = JSON.parse(remoteAtlasGot.buffer.toString("utf-8"));
+      assert.equal(mergedRemoteAtlas.updatedAt, "2026-12-09");
+      assert.equal(mergedRemoteAtlas.sections.traits.length, 2);
+
+      // 校验 store-manager.syncExternalStoreChanges() 能正确拾取磁盘外部更新后的 clusterId
+      const storePath = path.join(ws.dir, "state", "store.json");
+      const rawDiskStore = JSON.parse(await fs.readFile(storePath, "utf-8"));
+      rawDiskStore.studio.clusterId = "cluster-external-ccc";
+      await fs.writeFile(storePath, JSON.stringify(rawDiskStore, null, 2) + "\n", "utf-8");
+      const futureTime = new Date(Date.now() + 5000);
+      await fs.utimes(storePath, futureTime, futureTime);
+      await mgr.syncExternalStoreChanges({ includeThreads: false });
+      assert.equal(mgr.getStore().studio.clusterId, "cluster-external-ccc");
+    } finally {
+      closeIndexDb(ws.dir);
+      await fs.rm(nasOldRoot, { recursive: true, force: true });
+      await fs.rm(nasNewRoot, { recursive: true, force: true });
+      await ws.cleanup();
+    }
+  });
 });

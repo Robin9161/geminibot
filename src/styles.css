@@ -1814,6 +1814,64 @@ html, body {
   }
 }
 
+.gb-aiw-date-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.gb-aiw-date-tag.done {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10B981;
+}
+.gb-aiw-date-tag.pending {
+  background: rgba(245, 158, 11, 0.15);
+  color: #F59E0B;
+}
+
+.gb-cal-aiw-pill {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #818CF8;
+  background: rgba(99, 102, 241, 0.13);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gb-cal-aiw-card {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: color-mix(in srgb, #6366F1 8%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, #6366F1 36%, var(--bd));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gb-cal-aiw-jump {
+  color: #818CF8;
+  border-color: color-mix(in srgb, #6366F1 42%, var(--bd));
+}
+.gb-cal-aiw-jump:hover {
+  background: rgba(99, 102, 241, 0.14);
+}
+
+@container gb-main (max-width: 480px) {
+  .gb-cal-aiw-pill {
+    font-size: 9px;
+    padding: 0 3px;
+  }
+}
+
 /* ---------- v6.5 Full-Spectrum Personal Data Portrait (Self-Atlas) ---------- */
 .gb-atlas-header {
   display: flex;

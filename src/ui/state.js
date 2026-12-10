@@ -225,6 +225,7 @@ export function createInitialState() {
     aiWorkSummary: null,
     aiWorkStatus: null,
     aiWorkList: [],
+    aiWorkSnapshotDates: [],
     aiWorkActiveDate: "",
     aiWorkActiveDoc: null,
     aiWorkTrend: null,

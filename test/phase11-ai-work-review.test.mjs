@@ -12,13 +12,16 @@ import {
   computeAiWorkTrend,
   detectStaleDeviceSnapshots,
   exportLocalAiWorkSnapshot,
+  exportRecentLocalAiWorkSnapshots,
   formatFeishuAiWorkSummary,
   generateAiWorkReview,
   getAiWorkStatus,
   listAiWorkReviews,
+  listAiWorkSnapshotDates,
   parseAiWorkFrontmatter,
   pruneOldSnapshots,
   readAiWorkReview,
+  summarizeAiWorkMonthByDate,
 } from "../src/ai-work-review-store.mjs";
 import { generatePeriodDigest } from "../src/digest-store.mjs";
 import { readDrawerDoc, saveDrawerDoc, searchWorkspaceDocs } from "../src/drawer-store.mjs";
@@ -772,6 +775,15 @@ describe("Phase 11 · 每日 AI 协作复盘（多工具 + 多设备 + 闭环）
       const listRes = (await mcp.callTool("app_insights", { action: "ai_work_list" })).result.structuredContent;
       assert.equal(listRes.ok, true);
       assert.equal(listRes.reviews.length, 1);
+      assert.equal(Array.isArray(listRes.snapshotDates), true);
+      assert.equal(listRes.snapshotDates.some((s) => s.date === shanghaiToday), true);
+
+      const calMonthRes = (
+        await mcp.callTool("app_calendar", { action: "month", yearMonth: shanghaiToday.slice(0, 7), domain: "all" })
+      ).result.structuredContent;
+      assert.ok(calMonthRes.aiWorkByDate);
+      assert.ok(calMonthRes.aiWorkByDate[shanghaiToday]);
+      assert.equal(calMonthRes.aiWorkByDate[shanghaiToday].hasReview, true);
 
       const readRes = (await mcp.callTool("app_insights", { action: "ai_work_read", date: shanghaiToday })).result.structuredContent;
       assert.equal(readRes.ok, true);
@@ -960,5 +972,160 @@ describe("Phase 11 · 每日 AI 协作复盘（多工具 + 多设备 + 闭环）
       assert.equal(diyCalls[0].args.data.aiWorkReview.scheduleTime, "23:00");
       assert.equal(diyCalls[0].args.data.aiWorkReview.sources.cursor, false);
     });
+  });
+
+  it("7. 多端快照聚合（近 7 天批量导出、待复盘快照日期列表、月历 AI 轨迹点亮与直达跳转）", async () => {
+    const ws = await createTmpWorkspace();
+    try {
+      const store = createStarterStore();
+      store.studio.timezone = "Asia/Shanghai";
+      const brainDir = path.join(ws.dir, "fixtures-brain-range");
+      const conv1 = path.join(brainDir, "conv-d1", ".system_generated", "logs");
+      const conv2 = path.join(brainDir, "conv-d2", ".system_generated", "logs");
+      await fs.mkdir(conv1, { recursive: true });
+      await fs.mkdir(conv2, { recursive: true });
+      await fs.writeFile(
+        path.join(conv1, "transcript.jsonl"),
+        `${JSON.stringify({ source: "USER_EXPLICIT", step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-07T04:00:00Z", content: "排查双端同步" })}\n`,
+        "utf-8"
+      );
+      await fs.writeFile(
+        path.join(conv2, "transcript.jsonl"),
+        `${JSON.stringify({ source: "USER_EXPLICIT", step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-09T05:00:00Z", content: "整理阅历展示" })}\n`,
+        "utf-8"
+      );
+
+      const batch1 = await exportRecentLocalAiWorkSnapshots({
+        days: 5,
+        endDate: "2026-12-10",
+        timezone: "Asia/Shanghai",
+        workspaceDir: ws.dir,
+        store,
+        deviceIdentity: { deviceId: "dev-mac-1", name: "Mac-Pro", platform: "darwin" },
+        roots: {
+          antigravity: brainDir,
+          codex: path.join(ws.dir, "none-codex"),
+          claudeCode: path.join(ws.dir, "none-cc"),
+          cursor: path.join(ws.dir, "none-cur"),
+        },
+      });
+      assert.equal(batch1.ok, true);
+      assert.equal(batch1.changedCount, 2);
+
+      // 二次无变化补扫应零写盘
+      const batch2 = await exportRecentLocalAiWorkSnapshots({
+        days: 5,
+        endDate: "2026-12-10",
+        timezone: "Asia/Shanghai",
+        workspaceDir: ws.dir,
+        store,
+        deviceIdentity: { deviceId: "dev-mac-1", name: "Mac-Pro", platform: "darwin" },
+        roots: {
+          antigravity: brainDir,
+          codex: path.join(ws.dir, "none-codex"),
+          claudeCode: path.join(ws.dir, "none-cc"),
+          cursor: path.join(ws.dir, "none-cur"),
+        },
+      });
+      assert.equal(batch2.changedCount, 0);
+
+      // 模拟另一台 Win 设备同步过来的 2026-12-07 快照
+      const winSnapPath = path.join(ws.dir, "state", "ai-work-snapshots", "2026-12-07--dev-win-1.json");
+      await fs.writeFile(
+        winSnapPath,
+        JSON.stringify({
+          version: 1,
+          date: "2026-12-07",
+          deviceId: "dev-win-1",
+          deviceName: "Win-Robin",
+          platform: "win32",
+          contentHash: "win-hash-07",
+          metrics: { sessionCount: 12, userTurns: 25, toolCalls: 90, errors: 2 },
+          sessions: Array.from({ length: 12 }, (_, idx) => ({ id: `w-${idx}`, tool: "antigravity" })),
+        }),
+        "utf-8"
+      );
+
+      const snapDates = await listAiWorkSnapshotDates({ workspaceDir: ws.dir });
+      assert.equal(snapDates.length, 2);
+      assert.equal(snapDates[0].date, "2026-12-09");
+      assert.equal(snapDates[1].date, "2026-12-07");
+      assert.equal(snapDates[1].deviceCount, 2);
+      assert.equal(snapDates[1].sessionCount, 13);
+
+      const monthMap = await summarizeAiWorkMonthByDate({ yearMonth: "2026-12", workspaceDir: ws.dir });
+      assert.equal(monthMap["2026-12-07"].deviceCount, 2);
+      assert.equal(monthMap["2026-12-07"].hasReview, false);
+      assert.equal(monthMap["2026-12-09"].sessionCount, 1);
+
+      // JSDOM：按天翻看月历格子 + 右侧双端轨迹卡 + 点击一键跳转 AI 复盘 + 左侧待复盘列表
+      await withDom(async (dom) => {
+        const doc = dom.window.document;
+        const stage = doc.getElementById("gb-stage-scroll");
+        const st = createInitialState();
+        st.view = "calendar";
+        st.calSubView = "calendar";
+        st.calMonth = "2026-12";
+        st.selectedCalDate = "2026-12-07";
+        st.calData = {
+          yearMonth: "2026-12",
+          availableMonths: ["2026-12"],
+          days: {},
+          diaryMetaByDate: {},
+          aiWorkByDate: monthMap,
+          totalCount: 0,
+          unreadStats: { count: 0, daysCount: 0 },
+        };
+
+        const renderCal = () => {
+          stage.innerHTML = renderCalendarView(st);
+          bindCalendarView({
+            app: {
+              callServerTool: async ({ arguments: args }) => {
+                if (args.action === "ai_work_list") {
+                  return { structuredContent: { ok: true, reviews: [], snapshotDates: snapDates } };
+                }
+                if (args.action === "ai_work_status") {
+                  return {
+                    structuredContent: {
+                      ok: true,
+                      status: {
+                        date: args.date || "2026-12-07",
+                        metrics: { sessionCount: 13, toolCalls: 90, errors: 2 },
+                        devices: monthMap["2026-12-07"].devices,
+                      },
+                    },
+                  };
+                }
+                return { structuredContent: { ok: true } };
+              },
+            },
+            state: st,
+            renderMain: renderCal,
+            selectThread: async () => {},
+            showToast: () => {},
+            openDrawerFor: () => {},
+            refreshBootstrap: async () => {},
+          });
+        };
+
+        renderCal();
+        const cell07 = stage.querySelector('[data-cal-day="2026-12-07"]');
+        assert.ok(cell07.innerHTML.includes("AI 13场·2端"));
+        assert.ok(stage.querySelector(".gb-cal-aiw-card"));
+        assert.ok(stage.querySelector('[data-cal-open-aiw="2026-12-07"]'));
+
+        stage.querySelector('[data-cal-open-aiw="2026-12-07"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(st.calSubView, "ai_work");
+        assert.equal(st.aiWorkActiveDate, "2026-12-07");
+        assert.ok(stage.querySelector('[data-aiw-pick-date="2026-12-07"]'));
+        assert.ok(stage.querySelector('[data-aiw-pick-date="2026-12-09"]'));
+        assert.ok(stage.innerHTML.includes("待复盘"));
+        assert.ok(stage.innerHTML.includes("Win-Robin 12"));
+      });
+    } finally {
+      await ws.cleanup();
+    }
   });
 });

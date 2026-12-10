@@ -291,7 +291,8 @@ async function writeManifestV2(workspaceDir, manifest) {
 
 async function loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJoinCluster = false, nowFn = Date.now } = {}) {
   const storeObj = storeMgr?.getStore?.() || {};
-  let localClusterId = String(storeObj?.studio?.clusterId || "").trim();
+  const initialLocalClusterId = String(storeObj?.studio?.clusterId || "").trim();
+  let localClusterId = initialLocalClusterId;
   const clusterPath = "sync/cluster.json";
   const got = await backend.getBuffer(clusterPath);
 
@@ -315,7 +316,12 @@ async function loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJo
       localClusterId = remoteClusterId;
       await storeMgr?.persistStore?.().catch(() => {});
     }
-    return { ok: true, clusterId: localClusterId || remoteClusterId };
+    const finalId = localClusterId || remoteClusterId;
+    return {
+      ok: true,
+      clusterId: finalId,
+      clusterSwitched: Boolean(initialLocalClusterId && finalId && initialLocalClusterId !== finalId),
+    };
   }
 
   // 远端尚未初始化 cluster.json -> 确保本地存在 clusterId 后原子抢占初始化远端
@@ -352,10 +358,14 @@ async function loadAndEnsureClusterId(backend, storeMgr, workspaceDir, { forceJo
         localClusterId = winnerId;
         await storeMgr?.persistStore?.().catch(() => {});
       }
-      return { ok: true, clusterId: localClusterId };
+      return {
+        ok: true,
+        clusterId: localClusterId,
+        clusterSwitched: Boolean(initialLocalClusterId && localClusterId && initialLocalClusterId !== localClusterId),
+      };
     }
   }
-  return { ok: true, clusterId: localClusterId };
+  return { ok: true, clusterId: localClusterId, clusterSwitched: false };
 }
 
 async function loadMergedTombstones(backend, workspaceDir, nowMs) {
@@ -613,11 +623,12 @@ async function mergeAndPushTwoSided({
   deviceName,
   nowFn,
   conflicts,
+  ignoreBaseCache = false,
 }) {
   const nowMs = nowFn();
   const cleanLocal = prepareUploadPayload(relPath, localBuf);
   const localSha = computeNormalizedSha1(cleanLocal, relPath);
-  const baseObj = await readBaseJsonCache(workspaceDir, relPath);
+  const baseObj = ignoreBaseCache ? null : await readBaseJsonCache(workspaceDir, relPath);
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const gotRemote = await backend.getBuffer(relPath);
@@ -749,7 +760,16 @@ export async function runBidirectionalSync({
       loadLazyAttachmentsIndex(workspaceDir),
     ]);
 
+    const prevManifestClusterId = String(manifest.clusterId || "").trim();
+    const clusterSwitched = Boolean(
+      clusterCheck.clusterSwitched ||
+      (prevManifestClusterId && prevManifestClusterId !== clusterCheck.clusterId)
+    );
     manifest.clusterId = clusterCheck.clusterId;
+    if (clusterSwitched) {
+      // 跨集群合并时禁止沿用旧集群 manifest/base 缓存，强制所有双端共有文件走无损合并流程以防远端旧版本覆盖本地较新文件
+      manifest.files = {};
+    }
     const remoteMap = new Map();
     for (const r of remoteList) {
       const norm = normalizeSyncRelPath(r.relPath);
@@ -868,6 +888,7 @@ export async function runBidirectionalSync({
             deviceName: dev.name,
             nowFn,
             conflicts,
+            ignoreBaseCache: clusterSwitched,
           });
           manifest.files[relPath] = {
             localSha1: res.localSha,
@@ -973,6 +994,7 @@ export async function runBidirectionalSync({
         deviceName: dev.name,
         nowFn,
         conflicts,
+        ignoreBaseCache: clusterSwitched,
       });
       manifest.files[relPath] = {
         localSha1: res.localSha,
@@ -1062,7 +1084,16 @@ export async function pushDirtyFiles({
     const excludeThreads = Boolean(localDeviceState?.syncState?.excludeThreads);
     const dev = deviceIdentity || (await loadOrCreateDeviceIdentity());
     const manifest = await readManifestV2(workspaceDir);
+    const prevManifestClusterId = String(manifest.clusterId || "").trim();
+    const clusterSwitched = Boolean(
+      clusterCheck.clusterSwitched ||
+      (prevManifestClusterId && prevManifestClusterId !== clusterCheck.clusterId)
+    );
     manifest.clusterId = clusterCheck.clusterId;
+    if (clusterSwitched) {
+      // 跨集群合并时禁止沿用旧集群 manifest/base 缓存，强制所有双端共有文件走无损合并流程以防远端旧版本覆盖本地较新文件
+      manifest.files = {};
+    }
     const nowMs = nowFn();
     let pushed = 0;
     let merged = 0;
@@ -1110,6 +1141,7 @@ export async function pushDirtyFiles({
         deviceName: dev.name,
         nowFn,
         conflicts,
+        ignoreBaseCache: clusterSwitched,
       });
       manifest.files[relPath] = {
         localSha1: res.localSha,

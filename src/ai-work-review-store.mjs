@@ -325,6 +325,115 @@ export async function exportLocalAiWorkSnapshot({
 }
 
 /**
+ * 单遍补扫并导出本机近 N 天（默认 7 天）的 AI 协作快照（contentHash 未变化则零写盘）。
+ */
+export async function exportRecentLocalAiWorkSnapshots({
+  days = 7,
+  endDate = null,
+  timezone = null,
+  workspaceDir = getWorkspaceDir(),
+  store = null,
+  deviceIdentity = null,
+  roots = {},
+  force = false,
+} = {}) {
+  const tz = timezone || store?.studio?.timezone || getConfiguredTimezone();
+  const safeEnd = endDate && isStrictCalendarDate(String(endDate).trim())
+    ? String(endDate).trim()
+    : getLocalDate(Date.now(), tz);
+  const safeDays = Math.min(30, Math.max(1, Math.round(Number(days) || 7)));
+
+  const cfg = normalizeAiWorkReviewConfig(store?.studio?.aiWorkReview || {});
+  if (cfg.enabled === false) {
+    return {
+      ok: true,
+      disabled: true,
+      dates: [],
+      exportedCount: 0,
+      changedCount: 0,
+      changedRelPaths: [],
+    };
+  }
+
+  let dev = deviceIdentity;
+  if (!dev || !dev.deviceId) {
+    dev = await loadOrCreateDeviceIdentity().catch(() => ({
+      deviceId: "local",
+      name: os.hostname().replace(/\.local$/i, "") || "本机",
+      platform: process.platform,
+    }));
+  }
+
+  const dates = [];
+  for (let i = safeDays - 1; i >= 0; i--) {
+    dates.push(addCalendarDays(safeEnd, -i));
+  }
+
+  const byDate = await collectLocalDeviceAiWorkRange({
+    dates,
+    timezone: tz,
+    config: cfg,
+    workspaceDir,
+    store,
+    roots,
+    includeGeminiBot: false,
+  });
+
+  const changedRelPaths = [];
+  let exportedCount = 0;
+  let dirReady = false;
+
+  for (const d of dates) {
+    const collected = byDate.get(d);
+    if (!collected) continue;
+    const relPath = resolveSnapshotRelPath(d, dev.deviceId);
+    const absPath = await safeResolveReal(relPath, workspaceDir);
+    const existing = await readJsonStrict(absPath, { fallback: () => null }).catch(() => null);
+
+    if (!collected.sessions.length && !existing && !force) continue;
+    exportedCount++;
+
+    const snapshot = {
+      version: 1,
+      date: d,
+      timezone: tz,
+      deviceId: String(dev.deviceId),
+      deviceName: String(dev.name || dev.deviceId),
+      platform: String(dev.platform || process.platform),
+      contentHash: collected.contentHash,
+      updatedAt: new Date().toISOString(),
+      metrics: collected.metrics,
+      crossToolDuplicates: collected.crossToolDuplicates,
+      sessions: collected.sessions,
+    };
+
+    const unchanged =
+      existing &&
+      existing.contentHash === snapshot.contentHash &&
+      existing.deviceName === snapshot.deviceName;
+
+    if (unchanged && !force) continue;
+
+    if (!dirReady) {
+      await fs.mkdir(path.dirname(absPath), { recursive: true });
+      dirReady = true;
+    }
+    await withFileLock(absPath, async () => {
+      await atomicWriteJson(absPath, snapshot);
+    });
+    changedRelPaths.push(relPath);
+  }
+
+  return {
+    ok: true,
+    dates,
+    exportedCount,
+    changedCount: changedRelPaths.length,
+    changedRelPaths,
+  };
+}
+
+/**
  * 清理超出保留天数的历史设备快照文件（默认保留 90 天）。
  */
 export async function pruneOldSnapshots({
@@ -736,6 +845,191 @@ export async function listAiWorkReviews({
   const items = loaded.filter(Boolean);
   items.sort((a, b) => b.date.localeCompare(a.date));
   return items.slice(0, Math.max(1, Number(limit || 60)));
+}
+
+const MAX_SNAPSHOT_META_CACHE = 512;
+const aiWorkSnapshotMetaCache = new Map();
+
+/**
+ * 扫描 state/ai-work-snapshots/ 下全集群设备快照，按日期汇总多设备会话与指标（倒序，带 mtimeMs+size 校验缓存）。
+ */
+export async function listAiWorkSnapshotDates({
+  workspaceDir = getWorkspaceDir(),
+  limit = 60,
+} = {}) {
+  const dirAbs = path.join(workspaceDir, SNAPSHOTS_DIR_REL);
+  if (!fsSync.existsSync(dirAbs)) return [];
+
+  const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+  const jsonEntries = entries.filter(
+    (ent) => ent.isFile() && !ent.isSymbolicLink() && ent.name.endsWith(".json") && !ent.name.startsWith(".")
+  );
+  if (!jsonEntries.length) return [];
+
+  const parsedFiles = await Promise.all(
+    jsonEntries.map(async (ent) => {
+      const m = ent.name.match(/^(\d{4}-\d{2}-\d{2})--(.+)\.json$/);
+      if (!m || !isStrictCalendarDate(m[1])) return null;
+      const date = m[1];
+      const fallbackDevId = m[2];
+      const relPath = `${SNAPSHOTS_DIR_REL}/${ent.name}`;
+      let absPath;
+      try {
+        absPath = await safeResolveReal(relPath, workspaceDir);
+      } catch {
+        return null;
+      }
+      const st = await fs.stat(absPath).catch(() => null);
+      if (!st) return null;
+
+      const hit = aiWorkSnapshotMetaCache.get(absPath);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        return { ...hit.meta };
+      }
+
+      const doc = await readJsonStrict(absPath, { fallback: () => null }).catch(() => null);
+      if (!doc || typeof doc !== "object") return null;
+
+      const sessions = Array.isArray(doc.sessions) ? doc.sessions : [];
+      const metrics = doc.metrics && typeof doc.metrics === "object" ? doc.metrics : summarizeAiWorkMetrics(sessions);
+      const sessionCount = Number(metrics.sessionCount ?? sessions.length ?? 0);
+      const userTurns = Number(metrics.userTurns || 0);
+      const toolCalls = Number(metrics.toolCalls || 0);
+      const errors = Number(metrics.errors || 0);
+      const meta = {
+        date,
+        deviceId: String(doc.deviceId || fallbackDevId),
+        deviceName: String(doc.deviceName || doc.deviceId || fallbackDevId),
+        platform: String(doc.platform || ""),
+        updatedAt: String(doc.updatedAt || ""),
+        sessionCount,
+        userTurns,
+        toolCalls,
+        errors,
+      };
+      if (aiWorkSnapshotMetaCache.size >= MAX_SNAPSHOT_META_CACHE && !aiWorkSnapshotMetaCache.has(absPath)) {
+        const oldest = aiWorkSnapshotMetaCache.keys().next().value;
+        if (oldest !== undefined) aiWorkSnapshotMetaCache.delete(oldest);
+      }
+      aiWorkSnapshotMetaCache.set(absPath, { mtimeMs: st.mtimeMs, size: st.size, meta });
+      return { ...meta };
+    })
+  );
+
+  const byDate = new Map();
+  for (const item of parsedFiles) {
+    if (!item) continue;
+    if (item.sessionCount <= 0 && item.toolCalls <= 0) continue;
+    let slot = byDate.get(item.date);
+    if (!slot) {
+      slot = {
+        date: item.date,
+        sessionCount: 0,
+        userTurns: 0,
+        toolCalls: 0,
+        errors: 0,
+        devices: [],
+      };
+      byDate.set(item.date, slot);
+    }
+    slot.sessionCount += item.sessionCount;
+    slot.userTurns += item.userTurns;
+    slot.toolCalls += item.toolCalls;
+    slot.errors += item.errors;
+    slot.devices.push({
+      deviceId: item.deviceId,
+      deviceName: item.deviceName,
+      platform: item.platform,
+      sessionCount: item.sessionCount,
+      toolCalls: item.toolCalls,
+      errors: item.errors,
+    });
+  }
+
+  const out = [...byDate.values()].map((slot) => {
+    slot.devices.sort((a, b) => b.sessionCount - a.sessionCount || a.deviceName.localeCompare(b.deviceName));
+    const errorRatePct = slot.toolCalls > 0 ? Number(((slot.errors / slot.toolCalls) * 100).toFixed(1)) : 0;
+    return {
+      ...slot,
+      errorRatePct,
+      deviceCount: slot.devices.length,
+    };
+  });
+  out.sort((a, b) => b.date.localeCompare(a.date));
+  return out.slice(0, Math.max(1, Number(limit || 60)));
+}
+
+/**
+ * 汇总指定月份（YYYY-MM）每日的多端 AI 协作快照与复盘摘要，供「阅历 → 按天翻看」直接点亮月历格子。
+ */
+export async function summarizeAiWorkMonthByDate({
+  yearMonth = "",
+  workspaceDir = getWorkspaceDir(),
+} = {}) {
+  const ym = String(yearMonth || "").trim();
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) return {};
+
+  const [snapshotDates, reviews] = await Promise.all([
+    listAiWorkSnapshotDates({ workspaceDir, limit: 365 }).catch(() => []),
+    listAiWorkReviews({ workspaceDir, limit: 365 }).catch(() => []),
+  ]);
+
+  const byDate = {};
+  const prefix = `${ym}-`;
+
+  for (const s of snapshotDates) {
+    if (!s.date.startsWith(prefix)) continue;
+    byDate[s.date] = {
+      date: s.date,
+      sessionCount: s.sessionCount,
+      userTurns: s.userTurns,
+      toolCalls: s.toolCalls,
+      errors: s.errors,
+      errorRatePct: s.errorRatePct,
+      deviceCount: s.deviceCount,
+      devices: s.devices,
+      hasSnapshot: true,
+      hasReview: false,
+      reviewRelPath: null,
+      oneLineSummary: "",
+    };
+  }
+
+  for (const r of reviews) {
+    if (!r.date.startsWith(prefix)) continue;
+    const prev = byDate[r.date];
+    if (prev) {
+      prev.hasReview = true;
+      prev.reviewRelPath = r.relPath;
+      prev.oneLineSummary = r.oneLineSummary || r.preview || "";
+      if (r.sessionCount > prev.sessionCount) prev.sessionCount = r.sessionCount;
+      if (r.toolCalls > prev.toolCalls) prev.toolCalls = r.toolCalls;
+    } else {
+      byDate[r.date] = {
+        date: r.date,
+        sessionCount: Number(r.sessionCount || 0),
+        userTurns: Number(r.userTurns || 0),
+        toolCalls: Number(r.toolCalls || 0),
+        errors: Number(r.errors || 0),
+        errorRatePct: Number(r.errorRatePct || 0),
+        deviceCount: Array.isArray(r.includedDevices) ? r.includedDevices.length : 0,
+        devices: (r.includedDevices || []).map((label) => ({
+          deviceId: label,
+          deviceName: String(label).replace(/\s*\([^)]*\)\s*$/, ""),
+          platform: "",
+          sessionCount: 0,
+          toolCalls: 0,
+          errors: 0,
+        })),
+        hasSnapshot: false,
+        hasReview: true,
+        reviewRelPath: r.relPath,
+        oneLineSummary: r.oneLineSummary || r.preview || "",
+      };
+    }
+  }
+
+  return byDate;
 }
 
 /**

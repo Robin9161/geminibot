@@ -109,13 +109,16 @@ import {
   computeAiWorkTierCard,
   computeAiWorkTrend,
   exportLocalAiWorkSnapshot,
+  exportRecentLocalAiWorkSnapshots,
   generateAiWorkReview,
   getAiWorkStatus,
   listAiWorkReviews,
+  listAiWorkSnapshotDates,
   normalizeAiWorkReviewConfig,
   pruneOldSnapshots,
   pushAiWorkSummaryToFeishu,
   readAiWorkReview,
+  summarizeAiWorkMonthByDate,
 } from "./ai-work-review-store.mjs";
 import {
   adoptRoleCardIntoStore,
@@ -885,10 +888,12 @@ setTimeout(() => {
 
 setTimeout(async () => {
   if (storeMgr.isRecoveryMode()) return;
+  if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") return;
+  if (store.studio?.aiWorkReview?.enabled === false) return;
   try {
     const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
-    const exp = await exportLocalAiWorkSnapshot({ store, deviceIdentity: devIdent }).catch(() => null);
-    if (exp?.changed && exp?.relPath) clusterRuntime.markDirtyRelPaths(exp.relPath);
+    const exp = await exportRecentLocalAiWorkSnapshots({ days: 7, store, deviceIdentity: devIdent }).catch(() => null);
+    if (exp?.changedRelPaths?.length) clusterRuntime.markDirtyRelPaths(exp.changedRelPaths);
     lastAiWorkSnapshotExportMs = Date.now();
   } catch {}
 }, 15_000).unref();
@@ -2052,7 +2057,20 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (["mark_read", "digest_generate"].includes(action)) assertWritableMode();
     if (action === "month" || action === "year") {
       try {
-        if (action === "month") return ok(await getCalendarMonthData({ yearMonth, domain }));
+        if (action === "month") {
+          const monthData = await getCalendarMonthData({ yearMonth, domain });
+          const [aiWorkByDate, allSnapshotDates] = await Promise.all([
+            summarizeAiWorkMonthByDate({ yearMonth: monthData.yearMonth }).catch(() => ({})),
+            listAiWorkSnapshotDates({ limit: 365 }).catch(() => []),
+          ]);
+          const monthsSet = new Set(monthData.availableMonths || []);
+          for (const s of allSnapshotDates) {
+            const ym = String(s?.date || "").slice(0, 7);
+            if (/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) monthsSet.add(ym);
+          }
+          const availableMonths = [...monthsSet].sort((a, b) => b.localeCompare(a));
+          return ok({ ...monthData, availableMonths, aiWorkByDate });
+        }
         return ok({ ok: true, ...(await getCalendarYearData({ year, domain })) });
       } catch (err) {
         return {
@@ -2506,14 +2524,36 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         deviceIdentity: devIdent,
         force: Boolean(args.force),
       });
-      if (exp?.changed && exp?.relPath) {
-        clusterRuntime.markDirtyRelPaths(exp.relPath);
+      const recentExp = await exportRecentLocalAiWorkSnapshots({
+        days: 7,
+        store,
+        deviceIdentity: devIdent,
+        force: false,
+      }).catch(() => null);
+      const dirtyPaths = [
+        ...new Set([
+          ...(exp?.changed && exp?.relPath ? [exp.relPath] : []),
+          ...(Array.isArray(recentExp?.changedRelPaths) ? recentExp.changedRelPaths : []),
+        ]),
+      ];
+      if (dirtyPaths.length) {
+        clusterRuntime.markDirtyRelPaths(dirtyPaths);
       }
       const status = await getAiWorkStatus({ date: date || exp?.date || null, store });
-      return ok({ ...exp, status });
+      return ok({
+        ...exp,
+        backfilledCount: Number(recentExp?.changedCount || 0),
+        changedRelPaths: dirtyPaths,
+        status,
+      });
     }
     if (action === "ai_work_list") {
-      return ok({ ok: true, reviews: await listAiWorkReviews({ limit: args.limit || 60 }) });
+      const limit = args.limit || 60;
+      const [reviews, snapshotDates] = await Promise.all([
+        listAiWorkReviews({ limit }),
+        listAiWorkSnapshotDates({ limit }),
+      ]);
+      return ok({ ok: true, reviews, snapshotDates });
     }
     if (action === "ai_work_read") {
       try {

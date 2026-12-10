@@ -67,6 +67,7 @@ export async function loadCalendarData({ app, state, renderMain }) {
         ...new Set([
           ...Object.keys(state.calData.days || {}),
           ...Object.keys(state.calData.diaryMetaByDate || {}),
+          ...Object.keys(state.calData.aiWorkByDate || {}),
         ]),
       ]
         .sort()
@@ -185,12 +186,15 @@ export async function loadAiWorkReviewData({ app, state, renderMain, date = null
       state.aiWorkStatus = statusRes.data.status;
     }
     const list = listRes.ok && Array.isArray(listRes.data?.reviews) ? listRes.data.reviews : [];
+    const snapshotDates = listRes.ok && Array.isArray(listRes.data?.snapshotDates) ? listRes.data.snapshotDates : [];
     state.aiWorkList = list;
+    state.aiWorkSnapshotDates = snapshotDates;
     if (trendRes.ok && trendRes.data?.trend) {
       state.aiWorkTrend = trendRes.data.trend;
     }
 
-    const targetDate = reqDate || list[0]?.date || state.aiWorkStatus?.date || today;
+    const latestSnapDate = snapshotDates[0]?.date || "";
+    const targetDate = reqDate || list[0]?.date || latestSnapDate || state.aiWorkStatus?.date || today;
     state.aiWorkActiveDate = targetDate;
 
     if (!statusRes.ok || statusRes.data?.status?.date !== targetDate) {
@@ -626,10 +630,11 @@ function renderAiWorkMarkdownHtml(state, doc) {
 }
 
 function renderAiWorkPanel(state) {
-  if (state.aiWorkLoading && !state.aiWorkStatus && !(state.aiWorkList || []).length) {
+  const hasAnyList = Boolean((state.aiWorkList || []).length || (state.aiWorkSnapshotDates || []).length);
+  if (state.aiWorkLoading && !state.aiWorkStatus && !hasAnyList) {
     return renderViewFeedback({ loading: true, loadingText: "正在汇总多工具与多设备 AI 协作轨迹…" });
   }
-  if (state.aiWorkError && !state.aiWorkStatus && !(state.aiWorkList || []).length) {
+  if (state.aiWorkError && !state.aiWorkStatus && !hasAnyList) {
     return renderViewFeedback({
       error: state.aiWorkError,
       errorTitle: "加载 AI 协作复盘失败",
@@ -638,10 +643,19 @@ function renderAiWorkPanel(state) {
   }
 
   const today = getLocalNow(Date.now(), getFrontendTz(state)).date;
-  const activeDate = state.aiWorkActiveDate || state.aiWorkList?.[0]?.date || state.aiWorkStatus?.date || today;
+  const list = Array.isArray(state.aiWorkList) ? state.aiWorkList : [];
+  const snapshotDates = Array.isArray(state.aiWorkSnapshotDates) ? state.aiWorkSnapshotDates : [];
+  const reviewByDate = new Map(list.map((r) => [r.date, r]));
+  const snapByDate = new Map(snapshotDates.map((s) => [s.date, s]));
+  const mergedDates = [...new Set([...reviewByDate.keys(), ...snapByDate.keys()])]
+    .filter(Boolean)
+    .sort((a, b) => b.localeCompare(a));
+  const pendingReviewCount = mergedDates.filter((d) => !reviewByDate.has(d)).length;
+
+  const activeDate =
+    state.aiWorkActiveDate || list[0]?.date || snapshotDates[0]?.date || state.aiWorkStatus?.date || today;
   const st = state.aiWorkStatus || { date: activeDate, metrics: {}, devices: [], crossToolDuplicates: [] };
   const doc = state.aiWorkActiveDoc && state.aiWorkActiveDoc.date === activeDate ? state.aiWorkActiveDoc : null;
-  const list = Array.isArray(state.aiWorkList) ? state.aiWorkList : [];
   const trend = state.aiWorkTrend || null;
   const trendDays = Number(state.aiWorkTrendDays || 30);
   const metrics = st.metrics || {};
@@ -765,21 +779,45 @@ function renderAiWorkPanel(state) {
 
       <div class="gb-aiw-split">
         <div class="gb-card" style="display:flex;flex-direction:column;gap:8px;padding:12px;">
-          <div style="font-weight:700;font-size:12.5px;padding-bottom:6px;border-bottom:1px solid var(--bd);">历史复盘归档 (${list.length})</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding-bottom:6px;border-bottom:1px solid var(--bd);flex-wrap:wrap;">
+            <span style="font-weight:700;font-size:12.5px;">近期协作日期 (${mergedDates.length})</span>
+            <span style="font-size:11px;color:var(--fg-3);">已复盘 ${list.length}${pendingReviewCount > 0 ? ` · 待复盘 ${pendingReviewCount}` : ""}</span>
+          </div>
           ${
-            list.length
-              ? list
-                  .map(
-                    (r) => `<button type="button" class="gb-hit-btn" data-aiw-pick-date="${escapeHtml(r.date)}" style="margin-bottom:0;${r.date === activeDate ? "border-color:var(--accent);background:var(--accent-soft);" : ""}">
-                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                        <strong style="font-size:12.5px;">${escapeHtml(r.date)}</strong>
-                        <span class="gb-badge-sm">${r.sessionCount} 会话 · ${r.errors} 报错</span>
+            mergedDates.length
+              ? mergedDates
+                  .map((d) => {
+                    const r = reviewByDate.get(d) || null;
+                    const s = snapByDate.get(d) || null;
+                    const sessCnt = Math.max(Number(r?.sessionCount || 0), Number(s?.sessionCount || 0));
+                    const errCnt = r ? Number(r.errors || 0) : Number(s?.errors || 0);
+                    const devList = Array.isArray(s?.devices) ? s.devices : [];
+                    const devBrief = devList.map((dv) => `${dv.deviceName} ${dv.sessionCount}`).join(" · ");
+                    const statusBadge = r
+                      ? `<span class="gb-aiw-date-tag done">已复盘</span>`
+                      : `<span class="gb-aiw-date-tag pending">待复盘</span>`;
+                    return `<button type="button" class="gb-hit-btn" data-aiw-pick-date="${escapeHtml(d)}" style="margin-bottom:0;${d === activeDate ? "border-color:var(--accent);background:var(--accent-soft);" : ""}">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="display:inline-flex;align-items:center;gap:5px;">
+                          <strong style="font-size:12.5px;">${escapeHtml(d)}</strong>
+                          ${statusBadge}
+                        </span>
+                        <span class="gb-badge-sm">${sessCnt} 会话${devList.length > 1 ? ` · ${devList.length} 端` : ` · ${errCnt} 报错`}</span>
                       </div>
-                      <div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(r.oneLineSummary || r.preview || "")}</div>
-                    </button>`
-                  )
+                      ${
+                        r
+                          ? `<div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(r.oneLineSummary || r.preview || "")}</div>`
+                          : `<div style="font-size:11.5px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(devBrief || "已有设备协作快照")}${s?.toolCalls ? `（${s.toolCalls} 次工具调用）` : ""}</div>`
+                      }
+                      ${
+                        r && devBrief
+                          ? `<div style="font-size:10.5px;color:var(--fg-3);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(devBrief)}</div>`
+                          : ""
+                      }
+                    </button>`;
+                  })
                   .join("")
-              : `<div style="font-size:12px;color:var(--fg-3);padding:14px 4px;">暂无历史 AI 协作复盘，先同步本机日志并生成第一份吧。</div>`
+              : `<div style="font-size:12px;color:var(--fg-3);padding:14px 4px;">暂无历史 AI 协作复盘或设备快照，先点「同步本机日志」扫描最近 7 天吧。</div>`
           }
         </div>
 
@@ -865,8 +903,12 @@ export function renderCalendarView(state) {
 
   const activeYm = cd?.yearMonth || state.calMonth;
   const cells = cd ? buildMonthGrid(activeYm) : [];
+  const showAiWorkInCal = state.calFilter === "all" || state.calFilter === "reflect";
+  const aiWorkByDate = showAiWorkInCal ? cd?.aiWorkByDate || {} : {};
+  const aiWorkDaysCount = Object.keys(aiWorkByDate).length;
   const dayItems = cd?.days?.[state.selectedCalDate] || [];
   const dayDiary = cd?.diaryMetaByDate?.[state.selectedCalDate] || null;
+  const dayAiWork = aiWorkByDate[state.selectedCalDate] || null;
   const uStats = cd?.unreadStats || { count: 0, daysCount: 0 };
   const digest = state.calDigest;
   const digestErr = state.calDigestError;
@@ -913,7 +955,7 @@ export function renderCalendarView(state) {
             )
             .join("")}
         </div>
-        <span style="font-size:11.5px;color:var(--fg-3);">本月共 ${cd.totalCount || 0} 条记录</span>
+        <span style="font-size:11.5px;color:var(--fg-3);">本月共 ${cd.totalCount || 0} 条记录${aiWorkDaysCount > 0 ? ` · ${aiWorkDaysCount} 天 AI 协作` : ""}</span>
       </div>
 
       <div class="gb-card" style="padding:0;overflow:hidden;border-color:color-mix(in srgb, var(--accent) 45%, var(--bd));">
@@ -971,7 +1013,7 @@ export function renderCalendarView(state) {
       </div>
 
       ${
-        (cd.totalCount || 0) === 0
+        (cd.totalCount || 0) === 0 && aiWorkDaysCount === 0
           ? `<div style="padding:10px 14px;border-radius:10px;background:var(--bg-2);border:1px dashed var(--bd);font-size:12px;color:var(--fg-2);">本月当前筛选下暂无记录，可切换月份或域标签查看，或者先和伙伴发起一条对话。</div>`
           : ""
       }
@@ -987,9 +1029,17 @@ export function renderCalendarView(state) {
                 if (!c.date) return `<div style="min-height:74px;border-radius:10px;border:1px dashed var(--bd);opacity:0.35;"></div>`;
                 const list = cd.days?.[c.date] || [];
                 const dMeta = cd.diaryMetaByDate?.[c.date] || null;
+                const aiw = aiWorkByDate[c.date] || null;
+                const hasAiWork = Boolean(aiw && (aiw.sessionCount > 0 || aiw.hasReview));
                 const isSel = state.selectedCalDate === c.date;
                 const hasUnread = list.some((x) => x.unread);
                 const domains = [...new Set(list.map((x) => x.domain))];
+                if (hasAiWork && !domains.includes("reflect")) {
+                  domains.push("reflect");
+                }
+                const aiwPill = hasAiWork
+                  ? `<div class="gb-cal-aiw-pill" title="当日多端 AI 协作：${aiw.sessionCount || 0} 场会话${aiw.deviceCount > 1 ? `（${aiw.deviceCount} 台设备）` : ""}">AI ${aiw.sessionCount || 0}场${aiw.deviceCount > 1 ? `·${aiw.deviceCount}端` : ""}</div>`
+                  : "";
                 return `<button type="button" class="gb-cal-cell ${isSel ? "sel" : ""}" data-cal-day="${escapeHtml(c.date)}">
                   <div style="width:100%;display:flex;justify-content:space-between;align-items:center;">
                     <span style="font-size:12px;font-weight:700;">${c.dayNum}</span>
@@ -1000,12 +1050,13 @@ export function renderCalendarView(state) {
                     </div>
                   </div>
                   ${
-                    list.length
-                      ? `<div style="width:100%;display:flex;flex-direction:column;gap:3px;">
+                    list.length || hasAiWork
+                      ? `<div style="width:100%;display:flex;flex-direction:column;gap:3px;min-width:0;">
                           <div style="display:flex;gap:3px;flex-wrap:wrap;">
                             ${domains.map((d) => `<span style="width:7px;height:7px;border-radius:99px;background:${DOMAIN_COLORS[d] || "var(--accent)"};"></span>`).join("")}
                           </div>
-                          <div style="font-size:10.5px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(list[0].headline)}</div>
+                          ${list.length ? `<div style="font-size:10.5px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(list[0].headline)}</div>` : ""}
+                          ${aiwPill}
                         </div>`
                       : `<span style="font-size:11px;color:var(--fg-3);opacity:0.4;">·</span>`
                   }
@@ -1016,12 +1067,12 @@ export function renderCalendarView(state) {
         </div>
 
         <div class="gb-card" style="display:flex;flex-direction:column;gap:11px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--bd);padding-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--bd);padding-bottom:8px;gap:8px;flex-wrap:wrap;">
             <div>
               <div style="font-size:11px;color:var(--fg-3);">当天记录</div>
               <div style="font-size:14px;font-weight:700;">${escapeHtml(state.selectedCalDate || "")}</div>
             </div>
-            <span class="gb-badge-sm">${dayItems.length} 条记录</span>
+            <span class="gb-badge-sm">${dayItems.length} 条记录${dayAiWork?.sessionCount ? ` · AI ${dayAiWork.sessionCount} 场` : ""}</span>
           </div>
           ${
             dayDiary
@@ -1041,6 +1092,40 @@ export function renderCalendarView(state) {
                     <span style="font-size:11px;color:${dayDiary.private ? "#F59E0B" : "var(--fg-2)"};font-weight:${dayDiary.private ? "600" : "400"};">${dayDiary.private ? "🔒 私密（仅本地可读，不送模型）" : "🔓 可参与反思与摘要"}</span>
                     <button type="button" id="btn-cal-toggle-private" class="gb-mini-btn" data-cal-private="${dayDiary.private ? "0" : "1"}" data-cal-private-rel="${escapeHtml(dayDiary.relPath)}">
                       ${dayDiary.private ? "设为可参与反思摘要" : "🔒 仅本地私密（不送模型）"}
+                    </button>
+                  </div>
+                </div>`
+              : ""
+          }
+          ${
+            dayAiWork
+              ? `<div class="gb-cal-aiw-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="gb-row-inline" style="font-weight:700;font-size:12.5px;color:#818CF8;">${icon("brain", 14)}<span>当日${dayAiWork.deviceCount > 1 ? "多端" : ""} AI 协作轨迹</span></span>
+                    <span class="gb-aiw-date-tag ${dayAiWork.hasReview ? "done" : "pending"}">${dayAiWork.hasReview ? "已生成复盘" : "待生成复盘"}</span>
+                  </div>
+                  <div style="font-size:12px;color:var(--fg-1);display:flex;gap:10px;flex-wrap:wrap;">
+                    <span>会话 <strong>${dayAiWork.sessionCount || 0}</strong> 场</span>
+                    <span>工具调用 <strong>${dayAiWork.toolCalls || 0}</strong> 次</span>
+                    <span>报错 <strong>${dayAiWork.errors || 0}</strong> 次</span>
+                  </div>
+                  ${
+                    Array.isArray(dayAiWork.devices) && dayAiWork.devices.length
+                      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          ${dayAiWork.devices
+                            .map((dv) => `<span class="gb-badge-sm">${escapeHtml(dv.deviceName)}${dv.sessionCount ? ` · ${dv.sessionCount}场` : ""}</span>`)
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+                  ${
+                    dayAiWork.oneLineSummary
+                      ? `<div style="font-size:12px;color:var(--fg-2);line-height:1.5;">${escapeHtml(dayAiWork.oneLineSummary)}</div>`
+                      : ""
+                  }
+                  <div style="display:flex;justify-content:flex-end;">
+                    <button type="button" class="gb-mini-btn gb-cal-aiw-jump" data-cal-open-aiw="${escapeHtml(state.selectedCalDate || "")}">
+                      ${icon("sparkles", 12)}<span>${dayAiWork.hasReview ? "查看当日 AI 复盘 →" : "去生成当日 AI 复盘 →"}</span>
                     </button>
                   </div>
                 </div>`
@@ -1075,6 +1160,8 @@ export function renderCalendarView(state) {
                     </div>`;
                   })
                   .join("")
+              : dayAiWork
+              ? `<div style="text-align:center;padding:14px 10px;color:var(--fg-3);font-size:11.5px;">当天暂无日记或简报条目，上方已汇总多端 AI 协作轨迹</div>`
               : `<div style="text-align:center;padding:28px 10px;color:var(--fg-3);font-size:12.5px;">这一天暂无记录<br/><span style="font-size:11px;">点左侧带颜色小点的日期就能查看当天记录</span></div>`
           }
         </div>
@@ -1155,7 +1242,14 @@ export function bindCalendarView(ctx) {
       );
       if (!res.ok) return;
       if (res.data?.status) state.aiWorkStatus = res.data.status;
-      showToast(res.data?.empty ? "✓ 采集完成（当前设备该日暂无活跃日志）" : "✅ 本机 AI 协作日志快照已更新");
+      const backfilled = Number(res.data?.backfilledCount || 0);
+      showToast(
+        backfilled > 0
+          ? `✅ 已同步本机日志，并补全近 7 天 ${backfilled} 份快照`
+          : res.data?.empty
+          ? "✓ 采集完成（当前设备该日暂无活跃日志）"
+          : "✅ 本机 AI 协作日志快照已更新"
+      );
       await loadAiWorkReviewData({ ...ctx, date: targetDate });
     } finally {
       state.aiWorkSyncing = false;
@@ -1501,5 +1595,14 @@ export function bindCalendarView(ctx) {
   });
   host.querySelectorAll("[data-cal-chat]").forEach((b) => {
     b.addEventListener("click", () => selectThread(b.dataset.calChat, false, true));
+  });
+  host.querySelectorAll("[data-cal-open-aiw]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const picked = String(b.dataset.calOpenAiw || "").trim();
+      state.calSubView = "ai_work";
+      if (picked) state.aiWorkActiveDate = picked;
+      renderMain();
+      void loadAiWorkReviewData({ ...ctx, date: picked || null });
+    });
   });
 }

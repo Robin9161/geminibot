@@ -344,8 +344,9 @@ export function createStoreManager({
         lastStoreMtime = st.mtimeMs;
         lastStoreSize = st.size;
         store.studio ||= {};
-        if (disk?.studio?.clusterId && !store.studio.clusterId) {
-          store.studio.clusterId = disk.studio.clusterId;
+        const diskClusterId = typeof disk?.studio?.clusterId === "string" ? disk.studio.clusterId.trim() : "";
+        if (diskClusterId && diskClusterId !== store.studio.clusterId) {
+          store.studio.clusterId = diskClusterId;
         }
         const diskTz = typeof disk?.studio?.timezone === "string" ? disk.studio.timezone.trim() : "";
         if (diskTz && isValidTimezone(diskTz)) {
