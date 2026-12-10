@@ -2,6 +2,8 @@ import { AVATAR_GALLERY, renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
 import { ARENA_GROUP_PRESETS, buildRadarSvgMarkup, TIER_RADAR_AXES } from "./lib/arena-presets.mjs";
 import { detectModelPool } from "./lib/quota-core.mjs";
+import { buildManualUpgradeGuide, getRecentReleaseNotes, getReleaseNotesForVersion } from "./lib/release-notes.mjs";
+import { APP_VERSION } from "./lib/version.mjs";
 import { callTool } from "./ui/api.js";
 import {
   applyStudioTheme,
@@ -11,7 +13,7 @@ import {
   manageDialogFocus,
   openConfirmDialog,
 } from "./ui/common.js";
-import { escapeHtml, sanitizeHexColor } from "./ui/markdown.js";
+import { escapeHtml, renderMdCached, sanitizeHexColor } from "./ui/markdown.js";
 import { setThreadDraft } from "./ui/state.js";
 
 const MODEL_POOL_LABELS = { gemini: "Gemini", claude: "Claude", gpt: "GPT", other: "Custom" };
@@ -293,6 +295,13 @@ export function getCmdEntries(state, query = "") {
       sub: "近 7 天多工具五维雷达 · 毒舌锐评 · 一键复制海报发群",
       keywords: "tier card radar 段位 流派 雷达 战报 晒卡",
       act: "modal:tier_card",
+    },
+    {
+      iconName: "download",
+      title: "检查版本更新与新功能汇报",
+      sub: "查看本版亮点、检查 GitHub 最新版或一键安全热更新",
+      keywords: "update upgrade version changelog release 更新 升级 版本 功能 汇报 日志",
+      act: "modal:update",
     },
     {
       iconName: "plus",
@@ -1010,6 +1019,178 @@ export function renderModal(state) {
         </div>
       </div>
     </div>`;
+  } else if (state.modal.kind === "update") {
+    const mode = state.modal.mode === "whats_new" ? "whats_new" : "update";
+    const info = state.updateInfo || {};
+    const curVer = info.currentVersion || APP_VERSION;
+    const latest = info.latest || null;
+    const hasUpdate = Boolean(info.hasUpdate && latest?.version);
+    const pendingVer = info.pendingReloadVersion || "";
+    const curNotes = info.currentReleaseNotes || getReleaseNotesForVersion(curVer) || getRecentReleaseNotes(1)[0] || null;
+    const manualGuide = info.manualGuide || buildManualUpgradeGuide({ version: hasUpdate ? latest.version : curVer });
+    const renderNotesHtml = (key, mdText) => {
+      const s = String(mdText || "").trim();
+      if (!s) return "";
+      if (typeof globalThis.window?.document?.nodeType === "number") {
+        return renderMdCached(key, s, globalThis.window, { loadedRemoteUrls: state?.loadedRemoteImages });
+      }
+      return `<div style="white-space:pre-wrap;line-height:1.65;">${escapeHtml(s)}</div>`;
+    };
+
+    if (mode === "whats_new") {
+      const hlList = Array.isArray(curNotes?.highlights) ? curNotes.highlights : [];
+      modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+        <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(580px, 100%);">
+          <div class="gb-modal-head">
+            <h2 id="gb-modal-title" class="gb-row-inline" style="margin:0;font-size:16px;font-weight:700;">
+              ${icon("sparkles", 17)}<span>欢迎来到 GeminiBot v${escapeHtml(curVer)}</span>
+            </h2>
+            <button type="button" id="btn-m-close" class="gb-icon-btn" aria-label="关闭">${icon("x", 16)}</button>
+          </div>
+          <div class="gb-modal-body" style="gap:14px;">
+            <div class="gb-upd-hero accent">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:14.5px;">🎉 ${escapeHtml(curNotes?.title || `已升级到 v${curVer}`)}</strong>
+                ${curNotes?.date ? `<span class="gb-badge-sm">${escapeHtml(curNotes.date)}</span>` : ""}
+              </div>
+              ${curNotes?.summary ? `<div style="font-size:12.5px;color:var(--fg-1);line-height:1.6;">${escapeHtml(curNotes.summary)}</div>` : ""}
+            </div>
+            ${
+              hlList.length
+                ? `<div class="gb-upd-highlights">
+                    <div style="font-size:12px;font-weight:700;color:var(--fg-2);">这一版给你带来了什么新玩法</div>
+                    ${hlList.map((h) => `<div class="gb-upd-hl-item">${escapeHtml(h)}</div>`).join("")}
+                  </div>`
+                : ""
+            }
+            ${
+              curNotes?.details
+                ? `<details class="gb-upd-details">
+                    <summary>展开查看完整功能说明</summary>
+                    <div class="gb-aiw-md" style="margin-top:8px;">${renderNotesHtml(`whatsnew:${curVer}`, curNotes.details)}</div>
+                  </details>`
+                : ""
+            }
+          </div>
+          <div class="gb-modal-foot" style="justify-content:space-between;">
+            <button type="button" id="btn-upd-switch-check" class="gb-btn">${icon("download", 13)}<span>检查更新与设置</span></button>
+            <button type="button" id="btn-upd-ack-whats-new" class="gb-btn gb-btn-primary">${icon("check", 14)}<span>我知道了，开始体验</span></button>
+          </div>
+        </div>
+      </div>`;
+    } else {
+      const showFallbackOpen = Boolean((hasUpdate && !info.canAutoUpdate) || state.updateInstallError || info.lastError);
+      const bundleSizeMb = latest?.bundleSize ? `${(latest.bundleSize / 1024 / 1024).toFixed(1)} MB` : "";
+      const hlList = hasUpdate
+        ? Array.isArray(latest?.highlights) && latest.highlights.length
+          ? latest.highlights
+          : []
+        : Array.isArray(curNotes?.highlights)
+        ? curNotes.highlights
+        : [];
+      const errMsg = state.updateInstallError || info.lastError || "";
+
+      modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
+        <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title" style="width:min(620px, 100%);">
+          <div class="gb-modal-head">
+            <h2 id="gb-modal-title" class="gb-row-inline" style="margin:0;font-size:16px;font-weight:700;">
+              ${icon("download", 17)}<span>版本更新与功能汇报</span>
+            </h2>
+            <button type="button" id="btn-m-close" class="gb-icon-btn" aria-label="关闭">${icon("x", 16)}</button>
+          </div>
+          <div class="gb-modal-body" style="gap:14px;">
+            ${
+              pendingVer
+                ? `<div class="gb-upd-hero success">
+                    <div style="font-weight:700;font-size:14px;">✅ 已完成 v${escapeHtml(pendingVer)} 安全校验与热更新</div>
+                    <div style="font-size:12.5px;color:var(--fg-1);line-height:1.6;">
+                      你的 <code>mcp_config.json</code> 和本地工作区数据已完整保留。请前往 <strong>Antigravity 插件管理页</strong>，将 <strong>GeminiBot</strong> 开关关闭再开启一次，即可切换至新版本并自动弹出功能播报。
+                    </div>
+                  </div>`
+                : hasUpdate
+                ? `<div class="gb-upd-hero accent">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <strong style="font-size:14.5px;">🚀 发现新版本 v${escapeHtml(latest.version)}</strong>
+                      <span class="gb-badge-sm">当前 v${escapeHtml(curVer)}${bundleSizeMb ? ` · 安装包 ${bundleSizeMb}` : ""}</span>
+                    </div>
+                    <div style="font-size:13px;font-weight:600;color:var(--fg-0);">${escapeHtml(latest.title || `GeminiBot v${latest.version}`)}</div>
+                    ${latest.summary ? `<div style="font-size:12.5px;color:var(--fg-1);line-height:1.55;">${escapeHtml(latest.summary)}</div>` : ""}
+                  </div>`
+                : `<div class="gb-upd-hero neutral">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <strong style="font-size:14px;">✓ 当前已是最新版本 v${escapeHtml(curVer)}</strong>
+                      ${info.lastCheckedAt ? `<span style="font-size:11px;color:var(--fg-3);">上次检查：${escapeHtml(new Date(info.lastCheckedAt).toLocaleString())}</span>` : ""}
+                    </div>
+                    ${curNotes?.summary ? `<div style="font-size:12.5px;color:var(--fg-2);line-height:1.55;">${escapeHtml(curNotes.summary)}</div>` : ""}
+                  </div>`
+            }
+
+            ${
+              errMsg
+                ? `<div role="alert" style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.4);color:#F87171;font-size:12px;line-height:1.55;">
+                    ⚠️ ${escapeHtml(errMsg)}
+                  </div>`
+                : ""
+            }
+
+            ${
+              hlList.length
+                ? `<div class="gb-upd-highlights">
+                    <div style="font-size:12px;font-weight:700;color:var(--fg-2);">${hasUpdate ? `v${escapeHtml(latest.version)} 更新功能汇报` : `当前 v${escapeHtml(curVer)} 核心亮点`}</div>
+                    ${hlList.map((h) => `<div class="gb-upd-hl-item">${escapeHtml(h)}</div>`).join("")}
+                  </div>`
+                : ""
+            }
+
+            ${
+              hasUpdate && latest?.notes
+                ? `<details class="gb-upd-details" ${hlList.length ? "" : "open"}>
+                    <summary>查看完整更新日志</summary>
+                    <div class="gb-aiw-md" style="margin-top:8px;">${renderNotesHtml(`upd:${latest.version}`, latest.notes)}</div>
+                  </details>`
+                : ""
+            }
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              ${
+                hasUpdate && !pendingVer && info.canAutoUpdate
+                  ? `<button type="button" id="btn-upd-apply" class="gb-btn gb-btn-primary" ${state.updateInstalling ? "disabled" : ""}>
+                      ${icon(state.updateInstalling ? "clock" : "download", 14)}<span>${state.updateInstalling ? "正在下载并校验 SHA-256…" : `⚡ 一键下载更新到 v${escapeHtml(latest.version)}`}</span>
+                    </button>`
+                  : ""
+              }
+              <button type="button" id="btn-upd-check" class="gb-btn" ${state.updateChecking || state.updateInstalling ? "disabled" : ""}>
+                ${icon("refresh", 13)}<span>${state.updateChecking ? "正在检查…" : "立即检查更新"}</span>
+              </button>
+              ${
+                hasUpdate && !pendingVer
+                  ? `<button type="button" id="btn-upd-dismiss" class="gb-mini-btn">暂不提醒 v${escapeHtml(latest.version)}</button>`
+                  : ""
+              }
+              <button type="button" id="btn-upd-goto-diy" class="gb-mini-btn">${icon("settings", 12)}<span>更新设置与镜像源</span></button>
+            </div>
+
+            <details class="gb-upd-fallback" ${showFallbackOpen ? "open" : ""}>
+              <summary>${showFallbackOpen ? "网络或权限受限？一键复制兜底升级方式" : "备用升级方式（免终端 AI 代升 / Mac / Windows 命令）"}</summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+                <div style="font-size:11.5px;color:var(--fg-2);line-height:1.5;">
+                  不会用命令行也没关系：复制下方第一项直接发给 Antigravity，就能自动帮你保留配置完成升级。
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button type="button" id="btn-upd-copy-agy" class="gb-mini-btn" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));">✨ 复制给 Antigravity 的升级指令</button>
+                  <button type="button" id="btn-upd-copy-mac" class="gb-mini-btn">📋 复制 Mac 终端命令</button>
+                  <button type="button" id="btn-upd-copy-win" class="gb-mini-btn">📋 复制 Windows 命令</button>
+                  <a href="${escapeHtml(manualGuide.releaseUrl)}" target="_blank" rel="noopener noreferrer" class="gb-mini-btn" style="text-decoration:none;">🔗 打开 GitHub 发布页</a>
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="gb-modal-foot">
+            <button type="button" id="btn-m-cancel" class="gb-btn">关闭</button>
+          </div>
+        </div>
+      </div>`;
+    }
   }
 
   return modalHtml + confirmHtml;
@@ -1026,6 +1207,15 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
   }
 
   const closeModal = () => {
+    if (state.modal?.kind === "update" && state.modal?.mode === "whats_new" && state.updateInfo?.shouldShowWhatsNew) {
+      state.updateInfo.shouldShowWhatsNew = false;
+      void callTool(
+        app,
+        "app_studio_config",
+        { action: "ack_whats_new", version: state.updateInfo.currentVersion || APP_VERSION },
+        { silent: true }
+      );
+    }
     state.modal = null;
     renderModalHost();
   };
@@ -1098,6 +1288,12 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
     const execCmdAct = async (act) => {
       if (act === "modal:tier_card") {
         await openTierCardModal({ app, state, renderModalHost, showToast, days: 7 });
+        return;
+      }
+      if (act === "modal:update") {
+        state.updateInstallError = "";
+        state.modal = { kind: "update", mode: "update" };
+        renderModalHost();
         return;
       }
       if (act === "modal:bot") {
@@ -1837,5 +2033,112 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         showToast("⚠️ 剪贴板写入失败");
       }
     });
+  }
+
+  if (state.modal.kind === "update") {
+    const info = state.updateInfo || {};
+    const curVer = info.currentVersion || APP_VERSION;
+    const latestVer = info.latest?.version || curVer;
+    const manualGuide = info.manualGuide || buildManualUpgradeGuide({ version: latestVer });
+
+    host.querySelector("#btn-upd-ack-whats-new")?.addEventListener("click", async () => {
+      const res = await callTool(app, "app_studio_config", { action: "ack_whats_new", version: curVer }, { silent: true });
+      if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+      else if (state.updateInfo) state.updateInfo.shouldShowWhatsNew = false;
+      state.modal = null;
+      renderAll?.();
+    });
+
+    host.querySelector("#btn-upd-switch-check")?.addEventListener("click", async () => {
+      if (state.updateInfo?.shouldShowWhatsNew) {
+        state.updateInfo.shouldShowWhatsNew = false;
+        void callTool(app, "app_studio_config", { action: "ack_whats_new", version: curVer }, { silent: true });
+      }
+      state.modal = { kind: "update", mode: "update" };
+      renderModalHost();
+    });
+
+    host.querySelector("#btn-upd-check")?.addEventListener("click", async () => {
+      if (state.updateChecking) return;
+      state.updateChecking = true;
+      state.updateInstallError = "";
+      renderModalHost();
+      try {
+        const res = await callTool(app, "app_studio_config", { action: "check_update", force: true }, { silent: true });
+        if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+        if (!res.ok) {
+          state.updateInstallError = res.error || res.data?.error || "检查更新失败";
+          showToast(`⚠️ ${state.updateInstallError}`);
+        } else if (state.updateInfo?.hasUpdate) {
+          showToast(`🚀 发现新版本 v${state.updateInfo.latest.version}！`);
+        } else {
+          showToast(`✓ 当前已是最新版本 v${curVer}`);
+        }
+      } finally {
+        state.updateChecking = false;
+        renderAll?.();
+      }
+    });
+
+    host.querySelector("#btn-upd-apply")?.addEventListener("click", async () => {
+      if (state.updateInstalling) return;
+      state.updateInstalling = true;
+      state.updateInstallError = "";
+      renderModalHost();
+      try {
+        const res = await callTool(app, "app_studio_config", { action: "apply_update" }, { silent: true });
+        if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+        if (!res.ok || res.data?.ok === false) {
+          state.updateInstallError = res.data?.error || res.error || "自动更新失败，请使用下方兜底升级方式";
+          showToast(`⚠️ ${state.updateInstallError}`);
+        } else if (res.data?.alreadyUpToDate) {
+          showToast(`✓ 当前已是最新版本 v${curVer}`);
+        } else {
+          showToast(`✅ v${res.data?.installedVersion || latestVer} 已安全安装！请到插件页开关重载一次生效`);
+        }
+      } finally {
+        state.updateInstalling = false;
+        renderAll?.();
+      }
+    });
+
+    host.querySelector("#btn-upd-dismiss")?.addEventListener("click", async () => {
+      if (!info.latest?.version) return;
+      const res = await callTool(
+        app,
+        "app_studio_config",
+        { action: "update_prefs", dismissVersion: info.latest.version },
+        { actionLabel: "忽略此版本提醒", showToast }
+      );
+      if (res.ok && res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+      state.modal = null;
+      renderAll?.();
+      showToast(`已暂不提醒 v${info.latest.version}，随时可在 DIY → 版本与更新 中查看`);
+    });
+
+    host.querySelector("#btn-upd-goto-diy")?.addEventListener("click", () => {
+      state.modal = null;
+      state.diyTab = "updates";
+      setView?.("diy");
+      renderModalHost();
+    });
+
+    const copyHelper = async (text, label) => {
+      try {
+        await navigator.clipboard?.writeText(text);
+        showToast(`📋 已复制「${label}」！`);
+      } catch {
+        showToast("⚠️ 剪贴板写入失败，请手动复制");
+      }
+    };
+    host.querySelector("#btn-upd-copy-agy")?.addEventListener("click", () =>
+      void copyHelper(manualGuide.agyPrompt, "给 Antigravity 的升级指令")
+    );
+    host.querySelector("#btn-upd-copy-mac")?.addEventListener("click", () =>
+      void copyHelper(manualGuide.macCommand, "Mac 终端升级命令")
+    );
+    host.querySelector("#btn-upd-copy-win")?.addEventListener("click", () =>
+      void copyHelper(manualGuide.winCommand, "Windows 升级命令")
+    );
   }
 }

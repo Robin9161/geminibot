@@ -33,6 +33,11 @@ console.log(`🧪 运行测试文件 (${relFiles.length} 个): ${relFiles.join("
 const res = spawnSync(process.execPath, ["--test", "--test-concurrency=4", ...testFiles], {
   cwd: ROOT_DIR,
   stdio: "inherit",
+  env: {
+    ...process.env,
+    GEMINIBOT_DISABLE_UPDATE_CHECK: process.env.GEMINIBOT_DISABLE_UPDATE_CHECK || "1",
+    GEMINIBOT_DISABLE_DAEMON_RESTART: process.env.GEMINIBOT_DISABLE_DAEMON_RESTART || "1",
+  },
 });
 
 if (res.error) {

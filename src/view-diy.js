@@ -1,7 +1,9 @@
 import { icon } from "./icons.js";
 import { summarizeQuotaBreakdown } from "./lib/quota-core.mjs";
+import { buildManualUpgradeGuide, getRecentReleaseNotes } from "./lib/release-notes.mjs";
 import { ROLE_PACKS } from "./lib/role-packs.mjs";
 import { getLocalDate, getSystemTimezone, isValidTimezone } from "./lib/time.mjs";
+import { APP_VERSION } from "./lib/version.mjs";
 import { callTool } from "./ui/api.js";
 import { openConfirmDialog, renderViewFeedback, showToast as defaultShowToast } from "./ui/common.js";
 import { escapeHtml } from "./ui/markdown.js";
@@ -63,6 +65,7 @@ export function renderDiyView(state) {
         <button type="button" role="tab" aria-selected="${tab === "feishu" ? "true" : "false"}" class="gb-seg-btn ${tab === "feishu" ? "active" : ""}" data-diy-tab="feishu">${icon("smartphone", 13)}<span>连飞书</span></button>
         <button type="button" role="tab" aria-selected="${tab === "nas" ? "true" : "false"}" class="gb-seg-btn ${tab === "nas" ? "active" : ""}" data-diy-tab="nas">${icon("hardDrive", 13)}<span>NAS 与多设备</span></button>
         <button type="button" role="tab" aria-selected="${tab === "privacy" ? "true" : "false"}" class="gb-seg-btn ${tab === "privacy" ? "active" : ""}" data-diy-tab="privacy">${icon("shield", 13)}<span>隐私与数据边界</span></button>
+        <button type="button" role="tab" aria-selected="${tab === "updates" ? "true" : "false"}" class="gb-seg-btn ${tab === "updates" ? "active" : ""}" data-diy-tab="updates" style="position:relative;">${icon("download", 13)}<span>版本与更新</span>${state.updateInfo?.showBadge ? `<span class="gb-upd-dot" style="position:static;margin-left:2px;"></span>` : ""}</button>
       </div>
 
       ${
@@ -988,6 +991,118 @@ export function renderDiyView(state) {
             })()
           : ""
       }
+
+      ${
+        tab === "updates"
+          ? (() => {
+              const info = state.updateInfo || {};
+              const curVer = info.currentVersion || APP_VERSION;
+              const latest = info.latest || null;
+              const hasUpdate = Boolean(info.hasUpdate && latest?.version);
+              const pendingVer = info.pendingReloadVersion || "";
+              const historyNotes = Array.isArray(info.recentReleaseNotes) && info.recentReleaseNotes.length
+                ? info.recentReleaseNotes
+                : getRecentReleaseNotes(6);
+              const manualGuide = info.manualGuide || buildManualUpgradeGuide({ version: hasUpdate ? latest.version : curVer });
+              const errMsg = state.updateInstallError || info.lastError || "";
+
+              return `<div style="display:flex;flex-direction:column;gap:16px;">
+                <div class="gb-card" style="display:flex;flex-direction:column;gap:14px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                    <div>
+                      <div class="gb-row-inline" style="font-weight:700;font-size:15px;">${icon("download", 16)}<span>版本更新与功能汇报</span></div>
+                      <div style="font-size:12px;color:var(--fg-2);margin-top:3px;">当前运行 <strong>v${escapeHtml(curVer)}</strong>${info.lastCheckedAt ? ` · 上次检查：${escapeHtml(new Date(info.lastCheckedAt).toLocaleString())}` : " · 尚未完成远端检测"}</div>
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                      <button type="button" id="diy-upd-whatsnew" class="gb-btn">${icon("sparkles", 13)}<span>查看本版功能汇报</span></button>
+                      <button type="button" id="diy-upd-check" class="gb-btn" ${state.updateChecking || state.updateInstalling ? "disabled" : ""}>${icon("refresh", 13)}<span>${state.updateChecking ? "检查中…" : "立即检查更新"}</span></button>
+                      ${
+                        hasUpdate && !pendingVer && info.canAutoUpdate
+                          ? `<button type="button" id="diy-upd-apply" class="gb-btn gb-btn-primary" ${state.updateInstalling ? "disabled" : ""}>${icon("download", 13)}<span>${state.updateInstalling ? "下载校验中…" : `⚡ 一键更新到 v${escapeHtml(latest.version)}`}</span></button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+
+                  ${
+                    pendingVer
+                      ? `<div class="gb-upd-hero success">
+                          <div style="font-weight:700;font-size:13.5px;">✅ 已安全安装 v${escapeHtml(pendingVer)}（SHA-256 校验通过）</div>
+                          <div style="font-size:12px;color:var(--fg-1);line-height:1.6;">原有 <code>mcp_config.json</code> 和个人数据已原样保留。请前往 Antigravity 插件管理页把 GeminiBot 开关关闭再开启一次，即可切换至新版本。</div>
+                        </div>`
+                      : hasUpdate
+                      ? `<div class="gb-upd-hero accent">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:14px;">🚀 发现新版本 v${escapeHtml(latest.version)} · ${escapeHtml(latest.title || "")}</strong>
+                            <button type="button" id="diy-upd-open-modal" class="gb-mini-btn" style="color:var(--accent);">打开完整更新弹窗 →</button>
+                          </div>
+                          ${latest.summary ? `<div style="font-size:12.5px;color:var(--fg-1);line-height:1.55;">${escapeHtml(latest.summary)}</div>` : ""}
+                          ${
+                            Array.isArray(latest.highlights) && latest.highlights.length
+                              ? `<div class="gb-upd-highlights" style="margin-top:4px;">${latest.highlights.map((h) => `<div class="gb-upd-hl-item">${escapeHtml(h)}</div>`).join("")}</div>`
+                              : ""
+                          }
+                        </div>`
+                      : `<div class="gb-upd-hero neutral">
+                          <div style="font-size:13px;font-weight:600;">✓ 当前已是最新版本 v${escapeHtml(curVer)}</div>
+                          <div style="font-size:12px;color:var(--fg-2);">开启下方自动检查后，每当发布新版本都会在左下角温和提醒并推送功能汇报。</div>
+                        </div>`
+                  }
+
+                  ${
+                    errMsg
+                      ? `<div role="alert" style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.4);color:#F87171;font-size:12px;">⚠️ ${escapeHtml(errMsg)}</div>`
+                      : ""
+                  }
+
+                  <div style="border-top:1px solid var(--bd);padding-top:12px;display:flex;flex-direction:column;gap:10px;">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+                      <input type="checkbox" id="diy-upd-auto" ${info.autoCheck !== false ? "checked" : ""} />
+                      <span>后台自动检测更新（每 6 小时静默检查一次，断网/弱网零阻塞，不上传任何本地数据）</span>
+                    </label>
+                    <div style="display:flex;flex-direction:column;gap:5px;">
+                      <label for="diy-upd-mirror" class="gb-field-label" style="margin:0;">可选：自定义备用更新源镜像 URL（仅 HTTPS，适合公司内网或 GitHub 较慢时使用）</label>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                        <input id="diy-upd-mirror" type="url" class="gb-input" style="flex:1 1 280px;" value="${escapeHtml(info.mirrorManifestUrl || "")}" placeholder="留空默认官方 GitHub Releases，或填 https://.../release-manifest.json" />
+                        <button type="button" id="diy-upd-save-prefs" class="gb-btn">保存更新设置</button>
+                      </div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--fg-3);">
+                      <span>兜底升级：</span>
+                      <button type="button" id="diy-upd-copy-agy" class="gb-mini-btn">✨ 复制给 Antigravity 的升级指令</button>
+                      <button type="button" id="diy-upd-copy-mac" class="gb-mini-btn">📋 Mac 命令</button>
+                      <button type="button" id="diy-upd-copy-win" class="gb-mini-btn">📋 Windows 命令</button>
+                      <a href="${escapeHtml(manualGuide.releaseUrl)}" target="_blank" rel="noopener noreferrer" class="gb-mini-btn" style="text-decoration:none;">🔗 GitHub Releases</a>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+                  <div class="gb-row-inline" style="font-weight:700;font-size:14px;">${icon("bookOpen", 15)}<span>近期版本功能汇报档案</span></div>
+                  <div style="display:flex;flex-direction:column;gap:10px;">
+                    ${historyNotes
+                      .map(
+                        (item) => `<div style="padding:12px 14px;border-radius:11px;background:var(--bg-1);border:1px solid ${item.version === curVer ? "color-mix(in srgb,var(--accent) 48%,var(--bd))" : "var(--bd)"};display:flex;flex-direction:column;gap:6px;">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                              <strong style="font-size:13.5px;">v${escapeHtml(item.version)} · ${escapeHtml(item.title)}</strong>
+                              ${item.version === curVer ? `<span class="gb-badge-sm" style="color:var(--accent);">当前版本</span>` : ""}
+                            </div>
+                            <span style="font-size:11px;color:var(--fg-3);">${escapeHtml(item.date || "")}</span>
+                          </div>
+                          ${item.summary ? `<div style="font-size:12px;color:var(--fg-2);line-height:1.5;">${escapeHtml(item.summary)}</div>` : ""}
+                          <div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">
+                            ${(item.highlights || []).map((h) => `<div style="font-size:12px;color:var(--fg-1);line-height:1.45;">${escapeHtml(h)}</div>`).join("")}
+                          </div>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              </div>`;
+            })()
+          : ""
+      }
     </div>
   `;
 }
@@ -1904,4 +2019,89 @@ export function bindDiyView(ctx) {
     } catch {}
     showToast("📦 已复制《工作室模板配置包 JSON》到剪贴板！");
   });
+
+  // 版本与更新设置交互
+  host.querySelector("#diy-upd-whatsnew")?.addEventListener("click", () => {
+    state.modal = { kind: "update", mode: "whats_new" };
+    renderModalHost?.();
+  });
+  host.querySelector("#diy-upd-open-modal")?.addEventListener("click", () => {
+    state.updateInstallError = "";
+    state.modal = { kind: "update", mode: "update" };
+    renderModalHost?.();
+  });
+  host.querySelector("#diy-upd-check")?.addEventListener("click", async () => {
+    if (state.updateChecking) return;
+    state.updateChecking = true;
+    state.updateInstallError = "";
+    renderMain();
+    try {
+      const res = await callTool(app, "app_studio_config", { action: "check_update", force: true }, { silent: true });
+      if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+      if (!res.ok) {
+        state.updateInstallError = res.error || res.data?.error || "检查更新失败";
+        showToast(`⚠️ ${state.updateInstallError}`);
+      } else if (state.updateInfo?.hasUpdate) {
+        showToast(`🚀 发现新版本 v${state.updateInfo.latest.version}！`);
+      } else {
+        showToast(`✓ 当前已是最新版本 v${state.updateInfo?.currentVersion || APP_VERSION}`);
+      }
+    } finally {
+      state.updateChecking = false;
+      renderAll?.();
+    }
+  });
+  host.querySelector("#diy-upd-apply")?.addEventListener("click", async () => {
+    if (state.updateInstalling) return;
+    state.updateInstalling = true;
+    state.updateInstallError = "";
+    renderMain();
+    try {
+      const res = await callTool(app, "app_studio_config", { action: "apply_update" }, { silent: true });
+      if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+      if (!res.ok || res.data?.ok === false) {
+        state.updateInstallError = res.data?.error || res.error || "自动更新失败";
+        showToast(`⚠️ ${state.updateInstallError}`);
+      } else {
+        showToast(`✅ v${res.data?.installedVersion || ""} 已安全安装！请在插件页开关重载一次生效`);
+      }
+    } finally {
+      state.updateInstalling = false;
+      renderAll?.();
+    }
+  });
+  host.querySelector("#diy-upd-save-prefs")?.addEventListener("click", async () => {
+    const autoCheck = Boolean(host.querySelector("#diy-upd-auto")?.checked);
+    const mirrorManifestUrl = host.querySelector("#diy-upd-mirror")?.value.trim() || "";
+    const res = await callTool(
+      app,
+      "app_studio_config",
+      { action: "update_prefs", autoCheck, mirrorManifestUrl },
+      { actionLabel: "保存更新设置", showToast }
+    );
+    if (!res.ok) return;
+    if (res.data?.updateInfo) state.updateInfo = res.data.updateInfo;
+    renderAll?.();
+    showToast("✅ 更新检测与镜像设置已保存");
+  });
+  const diyManualGuide =
+    state.updateInfo?.manualGuide ||
+    buildManualUpgradeGuide({ version: state.updateInfo?.latest?.version || state.updateInfo?.currentVersion || APP_VERSION });
+  const copyGuide = async (text, label) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      showToast(`📋 已复制「${label}」！`);
+    } catch {
+      showToast("⚠️ 剪贴板写入失败");
+    }
+  };
+  host.querySelector("#diy-upd-copy-agy")?.addEventListener("click", () =>
+    void copyGuide(diyManualGuide.agyPrompt, "给 Antigravity 的升级指令")
+  );
+  host.querySelector("#diy-upd-copy-mac")?.addEventListener("click", () =>
+    void copyGuide(diyManualGuide.macCommand, "Mac 终端升级命令")
+  );
+  host.querySelector("#diy-upd-copy-win")?.addEventListener("click", () =>
+    void copyGuide(diyManualGuide.winCommand, "Windows 升级命令")
+  );
 }

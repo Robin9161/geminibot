@@ -1872,6 +1872,114 @@ html, body {
   }
 }
 
+/* ---------- v6.6 Auto-Update & What's New ---------- */
+.gb-sb-ver-btn {
+  margin-top: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--bd);
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  transition: all 140ms var(--ease-spring);
+}
+.gb-sb-ver-btn:hover {
+  background: var(--hover);
+  color: var(--fg-1);
+  border-color: var(--bd-strong);
+}
+.gb-sb-ver-btn.has-update {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--bd));
+  background: var(--accent-soft);
+  color: var(--fg-0);
+}
+.gb-sb-ver-btn.is-reload {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.12);
+  color: #10B981;
+}
+.gb-sb-ver-pill {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.gb-sb-ver-pill.new {
+  background: var(--accent);
+  color: #fff;
+}
+.gb-sb-ver-pill.reload {
+  background: #10B981;
+  color: #fff;
+}
+.gb-upd-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-1);
+}
+.gb-upd-hero {
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--bd);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gb-upd-hero.accent {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--bd));
+}
+.gb-upd-hero.success {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.gb-upd-hero.neutral {
+  background: var(--bg-1);
+}
+.gb-upd-highlights {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.gb-upd-hl-item {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg-0);
+}
+.gb-upd-details,
+.gb-upd-fallback {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+}
+.gb-upd-details > summary,
+.gb-upd-fallback > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--fg-1);
+  user-select: none;
+}
+
 /* ---------- v6.5 Full-Spectrum Personal Data Portrait (Self-Atlas) ---------- */
 .gb-atlas-header {
   display: flex;

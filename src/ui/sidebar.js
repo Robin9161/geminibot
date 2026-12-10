@@ -1,5 +1,6 @@
 import { renderAvatarHtml } from "../avatars-data.js";
 import { icon, brandMark } from "../icons.js";
+import { APP_VERSION } from "../lib/version.mjs";
 import { callTool } from "./api.js";
 import { applyStudioTheme, botById, SHORTCUT_CMD, SHORTCUT_PRIVACY, showToast } from "./common.js";
 import { escapeHtml } from "./markdown.js";
@@ -142,6 +143,35 @@ export function renderSidebarHtml(state) {
               <button type="button" id="btn-sb-theme" class="gb-icon-btn" style="width:34px;height:34px;border:1px solid var(--bd);background:var(--bg-2);" title="切换暖纸白 / 深石墨" aria-label="切换主题皮肤">${icon(state.studio?.theme === "paper" ? "moon" : "sun", 15)}</button>
             </div>`
       }
+      ${(() => {
+        const upd = state.updateInfo || null;
+        const curVer = upd?.currentVersion || APP_VERSION;
+        const pendingVer = upd?.pendingReloadVersion || "";
+        const hasNew = Boolean(upd?.hasUpdate && !upd?.dismissed && upd?.latest?.version);
+        const showAlert = Boolean(pendingVer || hasNew);
+        if (col) {
+          return `<button type="button" id="btn-sb-update" class="gb-icon-btn gb-sb-ver-icon ${showAlert ? "has-update" : ""}" style="margin-top:6px;position:relative;" title="${pendingVer ? `已安装 v${escapeHtml(pendingVer)}，请重载插件生效` : hasNew ? `发现新版本 v${escapeHtml(upd.latest.version)}，点击查看更新汇报` : `GeminiBot v${escapeHtml(curVer)} · 检查更新`}" aria-label="版本与更新">
+            ${icon(pendingVer ? "refresh" : "download", 14)}
+            ${showAlert ? `<span class="gb-upd-dot"></span>` : ""}
+          </button>`;
+        }
+        if (pendingVer) {
+          return `<button type="button" id="btn-sb-update" class="gb-sb-ver-btn is-reload" title="新版本已安装完成，点击查看重载提示">
+            <span>🔄 已装 v${escapeHtml(pendingVer)}</span>
+            <span class="gb-sb-ver-pill reload">待重载</span>
+          </button>`;
+        }
+        if (hasNew) {
+          return `<button type="button" id="btn-sb-update" class="gb-sb-ver-btn has-update" title="发现新版本 v${escapeHtml(upd.latest.version)}，点击查看更新汇报并一键升级">
+            <span>v${escapeHtml(curVer)} → <strong>v${escapeHtml(upd.latest.version)}</strong></span>
+            <span class="gb-sb-ver-pill new">有新版</span>
+          </button>`;
+        }
+        return `<button type="button" id="btn-sb-update" class="gb-sb-ver-btn" title="查看当前版本功能汇报与检查更新">
+          <span>v${escapeHtml(curVer)}</span>
+          <span style="opacity:0.75;">版本与更新</span>
+        </button>`;
+      })()}
     </div>
   `;
 }
@@ -184,6 +214,12 @@ export function renderSidebarDOM(ctx) {
     closeMobileIfOpen();
     state.diyTab = "nas";
     setView("diy");
+  });
+  host.querySelector("#btn-sb-update")?.addEventListener("click", () => {
+    closeMobileIfOpen();
+    state.updateInstallError = "";
+    state.modal = { kind: "update", mode: "update" };
+    renderModalHost();
   });
   host.querySelector("#btn-sb-col")?.addEventListener("click", () => {
     state.sidebarCollapsed = !state.sidebarCollapsed;

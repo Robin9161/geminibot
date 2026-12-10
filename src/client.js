@@ -5,6 +5,7 @@ import { bindModalDOM, renderModal } from "./modals.js";
 import {
   callTool,
   createPollController,
+  initPostBootUpdates,
   mergeMessagesById,
   refreshBootstrap as apiRefreshBootstrap,
   refreshDrawerIndex as apiRefreshDrawerIndex,
@@ -396,6 +397,7 @@ async function boot(initialThreadId) {
     renderAll();
   }
   warmTopThreadsInIdle({ app, state });
+  initPostBootUpdates({ app, state, renderModalHost, renderSidebar, renderMain });
 }
 
 bindGlobalShortcuts({

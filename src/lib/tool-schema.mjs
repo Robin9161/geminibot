@@ -388,6 +388,10 @@ export const TOOL_SCHEMAS = {
         "export_pack",
         "import_pack",
         "get_usage",
+        "check_update",
+        "apply_update",
+        "update_prefs",
+        "ack_whats_new",
       ]),
       data: openObject.optional(),
       packId: z.string().nullish(),
@@ -398,6 +402,10 @@ export const TOOL_SCHEMAS = {
       maxFiles: z.number().int().min(1).max(1000).nullish(),
       force: z.boolean().nullish(),
       days: z.number().int().min(1).max(30).nullish(),
+      version: z.string().nullish(),
+      dismissVersion: z.string().nullish(),
+      mirrorManifestUrl: z.string().nullish(),
+      autoCheck: z.boolean().nullish(),
     })
     .passthrough()
     .superRefine((val, ctx) => {

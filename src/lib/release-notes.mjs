@@ -1,0 +1,163 @@
+export const RELEASE_REPO_SLUG = "Robin9161/geminibot";
+export const RELEASE_REPO_URL = `https://github.com/${RELEASE_REPO_SLUG}`;
+export const RELEASE_API_LATEST_URL = `https://api.github.com/repos/${RELEASE_REPO_SLUG}/releases/latest`;
+export const RELEASE_PAGE_URL = `${RELEASE_REPO_URL}/releases`;
+
+/**
+ * 解析语义化版本号（支持可选 v 前缀与预发布后缀）。
+ */
+export function parseSemver(raw) {
+  const s = String(raw || "").trim().replace(/^v/i, "");
+  const m = s.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!m) return null;
+  return {
+    raw: s,
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split(".") : [],
+  };
+}
+
+/**
+ * 对比两个 SemVer 版本：a > b 返回 1，a < b 返回 -1，相等或无法比较返回 0。
+ */
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (!aPre.length && !bPre.length) return 0;
+  if (!aPre.length && bPre.length) return 1;
+  if (aPre.length && !bPre.length) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const x = aPre[i];
+    const y = bPre[i];
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) > Number(y) ? 1 : -1;
+    if (xNum && !yNum) return -1;
+    if (!xNum && yNum) return 1;
+    return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+export function isNewerVersion(remoteVersion, currentVersion) {
+  return compareSemver(remoteVersion, currentVersion) > 0;
+}
+
+/**
+ * 面向普通用户的内置版本功能汇报（按新到旧排列）。
+ * 同时用于：
+ * 1) 升级重载后首次打开的「新功能播报（What's New）」离线弹窗；
+ * 2) scripts/package-release.mjs 生成 GitHub Release 正文与 release-manifest.json。
+ */
+export const RELEASE_NOTES_CATALOG = Object.freeze([
+  {
+    version: "6.6.0",
+    date: "2026-12-10",
+    title: "自动更新提醒、功能汇报与一键热更新上线",
+    summary:
+      "不用再记着手动敲命令行升级啦！现在插件会自动发现新版，用大白话告诉你多了哪些实用功能，点一下按钮就能完成安全升级。",
+    highlights: [
+      "🔔 自动检测新版：左下角版本号旁亮起轻提示徽章，绝不强行弹窗打断聊天",
+      "📋 清晰的功能汇报：更新前能看本版亮点，升完首次打开还会弹出一次「新功能播报」",
+      "⚡ 一键下载热更新：免装 Git、免编译，强制校验 SHA-256 哈希并自动保留配置与数据，异常自动回滚",
+      "🛡️ 网络受限自动兜底：支持配置备用镜像源，连不上 GitHub 时可一键复制升级指令或让 Antigravity 代升",
+    ],
+    details: `## 本次更新亮点
+
+- **左下角新版提醒**：后台静默检查更新（默认每 6 小时一次，断网/弱网零阻塞），发现新版时在左下角亮起克制的提示标签，点击即可查看详细更新汇报。
+- **一键安全热更新**：点击「立即更新」后直接下载官方预构建安装包，自动核对整包及每个文件的 SHA-256 指纹，严格只替换插件核心文件，绝不覆盖你的 \`mcp_config.json\` 和个人记录，最后开关重载插件即可生效。
+- **升级后首开「新功能播报」**：每次升级完重新打开工作台，都会自动用通俗易懂的卡片播报这一版的新玩法（离线也能看），不再错过好功能。
+- **DIY → 版本与更新管理页**：新增专属更新设置面板，支持手动检查、切换自动检查、配置公司内网/备用镜像源，以及随时翻看历史更新日志。`,
+  },
+  {
+    version: "6.5.1",
+    date: "2026-12-10",
+    title: "阅历直通多端 AI 协作轨迹 + 跨集群安全合并加固",
+    summary:
+      "在 Mac 和 Windows 双端同步后，阅历月历格子和复盘列表现在可以直接看到两台电脑每天的 AI 协作足迹。",
+    highlights: [
+      "📅 「阅历 → 按天翻看」月历直接点亮每日双端 AI 协作场次，哪怕没写日记也不再空白",
+      "🗂️ 「AI 协作复盘」左侧自动汇总所有已同步待复盘日期，一键直达生成复盘",
+      "🔄 启动和同步日志时自动补扫近 7 天本机记录，不漏同步过去几天的对话",
+      "🔒 加固跨集群合并保护，防止切换同步目录时远端旧画像覆盖本地较新画像",
+    ],
+    details: `## 本次更新亮点
+
+- **月历直接看双端 AI 轨迹**：选中任一天，右侧直接展示「当日多端 AI 协作轨迹」卡（会话数、工具调用数、各设备分布）并可一键跳转生成当日复盘。
+- **待复盘日期一目了然**：左侧历史列表自动合并「已复盘」与「待复盘」日期，再也不用手动猜日期切换选择器。
+- **跨集群合并无损保护**：切换 NAS 集群时强制清空旧基线缓存走三方无损合并，确保最新人物画像和对话记录零丢失。`,
+  },
+  {
+    version: "6.5.0",
+    date: "2026-12-09",
+    title: "全景数据个人画像（Self-Atlas）升级",
+    summary:
+      "个人画像全面可视化，结合你的日记、决策与多端 AI 协作习惯，用雷达图、倾向滑块与活跃节律直观看懂自己。",
+    highlights: [
+      "🧭 新增六维协作雷达图、四组行为倾向滑块与 24 小时脑力节律图",
+      "📝 自动剥离系统标签干扰，精准提炼你的高频思考词与表达 DNA",
+      "🛡️ 安装脚本升级保护：重复安装/更新插件时自动保留原有 mcp_config.json",
+    ],
+    details: `## 本次更新亮点
+
+- **直观数据图表**：将原本分散的文字画像升级为可交互的全景个人数据视图，涵盖协作雷达、行为倾向、时段节律与高频关注主题。
+- **安装更省心**：覆盖更新插件时自动保留你的自定义工作区配置与 Node 路径。`,
+  },
+]);
+
+export function getReleaseNotesForVersion(version) {
+  const target = String(version || "").trim().replace(/^v/i, "");
+  return RELEASE_NOTES_CATALOG.find((item) => item.version === target) || null;
+}
+
+export function getRecentReleaseNotes(limit = 5) {
+  return RELEASE_NOTES_CATALOG.slice(0, Math.max(1, Number(limit) || 5));
+}
+
+/**
+ * 从普通 Markdown 发布说明中抽取最多 5 条简洁亮点（用于兜底解析手动创建的 GitHub Release）。
+ */
+export function extractHighlightsFromMarkdown(markdown, maxItems = 5) {
+  const lines = String(markdown || "").split(/\r?\n/);
+  const out = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    const m = line.match(/^(?:[-*+]|\d+[.)])\s+(.+)$/);
+    if (!m) continue;
+    const cleaned = m[1]
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .trim();
+    if (cleaned.length >= 4 && !out.includes(cleaned)) {
+      out.push(cleaned.slice(0, 120));
+      if (out.length >= maxItems) break;
+    }
+  }
+  return out;
+}
+
+/**
+ * 生成面向普通用户与开发者的降级手动升级指南（网络受限或无预构建包时兜底）。
+ */
+export function buildManualUpgradeGuide({ version = "", releaseUrl = RELEASE_PAGE_URL } = {}) {
+  const verLabel = version ? `v${String(version).replace(/^v/i, "")}` : "最新版";
+  return {
+    releaseUrl: releaseUrl || RELEASE_PAGE_URL,
+    agyPrompt: `请帮我把本地 GeminiBot 插件安全升级到 GitHub（${RELEASE_REPO_SLUG}）的 ${verLabel}：保留我现有的 mcp_config.json 和工作区数据不要覆盖，安装完成后告诉我重载插件。`,
+    macCommand: `git clone --depth 1 ${RELEASE_REPO_URL}.git /tmp/geminibot-up && cd /tmp/geminibot-up && npm ci && npm run install:plugin`,
+    winCommand: `git clone --depth 1 ${RELEASE_REPO_URL}.git "$env:TEMP\\geminibot-up"; cd "$env:TEMP\\geminibot-up"; npm ci; npm run install:plugin`,
+  };
+}

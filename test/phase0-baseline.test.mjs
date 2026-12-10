@@ -42,7 +42,7 @@ describe("Phase 0 · 工程基线", () => {
   it("版本号在 package.json、plugin.json 与 src/lib/version.mjs 保持完全一致", async () => {
     const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "package.json"), "utf-8"));
     const plugin = JSON.parse(await fs.readFile(path.join(ROOT_DIR, "plugin.json"), "utf-8"));
-    assert.equal(APP_VERSION, "6.5.1");
+    assert.equal(APP_VERSION, "6.6.0");
     assert.equal(pkg.version, APP_VERSION);
     assert.equal(plugin.version, APP_VERSION);
     assert.equal(pkg.engines?.node, ">=22.5.0");

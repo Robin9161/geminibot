@@ -168,6 +168,13 @@ import { createStoreManager } from "./lib/store-manager.mjs";
 import { getLocalDate, getLocalDayOfWeek, getLocalNow, isValidTimezone, setConfiguredTimezone } from "./lib/time.mjs";
 import { validateToolArgs } from "./lib/tool-schema.mjs";
 import { APP_URI, TOOLS_MANIFEST } from "./lib/tools-manifest.mjs";
+import {
+  ackWhatsNew,
+  applyPluginUpdate,
+  checkForUpdate,
+  getCachedUpdateSummary,
+  updatePreferences,
+} from "./lib/update-manager.mjs";
 import { APP_VERSION } from "./lib/version.mjs";
 import {
   acquireWriterLease,
@@ -879,6 +886,11 @@ let lastAiWorkPruneDate = "";
 let aiWorkNightlyBusy = false;
 
 setTimeout(() => {
+  if (process.env.GEMINIBOT_DISABLE_UPDATE_CHECK === "1") return;
+  void checkForUpdate({ force: false }).catch(() => {});
+}, 5_000).unref();
+
+setTimeout(() => {
   if (storeMgr.isRecoveryMode()) return;
   if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") return;
   if (store.studio?.aiWorkReview?.enabled === false) return;
@@ -1170,7 +1182,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const feishuStatus = getFeishuStatus(store.studio?.feishu);
     const nasInfo = getNasEnvironmentInfo();
     const health = await buildHealthReport({ forceRefreshUsage: false, feishuStatus, nasInfo });
-    const clusterDailyUsage = await loadClusterDailyUsage({ days: 14 }).catch(() => null);
+    const [clusterDailyUsage, updateInfo] = await Promise.all([
+      loadClusterDailyUsage({ days: 14 }).catch(() => null),
+      getCachedUpdateSummary().catch(() => null),
+    ]);
     return ok({
       bots: store.bots,
       groups: store.groups,
@@ -1195,6 +1210,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       nasInfo,
       clusterSummary: clusterRuntime.getStatus(),
       health,
+      updateInfo,
       recoveryMode: Boolean(health?.recoveryMode),
       recoveryInfo: health?.recoveryInfo || null,
     });
@@ -2172,7 +2188,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   if (name === "app_studio_config") {
     const { action, data = {}, packId, packJson } = args;
-    if (action !== "export_pack" && action !== "get_usage") assertWritableMode();
+    const readOrLocalActions = new Set([
+      "export_pack",
+      "get_usage",
+      "check_update",
+      "apply_update",
+      "update_prefs",
+      "ack_whats_new",
+    ]);
+    if (!readOrLocalActions.has(action)) assertWritableMode();
     store.studio ||= {};
     if (action === "update_studio") {
       const validated = validateAndSanitizeStudioUpdate(data, store.studio, store);
@@ -2326,6 +2350,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         customModels: Array.isArray(store.studio?.customModels) ? store.studio.customModels : [],
         models: getEffectiveModelCatalog(store),
       });
+    }
+    if (action === "check_update") {
+      const res = await checkForUpdate({ force: Boolean(args.force) });
+      return ok({ ...res, updateInfo: res.summary });
+    }
+    if (action === "apply_update") {
+      const res = await applyPluginUpdate({});
+      return ok({ ...res, updateInfo: res.summary });
+    }
+    if (action === "update_prefs") {
+      const res = await updatePreferences({
+        dismissVersion: args.dismissVersion !== undefined ? args.dismissVersion : undefined,
+        mirrorManifestUrl: args.mirrorManifestUrl !== undefined ? args.mirrorManifestUrl : undefined,
+        autoCheck: args.autoCheck !== undefined ? args.autoCheck : undefined,
+      });
+      return ok({ ...res, updateInfo: res.summary });
+    }
+    if (action === "ack_whats_new") {
+      const res = await ackWhatsNew({ version: args.version || APP_VERSION });
+      return ok({ ...res, updateInfo: res.summary });
     }
   }
 

@@ -1,4 +1,5 @@
 import { extractErrorMessage, showToast as defaultShowToast } from "./common.js";
+import { shouldShowOnboarding } from "./onboarding.js";
 import { setCachedThreadSnapshot } from "./state.js";
 
 export const POLL_ACTIVE_MS = 600;
@@ -34,6 +35,34 @@ export function warmTopThreadsInIdle({ app, state, delayMs = 120 } = {}) {
     }
   };
   setTimeout(() => void runPrefetch(), delayMs);
+}
+
+/**
+ * 启动完成后处理首开「新功能播报（What's New）」及空闲后台轻量检查更新。
+ */
+export function initPostBootUpdates({ app, state, renderModalHost, renderSidebar, renderMain } = {}) {
+  if (!app || !state) return;
+  if (
+    !state.whatsNewAutoChecked &&
+    !state.recoveryMode &&
+    !state.modal &&
+    !shouldShowOnboarding(state) &&
+    state.updateInfo?.shouldShowWhatsNew
+  ) {
+    state.whatsNewAutoChecked = true;
+    state.modal = { kind: "update", mode: "whats_new" };
+    renderModalHost?.();
+  }
+  if (state.updateInfo?.autoCheck !== false) {
+    setTimeout(async () => {
+      const res = await callTool(app, "app_studio_config", { action: "check_update", force: false }, { silent: true });
+      if (res.ok && res.data?.updateInfo) {
+        state.updateInfo = res.data.updateInfo;
+        renderSidebar?.();
+        if (state.view === "diy" && state.diyTab === "updates") renderMain?.();
+      }
+    }, 3_000);
+  }
 }
 
 /**
@@ -112,6 +141,7 @@ export async function refreshBootstrap({ app, state, applyTheme = null, showToas
   if (d.nasInfo) state.nasEnv = d.nasInfo;
   if (d.clusterSummary !== undefined) state.clusterSummary = d.clusterSummary;
   if (d.health) state.health = d.health;
+  if (d.updateInfo !== undefined) state.updateInfo = d.updateInfo;
   state.recoveryMode = Boolean(d.recoveryMode || d.health?.recoveryMode);
   state.recoveryInfo = d.recoveryInfo || d.health?.recoveryInfo || null;
   state.bootError = "";

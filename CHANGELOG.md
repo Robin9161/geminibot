@@ -4,6 +4,38 @@
 
 ---
 
+## [6.6.0] - 2026-12-10
+
+### 自动更新提醒、通俗功能汇报与一键安全热更新（Auto-Update & What's New）
+- **零外部依赖更新引擎（`src/lib/update-manager.mjs` & `src/lib/release-notes.mjs`）**：
+  - 后台静默检查 GitHub Releases 最新版本（6 小时本地缓存 + ETag 304 节流 + 弱网短超时零阻塞），支持配置自定义 HTTPS 备用镜像清单 URL 适配公司内网或弱网环境。
+  - 强制安全校验：仅信任官方 GitHub 域名或用户显式配置的 HTTPS 镜像源、整包与 5 个白名单核心文件（`bin/app.html`、`bin/server.mjs`、`bin/feishu-daemon.mjs`、`plugin.json`、`assets/logo.svg`）双重 `SHA-256` 校验、阻止降级覆盖与低版本 Node 安装、绝不触碰用户 `mcp_config.json` 与工作区数据，写盘异常自动回滚原文件。
+- **更新前功能汇报 + 升级后首开「新功能播报（What's New）」**：
+  - 侧边栏左下角常驻版本条，发现新版时亮起克制的「有新版」轻提示；安装完等待重载时展示「待重载」提示。
+  - 点击弹出「版本更新与功能汇报」弹窗：展示大白话更新亮点、完整日志、一键下载热更新按钮，以及网络受限时的兜底方案（一键复制给 Antigravity 的升级指令 / Mac 与 Windows 命令）。
+  - 升级重载后首次打开工作台自动弹出一次离线「新功能播报」卡片（不与新手引导冲突），并在 `DIY → 版本与更新` 提供统一管理页与历史版本档案。
+- **全自动发布打包流水线（`scripts/package-release.mjs` & `.github/workflows/release.yml`）**：
+  - 推送 `v*` 标签即可自动跑完校验、测试、构建，产出免编译 `.bundle.json.gz` 压缩包、`release-manifest.json` 与 `SHA256SUMS.txt` 并发布 GitHub Release。
+
+---
+
+## [6.5.1] - 2026-12-10
+
+### 阅历直通多端 AI 协作轨迹 + 跨集群安全合并加固
+- **「阅历 → 按天翻看」接入双端 AI 协作轨迹**：月历格子点亮每日 Mac/Win 双端 AI 协作场次，右侧展示当日多端轨迹卡并支持一键跳转 AI 协作复盘。
+- **「阅历 → AI 协作复盘」合并待复盘日期**：左侧自动列出全部已同步多端快照日期（区分「已复盘」与「待复盘」），启动及同步日志时自动单遍补扫近 7 天快照。
+- **跨集群无损合并防覆盖加固**：`forceJoinCluster` 切换集群时自动重置旧集群 `manifest.files` 与 `baseJsonCache`，防止远端旧画像覆盖本地较新画像；同步修复 `store-manager.mjs` 外部 `clusterId` 更新拾取。
+
+---
+
+## [6.5.0] - 2026-12-09
+
+### 全景数据个人画像（Self-Atlas）升级与安装升级保护
+- 全景可视化个人画像：六维协作雷达图、四组行为倾向滑块、24 小时脑力节律图、高频思考词与表达 DNA，并自动过滤系统 XML 通知标签干扰。
+- `scripts/install.mjs` 升级安装时自动保留现有 `mcp_config.json`。
+
+---
+
 ## [6.3.1] - 2026-12-09
 
 ### 千倍级性能提速与大厂级零等待交互精修（Performance & Interaction Polish）
