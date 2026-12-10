@@ -6,10 +6,12 @@ import path from "node:path";
 import { listDecisionRecords } from "./decision-store.mjs";
 import { parseDigestFrontmatter } from "./digest-store.mjs";
 import { extractFirstJsonObject } from "./lib/ai-playability.mjs";
+import { collectLocalDeviceAiWorkRange } from "./lib/ai-work-collectors.mjs";
 import { listAuthorizedKbDocs, searchAll, syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
-import { recordModelUsage, resolveBackgroundModel, syncBudgetPauseState } from "./lib/quota.mjs";
+import { detectModelPool, recordModelUsage, resolveBackgroundModel, syncBudgetPauseState } from "./lib/quota.mjs";
 import { atomicWriteJson, readJsonStrict, withFileLock } from "./lib/storage.mjs";
+import { addCalendarDays, getConfiguredTimezone, getLocalDayOfWeek, isValidTimezone } from "./lib/time.mjs";
 import { readThread } from "./thread-store.mjs";
 import {
   ensureSystemWorkDir,
@@ -2073,7 +2075,7 @@ function deriveArchetype(axesMap, confirmedCount, sampleCount) {
     return {
       badge: "🌱 待调音基线",
       title: "均衡开放型协作者",
-      subtitle: "左右拖动下方任意滑块，1 秒定下所有 AI 搭子跟你的说话与配合脾气",
+      subtitle: "开启「校准调教 AI」拖动滑块，1 秒定下所有 AI 搭子跟你的说话与配合脾气",
     };
   }
   if (r <= -20 && s <= -15) {
@@ -2099,7 +2101,7 @@ function deriveArchetype(axesMap, confirmedCount, sampleCount) {
   }
   if (w > 20) {
     return {
-      badge: "♟️ 稳健架构派",
+      badge: "📐 稳健架构派",
       title: "谋定后动的系统规划者",
       subtitle: "重视全局边界与确定性，习惯把风险与步骤推演扎实再稳步推进",
     };
@@ -2111,12 +2113,484 @@ function deriveArchetype(axesMap, confirmedCount, sampleCount) {
   };
 }
 
+const HOST_TELEMETRY_MEM_TTL_MS = 180_000;
+const HOST_TELEMETRY_DISK_FRESH_MS = 600_000;
+const HOST_TELEMETRY_DISK_MAX_AGE_MS = 24 * 3_600_000;
+const atlasTelemetryMemCache = new Map();
+const atlasTelemetryInFlight = new Map();
+
+function getAtlasTelemetryCachePath(workspaceDir = getWorkspaceDir()) {
+  return path.join(workspaceDir, "state", "atlas-telemetry-cache.json");
+}
+
+function detectExtendedModelPool(modelId) {
+  const s = String(modelId || "").toLowerCase();
+  if (!s || s === "<synthetic>") return null;
+  if (s.includes("deepseek")) return "deepseek";
+  return detectModelPool(s);
+}
+
+function resolveAtlasTimezone(store, sampleTimestamps = []) {
+  const explicit = String(store?.studio?.timezone || "").trim();
+  if (explicit && isValidTimezone(explicit)) return explicit;
+  const baseTz = getConfiguredTimezone();
+  if (baseTz === "Asia/Shanghai" || baseTz === "Asia/Chongqing" || baseTz === "Asia/Hong_Kong") {
+    return baseTz;
+  }
+  if (sampleTimestamps.length >= 12) {
+    let baseSleep = 0;
+    let baseAfternoon = 0;
+    let shSleep = 0;
+    let shAfternoon = 0;
+    for (const ts of sampleTimestamps) {
+      const hb = Number(getLocalNow(ts, baseTz).hour);
+      const hs = Number(getLocalNow(ts, "Asia/Shanghai").hour);
+      if (hb >= 2 && hb <= 7) baseSleep += 1;
+      if (hb >= 14 && hb <= 19) baseAfternoon += 1;
+      if (hs >= 2 && hs <= 7) shSleep += 1;
+      if (hs >= 13 && hs <= 18) shAfternoon += 1;
+    }
+    const n = sampleTimestamps.length;
+    if (
+      (baseSleep / n >= 0.22 && baseAfternoon / n <= 0.12 && shSleep / n <= 0.08 && shAfternoon / n >= 0.16) ||
+      (baseSleep >= shSleep * 3 && baseSleep / n >= 0.2 && shSleep / n <= 0.06)
+    ) {
+      return "Asia/Shanghai";
+    }
+  }
+  return baseTz;
+}
+
+function isSyntheticSystemPrompt(rawTxt) {
+  const s = String(rawTxt || "").trim();
+  if (!s) return true;
+  if (/^<(?:task-notification|command-message|command-name|local-command-stdout|system-reminder|teammate-message)\b/i.test(s)) {
+    return true;
+  }
+  if (/^Base directory for this skill:/i.test(s)) return true;
+  if (/^\[Request interrupted by user/i.test(s)) return true;
+  if (/<task-id>[\s\S]*<\/task-id>/i.test(s)) return true;
+  return false;
+}
+
+function formatTimezoneLabel(tz) {
+  if (tz === "Asia/Shanghai" || tz === "Asia/Chongqing") return "北京时间";
+  if (tz === "Asia/Hong_Kong") return "香港时间";
+  if (tz === "Asia/Taipei") return "台北时间";
+  if (tz === "Asia/Tokyo") return "东京时间";
+  return tz || "本地时间";
+}
+
+function getHourPeriodLabel(hour) {
+  if (hour >= 5 && hour <= 8) return "清晨";
+  if (hour >= 9 && hour <= 11) return "上午";
+  if (hour === 12) return "午间";
+  if (hour >= 13 && hour <= 17) return "午后";
+  if (hour >= 18 && hour <= 20) return "傍晚";
+  if (hour >= 21 && hour <= 23) return "深夜";
+  return "凌晨";
+}
+
+async function computeHostTelemetry30d({ store = null, workspaceDir = getWorkspaceDir(), timezone = getConfiguredTimezone(), nowMs = Date.now() } = {}) {
+  const today = getLocalDate(nowMs, timezone);
+  const dates = Array.from({ length: 30 }, (_, i) => addCalendarDays(today, -29 + i));
+  const rangeMap = await collectLocalDeviceAiWorkRange({
+    dates,
+    timezone,
+    store,
+    workspaceDir,
+    includeGeminiBot: false,
+  });
+
+  const uniqueSessSet = new Set();
+  const toolUniqueSess = new Map();
+  const byTool = {};
+  const byModelPool = { claude: 0, gemini: 0, deepseek: 0, gpt: 0, other: 0 };
+  const hours24 = new Array(24).fill(0);
+  const weekdayBuckets = new Array(7).fill(0);
+  const byDate = {};
+  const promptTexts = [];
+  const seenPromptFp = new Set();
+
+  let totalUserTurns = 0;
+  let totalToolCalls = 0;
+  let totalSubagents = 0;
+  let totalErrors = 0;
+  let totalPromptChars = 0;
+  let shortPrompts = 0;
+  let midPrompts = 0;
+  let longPrompts = 0;
+  let questionPrompts = 0;
+  let maxPromptChars = 0;
+
+  for (const [d, day] of rangeMap.entries()) {
+    const sessions = Array.isArray(day?.sessions) ? day.sessions : [];
+    if (!sessions.length) continue;
+    const dow = getLocalDayOfWeek(Date.parse(`${d}T12:00:00Z`), "UTC");
+    const wdIdx = dow === 0 ? 6 : dow - 1; // 0=周一..6=周日
+    let dayTurns = 0;
+    let dayToolCalls = 0;
+
+    for (const s of sessions) {
+      if (!s) continue;
+      const toolName = String(s.tool || "Other");
+      const sessKey = `${toolName}:${s.sessionId || s.shortId || d}`;
+      uniqueSessSet.add(sessKey);
+
+      let tSet = toolUniqueSess.get(toolName);
+      if (!tSet) {
+        tSet = new Set();
+        toolUniqueSess.set(toolName, tSet);
+      }
+      tSet.add(sessKey);
+
+      byTool[toolName] ||= { sessions: 0, userTurns: 0, toolCalls: 0 };
+      byTool[toolName].userTurns += Number(s.userTurns || 0);
+      byTool[toolName].toolCalls += Number(s.toolCalls || 0);
+
+      totalUserTurns += Number(s.userTurns || 0);
+      totalToolCalls += Number(s.toolCalls || 0);
+      totalSubagents += Number(s.subagents || 0);
+      totalErrors += Number(s.errors || 0);
+      dayTurns += Number(s.userTurns || 0);
+      dayToolCalls += Number(s.toolCalls || 0);
+
+      for (const [mId, cnt] of Object.entries(s.models || {})) {
+        const n = Number(cnt || 0);
+        if (n <= 0) continue;
+        const pool = detectExtendedModelPool(mId);
+        if (pool && Object.hasOwn(byModelPool, pool)) {
+          byModelPool[pool] += n;
+        }
+      }
+
+      const prompts = Array.isArray(s.prompts) ? s.prompts : [];
+      if (prompts.length) {
+        for (const p of prompts) {
+          const txt = String(p?.text || "").trim();
+          if (isSyntheticSystemPrompt(txt)) continue;
+          const hh = Number(String(p?.time || "").slice(0, 2));
+          if (Number.isInteger(hh) && hh >= 0 && hh <= 23) {
+            hours24[hh] += 1;
+          }
+          const len = Number(p?.len) > 0 ? Math.min(Number(p.len), 4000) : txt.length;
+          if (len > 0) {
+            totalPromptChars += len;
+            if (len > maxPromptChars) maxPromptChars = len;
+            if (len < 40) shortPrompts += 1;
+            else if (len <= 150) midPrompts += 1;
+            else longPrompts += 1;
+          }
+          if (txt) {
+            if (/[?？]|吗[？?。!！]?$|怎么|为什么|能不能|有没有|是否/.test(txt)) {
+              questionPrompts += 1;
+            }
+            const fp = txt.slice(0, 48);
+            if (!seenPromptFp.has(fp) && promptTexts.length < 280) {
+              seenPromptFp.add(fp);
+              promptTexts.push(txt);
+            }
+          }
+        }
+      } else if (s.spanStart) {
+        const hh = Number(String(s.spanStart).slice(0, 2));
+        if (Number.isInteger(hh) && hh >= 0 && hh <= 23) {
+          hours24[hh] += Math.max(1, Number(s.userTurns || 1));
+        }
+      }
+    }
+
+    weekdayBuckets[wdIdx] += dayTurns || sessions.length;
+    byDate[d] = {
+      sessions: sessions.length,
+      userTurns: dayTurns,
+      toolCalls: dayToolCalls,
+    };
+  }
+
+  for (const [toolName, tSet] of toolUniqueSess.entries()) {
+    if (byTool[toolName]) byTool[toolName].sessions = tSet.size;
+  }
+
+  return {
+    version: 1,
+    timezone,
+    today,
+    updatedAtMs: Date.now(),
+    uniqueSessions: uniqueSessSet.size,
+    totalUserTurns,
+    totalToolCalls,
+    totalSubagents,
+    totalErrors,
+    totalPromptChars,
+    shortPrompts,
+    midPrompts,
+    longPrompts,
+    questionPrompts,
+    maxPromptChars,
+    hours24,
+    weekdayBuckets,
+    byDate,
+    byTool,
+    byModelPool,
+    promptTexts,
+  };
+}
+
+export async function prewarmAtlasHostTelemetry({
+  store = null,
+  threads = null,
+  workspaceDir = getWorkspaceDir(),
+  timezone = null,
+  persistCache = true,
+} = {}) {
+  if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") return null;
+  if (store?.studio?.aiWorkReview?.enabled === false) return null;
+  let sampleTs = [];
+  if (!timezone && !store?.studio?.timezone) {
+    const allBots = Array.isArray(store?.bots) ? store.bots.filter(Boolean) : [];
+    await Promise.all(
+      allBots.map(async (b) => {
+        const memMsgs = threads && Array.isArray(threads[b.id]) ? threads[b.id] : null;
+        const msgs = memMsgs?.length
+          ? memMsgs
+          : (await readThread(b.id, { workspaceDir, limit: 120 }).catch(() => null))?.messages || [];
+        for (const m of msgs) {
+          if (m?.sender === "user" && Number(m.ts) > 1_000_000_000_000) sampleTs.push(Number(m.ts));
+        }
+      })
+    );
+  }
+  const tz = timezone && isValidTimezone(timezone) ? timezone : resolveAtlasTimezone(store, sampleTs);
+  const cacheKey = `${workspaceDir}::${tz}`;
+  const existing = atlasTelemetryInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const job = (async () => {
+    try {
+      const data = await computeHostTelemetry30d({ store, workspaceDir, timezone: tz });
+      atlasTelemetryMemCache.set(cacheKey, data);
+      if (persistCache) {
+        const fp = getAtlasTelemetryCachePath(workspaceDir);
+        await atomicWriteJson(fp, data).catch(() => {});
+      }
+      return data;
+    } catch (err) {
+      log.warn("后台预热 30 天跨工具画像遥测失败", { error: err?.message });
+      return null;
+    } finally {
+      atlasTelemetryInFlight.delete(cacheKey);
+    }
+  })();
+
+  atlasTelemetryInFlight.set(cacheKey, job);
+  return job;
+}
+
+async function resolveHostTelemetry30d({
+  store = null,
+  workspaceDir = getWorkspaceDir(),
+  timezone = getConfiguredTimezone(),
+  nowMs = Date.now(),
+  waitMs = 1200,
+  hostTelemetryOverride = null,
+} = {}) {
+  if (hostTelemetryOverride && typeof hostTelemetryOverride === "object") {
+    return { data: hostTelemetryOverride, pending: false };
+  }
+  if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") {
+    return { data: null, pending: false };
+  }
+  if (store?.studio?.aiWorkReview?.enabled === false) {
+    return { data: null, pending: false };
+  }
+
+  const cacheKey = `${workspaceDir}::${timezone}`;
+  const mem = atlasTelemetryMemCache.get(cacheKey);
+  if (mem && nowMs - Number(mem.updatedAtMs || 0) < HOST_TELEMETRY_MEM_TTL_MS) {
+    return { data: mem, pending: false };
+  }
+
+  let disk = null;
+  const fp = getAtlasTelemetryCachePath(workspaceDir);
+  try {
+    const raw = await fs.readFile(fp, "utf8");
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.timezone === timezone &&
+      nowMs - Number(parsed.updatedAtMs || 0) < HOST_TELEMETRY_DISK_MAX_AGE_MS
+    ) {
+      disk = parsed;
+      atlasTelemetryMemCache.set(cacheKey, parsed);
+    }
+  } catch {}
+
+  if (disk && nowMs - Number(disk.updatedAtMs || 0) < HOST_TELEMETRY_DISK_FRESH_MS) {
+    if (nowMs - Number(disk.updatedAtMs || 0) >= HOST_TELEMETRY_MEM_TTL_MS) {
+      void prewarmAtlasHostTelemetry({ store, workspaceDir, timezone });
+    }
+    return { data: disk, pending: false };
+  }
+
+  const refreshPromise = prewarmAtlasHostTelemetry({ store, workspaceDir, timezone });
+  if (waitMs <= 0) {
+    return { data: disk, pending: !disk };
+  }
+
+  let timedOut = false;
+  const winner = await Promise.race([
+    refreshPromise,
+    new Promise((resolve) =>
+      setTimeout(() => {
+        timedOut = true;
+        resolve(null);
+      }, waitMs)
+    ),
+  ]);
+  if (winner) return { data: winner, pending: false };
+  return { data: disk, pending: timedOut && !disk };
+}
+
+const KEYWORD_STOPWORDS = new Set([
+  "这个", "那个", "一下", "怎么", "可以", "什么", "需要", "帮我", "我们", "现在", "觉得", "希望", "一个",
+  "不是", "没有", "问题", "就是", "然后", "因为", "所以", "如果", "或者", "应该", "已经", "还是", "这样",
+  "那样", "感觉", "比较", "其实", "进行", "使用", "支持", "实现", "看到", "知道", "告诉", "看看", "里面",
+  "上面", "下面", "时候", "地方", "东西", "事情", "大家", "自己", "真的", "非常", "有点", "可能", "确实",
+  "直接", "继续", "开始", "完成", "执行", "处理", "修改", "更新", "检查", "确认", "运行", "查看", "添加",
+  "删除", "打开", "关闭", "显示", "生成", "创建", "保存", "读取", "加载", "获取", "设置", "配置", "路径",
+  "目录", "功能", "页面", "按钮", "系统", "方式", "结果", "状态", "信息", "情况", "方面", "部分", "这里",
+  "那里", "今天", "明天", "昨天", "目前", "接下来", "最后", "首先", "其次", "另外", "同时", "还有", "以及",
+  "不过", "但是", "虽然", "为了", "关于", "通过", "根据", "按照", "基于", "包括", "比如", "例如", "类似",
+  "相关", "对应", "具体", "主要", "基本", "整体", "全部", "所有", "每个", "一些", "很多", "多少", "几个",
+  "一种", "能够", "不要", "不能", "不会", "不行", "不够", "是不是", "有没有", "怎么样", "为什么", "一下吧",
+  "好了", "好的", "可以吗", "就行", "的话", "什么样", "给我", "我要", "我想", "你帮我", "你能", "你可以",
+  "帮你", "请问", "谢谢", "麻烦", "你好", "您好", "咱们", "他们", "它们", "其他", "其它", "其中", "之后",
+  "之前", "以上", "以下", "左右", "之间", "当中", "过程", "里面", "出来", "起来", "下去", "过来", "过去",
+  "变成", "成为", "作为", "提供", "带来", "产生", "出现", "存在", "保持", "确保", "避免", "防止", "减少",
+  "增加", "提升", "提高", "改进", "优化", "调整", "修复", "解决", "排查", "验证", "重新", "自动", "手动",
+  "默认", "当前", "本地", "最新", "原始", "完整", "简单", "复杂", "重要", "关键", "核心", "重点", "特别",
+  "不同", "相同", "一样", "正常", "异常", "错误", "失败", "成功", "有效", "无效", "可用", "不可", "已经",
+  "我的", "你的", "他的", "她的", "它的", "这些", "那些", "哪些", "一点", "一点点", "文件", "代码", "一下", "看一下", "帮我看", "看下", "再看",
+  "有没有", "能不能", "好不好", "行不行", "对不对", "是不是", "什么意思", "怎么回事", "差不多", "基本上",
+  "刚才", "马上", "立刻", "一直", "总是", "经常", "偶尔", "重新", "继续", "先不", "不用", "不要", "别让",
+  "上面", "下面", "里面", "外面", "左边", "右边", "中间", "底部", "顶部", "前面", "后面", "这边", "那边",
+  "the", "and", "for", "with", "that", "this", "from", "have", "your", "you", "are", "was", "not", "but",
+  "can", "all", "one", "out", "use", "get", "set", "add", "run", "fix", "let", "new", "now", "src", "mjs",
+  "json", "html", "true", "false", "null", "http", "https", "localhost", "users", "documents", "file", "code",
+  "test", "error", "data", "line", "type", "name", "list", "view", "page", "mode", "user", "item", "text",
+  "task", "notification", "tool", "output", "status", "summary", "result", "command", "skill", "claude",
+  "assistant", "message", "response", "prompt", "session", "agent", "exit", "completed", "failed", "stdout",
+  "stderr", "background", "read", "write", "path", "base", "directory", "content", "check", "update", "build",
+]);
+
+const COMPOUND_BOOST_TERMS = [
+  "第一性原理", "人物画像", "多端同步", "工作复盘", "使用手册", "视觉设计", "交互体验", "内容选题",
+  "视频剪辑", "数据分析", "知识库", "工作台", "小红书", "公众号", "雷达图", "星云图", "生物钟",
+  "产品设计", "审美体验", "效率工具", "AI协作", "大厂交互", "飞书文档", "多维表格", "飞书",
+];
+
+const SHORT_TECH_ACRONYMS = new Set(["AI", "UI", "UX", "MBTI", "MCP", "NAS", "KPI", "SVG", "API", "PDF", "MAC", "APP"]);
+
+function extractThinkingKeywords(weightedTexts = []) {
+  if (!Array.isArray(weightedTexts) || !weightedTexts.length) return [];
+  const scores = new Map();
+  const bump = (term, w = 1) => {
+    const clean = String(term || "").trim();
+    if (!clean) return;
+    scores.set(clean, (scores.get(clean) || 0) + w);
+  };
+
+  let segmenter = null;
+  try {
+    segmenter = new Intl.Segmenter("zh-CN", { granularity: "word" });
+  } catch {}
+
+  for (const entry of weightedTexts) {
+    const raw = typeof entry === "string" ? entry : String(entry?.text || "");
+    const weight = typeof entry === "object" && Number.isFinite(Number(entry?.weight)) ? Number(entry.weight) : 1;
+    if (!raw || raw.length < 2) continue;
+
+    // 剔除 URL、文件路径、XML 系统标签、代码块、UUID、纯数字串
+    const cleaned = raw
+      .replace(/<[a-z][a-z0-9_-]*(?:\s[^>]*)?>[\s\S]*?<\/[a-z][a-z0-9_-]*>/gi, " ")
+      .replace(/<\/?[a-z][a-z0-9_-]*(?:\s[^>]*)?>/gi, " ")
+      .replace(/https?:\/\/\S+/gi, " ")
+      .replace(/\/[\w.\-\/]{4,}/g, " ")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/\b[0-9a-f]{8,}\b/gi, " ")
+      .replace(/[@#]\S{1,24}/g, " ");
+
+    // 先命中高信号复合词
+    for (const term of COMPOUND_BOOST_TERMS) {
+      if (cleaned.includes(term)) {
+        bump(term, weight * 1.6);
+      }
+    }
+
+    if (segmenter) {
+      for (const seg of segmenter.segment(cleaned)) {
+        if (!seg.isWordLike) continue;
+        const w = String(seg.segment || "").trim();
+        if (!w) continue;
+        if (/^\d+$/.test(w)) continue;
+        const isAscii = /^[A-Za-z][A-Za-z0-9_-]*$/.test(w);
+        if (isAscii) {
+          const up = w.toUpperCase();
+          if (SHORT_TECH_ACRONYMS.has(up)) {
+            bump(up, weight * 0.9);
+          } else if (w.length >= 4 && w.length <= 14 && !KEYWORD_STOPWORDS.has(w.toLowerCase())) {
+            bump(w, weight * 0.75);
+          }
+          continue;
+        }
+        // 中文词：2..6 字且不在停用词表
+        if (/^[\u4e00-\u9fa5]{2,6}$/.test(w) && !KEYWORD_STOPWORDS.has(w)) {
+          bump(w, weight);
+        }
+      }
+    }
+  }
+
+  // 若某个短词是更高分复合词的子串（如“第一性”被“第一性原理”包含），去重折叠避免冗余
+  const ranked = [...scores.entries()]
+    .filter(([, sc]) => sc >= 1.4)
+    .sort((a, b) => b[1] - a[1]);
+
+  const picked = [];
+  for (const [word, score] of ranked) {
+    if (picked.some((p) => p.word.includes(word) || (word.length <= 2 && p.word.startsWith(word)))) {
+      continue;
+    }
+    picked.push({ word, count: Math.max(1, Math.round(score)) });
+    if (picked.length >= 16) break;
+  }
+
+  if (!picked.length) return [];
+  const maxC = picked[0].count || 1;
+  const palette = ["#F97316", "#8B5CF6", "#10B981", "#0EA5E9", "#EC4899", "#F59E0B"];
+  return picked.map((p, idx) => {
+    const ratio = p.count / maxC;
+    const tier = ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.25 ? 2 : 1;
+    return {
+      word: p.word,
+      count: p.count,
+      tier,
+      color: palette[idx % palette.length],
+    };
+  });
+}
+
 export async function buildAtlasVisualCockpit({
   store = null,
   atlas = null,
   threads = null,
   workspaceDir = getWorkspaceDir(),
   nowMs = Date.now(),
+  includeHostTelemetry = true,
+  hostScanWaitMs = 1200,
+  hostTelemetryOverride = null,
 } = {}) {
   const safeAtlas = atlas || (await loadPersonaAtlas(store, { workspaceDir }));
   const [diaries, topicCards, timeline, decisions, privateSet] = await Promise.all([
@@ -2127,14 +2601,28 @@ export async function buildAtlasVisualCockpit({
     getPrivateDiaryRelPaths(workspaceDir).catch(() => new Set()),
   ]);
 
-  const bots = Array.isArray(store?.bots) ? store.bots.filter((b) => b && !b.archived) : [];
+  const allBots = Array.isArray(store?.bots) ? store.bots.filter(Boolean) : [];
+  const bots = allBots.filter((b) => !b.archived);
   const sectionNameById = new Map(
     (Array.isArray(store?.sections) ? store.sections : []).map((s) => [s.id, String(s.name || "")])
   );
 
-  // 1) Collect recent thread user turn stats (14-day exponential decay, 35-day window)
+  // 1) 全量读取各 AI 搭子线程统计（既算近 35 天衰减权重，也算全量亲密度、表达 DNA、时间戳分布）
   const cutoff35dMs = nowMs - 35 * 86_400_000;
   const threadStatsByBot = new Map();
+  const gbUserTimestamps = [];
+  const gbDateCounts = new Map();
+  const publicKeywordInputs = [];
+  let gbActiveThreads = 0;
+  let gbTotalMsgsAll = 0;
+  let gbAllUserTurns = 0;
+  let gbUserChars = 0;
+  let gbShortTurns = 0;
+  let gbMidTurns = 0;
+  let gbLongTurns = 0;
+  let gbQuestionTurns = 0;
+  let gbMaxTurnChars = 0;
+
   let totalUserMsgs = 0;
   let weightedShortMsgs = 0;
   let weightedLongMsgs = 0;
@@ -2146,19 +2634,42 @@ export async function buildAtlasVisualCockpit({
   let challengerCueHits = 0;
   let rapidDemoCueHits = 0;
 
-  const inspectMessages = (botId, msgs) => {
+  const inspectMessages = (bot, msgs) => {
     if (!Array.isArray(msgs) || !msgs.length) return;
+    gbActiveThreads += 1;
+    gbTotalMsgsAll += msgs.length;
+    const isDiaryBot = bot.drawerKind === "diary" || /日记/.test(String(bot.name || ""));
     let botWeight = 0;
-    let botTurns = 0;
+    let botRecentTurns = 0;
+    let botAllUserTurns = 0;
+
     for (const m of msgs) {
       if (!m || m.sender !== "user") continue;
-      const ts = Number(m.ts) || nowMs;
-      if (ts < cutoff35dMs) continue;
-      const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
-      const w = Math.exp(-ageDays / 14);
       const txt = String(m.text || "").trim();
       if (!txt) continue;
-      botTurns += 1;
+      botAllUserTurns += 1;
+      gbAllUserTurns += 1;
+      gbUserChars += txt.length;
+      if (txt.length > gbMaxTurnChars) gbMaxTurnChars = txt.length;
+      if (txt.length < 40) gbShortTurns += 1;
+      else if (txt.length <= 150) gbMidTurns += 1;
+      else gbLongTurns += 1;
+      if (/[?？]|吗[？?。!！]?$|怎么|为什么|能不能|有没有|是否/.test(txt)) {
+        gbQuestionTurns += 1;
+      }
+
+      const rawTs = Number(m.ts);
+      const validTs = Number.isFinite(rawTs) && rawTs > 1_000_000_000_000 ? rawTs : nowMs;
+      gbUserTimestamps.push(validTs);
+
+      if (!isDiaryBot && publicKeywordInputs.length < 400) {
+        publicKeywordInputs.push({ text: txt.slice(0, 260), weight: 1.0 });
+      }
+
+      if (validTs < cutoff35dMs) continue;
+      const ageDays = Math.max(0, (nowMs - validTs) / 86_400_000);
+      const w = Math.exp(-ageDays / 14);
+      botRecentTurns += 1;
       botWeight += w;
       totalUserMsgs += 1;
       weightedMsgWeightSum += w;
@@ -2172,22 +2683,62 @@ export async function buildAtlasVisualCockpit({
       if (/不要.*附和|挑刺|漏洞|盲区|反驳|质疑|风险|bug/i.test(txt)) challengerCueHits += w;
       if (/原型|小样|先看|试试|预览|快/.test(txt)) rapidDemoCueHits += w;
     }
-    if (botTurns > 0) {
-      threadStatsByBot.set(botId, { turns: botTurns, weight: botWeight });
-    }
+
+    threadStatsByBot.set(bot.id, {
+      totalMsgs: msgs.length,
+      allUserTurns: botAllUserTurns,
+      turns: botRecentTurns,
+      weight: botWeight,
+    });
   };
 
-  for (const b of bots) {
-    const memMsgs = threads && Array.isArray(threads[b.id]) ? threads[b.id] : null;
-    if (memMsgs && memMsgs.length) {
-      inspectMessages(b.id, memMsgs);
-    } else {
+  await Promise.all(
+    allBots.map(async (b) => {
+      const memMsgs = threads && Array.isArray(threads[b.id]) ? threads[b.id] : null;
+      if (memMsgs && memMsgs.length) {
+        inspectMessages(b, memMsgs);
+        return;
+      }
       const fp = path.join(workspaceDir, "state", "threads", `${b.id}.jsonl`);
       const st = await fs.stat(fp).catch(() => null);
-      if (st && st.mtimeMs >= cutoff35dMs && st.size <= 2_500_000) {
-        const loaded = await readThread(b.id, { workspaceDir, limit: 120 }).catch(() => null);
-        if (loaded?.messages?.length) inspectMessages(b.id, loaded.messages);
+      if (st && st.size > 0 && st.size <= 3_500_000) {
+        const loaded = await readThread(b.id, { workspaceDir, limit: 600 }).catch(() => null);
+        if (loaded?.messages?.length) inspectMessages(b, loaded.messages);
       }
+    })
+  );
+
+  // 智能解析画像展示时区（显式配置优先；未配置时自动识别北京时间作息）
+  const atlasTz = resolveAtlasTimezone(store, gbUserTimestamps);
+  const atlasTzLabel = formatTimezoneLabel(atlasTz);
+  const todayStr = getLocalDate(nowMs, atlasTz);
+
+  // 拉取 30 天本机跨工具遥测（带内存 + 磁盘缓存，绝不阻塞主线程）
+  const hostRes = includeHostTelemetry
+    ? await resolveHostTelemetry30d({
+        store,
+        workspaceDir,
+        timezone: atlasTz,
+        nowMs,
+        waitMs: hostScanWaitMs,
+        hostTelemetryOverride,
+      })
+    : { data: null, pending: false };
+  const hostTel = hostRes.data;
+
+  // 若存在宿主机 30 天提示词，也纳入公开语料信号与关键词提取
+  if (hostTel && Array.isArray(hostTel.promptTexts)) {
+    for (const pt of hostTel.promptTexts) {
+      if (!pt) continue;
+      if (publicKeywordInputs.length < 700) {
+        publicKeywordInputs.push({ text: pt.slice(0, 260), weight: 1.1 });
+      }
+      if (/直接|简短|简洁|结论|别废话|口语化|精简|太长|枯燥/.test(pt)) directCueHits += 0.35;
+      if (/详细|展开|背景|一步步|完整脉络/.test(pt)) detailCueHits += 0.35;
+      if (/第一性|逻辑|证据|为什么|本质|测试|严谨|数据|拆解/.test(pt)) logicCueHits += 0.35;
+      if (/审美|好看|直观|图文|视觉|画面|灵感|感觉|故事|风格/.test(pt)) intuitionCueHits += 0.35;
+      if (/不要.*附和|挑刺|漏洞|盲区|反驳|质疑|风险|bug/i.test(pt)) challengerCueHits += 0.35;
+      if (/原型|小样|先看|试试|预览|快/.test(pt)) rapidDemoCueHits += 0.35;
     }
   }
 
@@ -2196,7 +2747,11 @@ export async function buildAtlasVisualCockpit({
   for (const sec of VALID_SECTIONS) {
     for (const it of safeAtlas?.sections?.[sec] || []) {
       if (!it || it.deletedAt || (it.status !== "confirmed" && it.status !== "corrected")) continue;
-      activeTexts.push(`${it.title || ""} ${it.detail || ""} ${it.userNote || ""}`);
+      const line = `${it.title || ""} ${it.detail || ""} ${it.userNote || ""}`;
+      activeTexts.push(line);
+      if (!it.privateOnly) {
+        publicKeywordInputs.push({ text: line, weight: 1.8 });
+      }
     }
   }
   for (const b of bots) {
@@ -2216,7 +2771,7 @@ export async function buildAtlasVisualCockpit({
     let cSum = 0;
     let bSum = 0;
     for (const b of bots) {
-      const actW = (threadStatsByBot.get(b.id)?.weight || 0.25);
+      const actW = threadStatsByBot.get(b.id)?.weight || 0.25;
       const c = Number(b.styleSliders?.concise ?? 60);
       const bl = Number(b.styleSliders?.blunt ?? 55);
       cSum += c * actW;
@@ -2230,41 +2785,46 @@ export async function buildAtlasVisualCockpit({
   }
 
   const pbHints = safeAtlas?.piggybackSignals?.tendencyHints || {};
-  const sampleCount = totalUserMsgs + activeTexts.length;
+  const hostTurns30d = Number(hostTel?.totalUserTurns || 0);
+  const sampleCount = totalUserMsgs + hostTurns30d + activeTexts.length;
 
-  // Compute observed [-90, 90] for each of the 4 axes
-  const shortBias = weightedMsgWeightSum > 0 ? ((weightedShortMsgs - weightedLongMsgs) / weightedMsgWeightSum) * 34 : 0;
+  // Compute smooth, non-saturating observed [-88, 88] for each of the 4 axes
+  const smoothAxis = (rawVal, scale = 58) => clampTendency(Math.round(88 * Math.tanh(rawVal / scale)));
+  const cueNorm = Math.max(1, Math.sqrt(Math.max(1, weightedMsgWeightSum + (hostTel?.promptTexts?.length || 0) * 0.25)));
+  const shortBias = weightedMsgWeightSum > 0 ? ((weightedShortMsgs - weightedLongMsgs) / weightedMsgWeightSum) * 36 : 0;
   const granFromSliders = -(conciseWeighted - 52) * 1.15;
-  const granFromCues = (detailCueHits - directCueHits) * 14 + (countMatches(/铺陈|详尽|叙事/g) - countMatches(/简洁|直接|结论|凝练|精炼|口语/g)) * 12;
-  let obsGranularity = clampTendency(granFromSliders * 0.45 + shortBias * 0.35 + granFromCues);
+  const granFromCues =
+    ((detailCueHits - directCueHits) / cueNorm) * 28 +
+    (countMatches(/铺陈|详尽|叙事/g) - countMatches(/简洁|直接|结论|凝练|精炼|口语/g)) * 11;
+  let obsGranularity = smoothAxis(granFromSliders * 0.45 + shortBias * 0.45 + granFromCues, 64);
   if (Number.isFinite(Number(pbHints.granularity))) {
     obsGranularity = clampTendency(obsGranularity * 0.6 + Number(pbHints.granularity) * 0.4);
   }
 
-  const logicScore = logicCueHits * 13 + countMatches(/第一性|逻辑|证据|实证|严谨|拆解|本质|数据/g) * 14;
-  const intuitionScore = intuitionCueHits * 11 + countMatches(/审美|视觉|图文|直觉|画面|质感|故事|氛围/g) * 12;
-  let obsReasoning = clampTendency(intuitionScore - logicScore);
+  const logicScore = (logicCueHits / cueNorm) * 32 + countMatches(/第一性|逻辑|证据|实证|严谨|拆解|本质|数据/g) * 12;
+  const intuitionScore = (intuitionCueHits / cueNorm) * 28 + countMatches(/审美|视觉|图文|直觉|画面|质感|故事|氛围/g) * 11;
+  let obsReasoning = smoothAxis(intuitionScore - logicScore, 62);
   if (Number.isFinite(Number(pbHints.reasoning))) {
     obsReasoning = clampTendency(obsReasoning * 0.6 + Number(pbHints.reasoning) * 0.4);
   }
 
-  const fastIterScore = rapidDemoCueHits * 14 + shortBias * 0.5 + countMatches(/快速|试错|迭代|小样|原型|敏捷|先干/g) * 13;
-  const planFirstScore = decisions.length * 6 + countMatches(/推演|规划|周全|三思|放一晚|方案先行/g) * 14;
-  let obsWorkflow = clampTendency(planFirstScore - fastIterScore);
+  const fastIterScore = (rapidDemoCueHits / cueNorm) * 30 + Math.max(0, shortBias) * 0.65 + countMatches(/快速|试错|迭代|小样|原型|敏捷|先干/g) * 11;
+  const planFirstScore = decisions.length * 6 + countMatches(/推演|规划|周全|三思|放一晚|方案先行/g) * 12;
+  let obsWorkflow = smoothAxis(planFirstScore - fastIterScore, 64);
   if (Number.isFinite(Number(pbHints.workflow))) {
     obsWorkflow = clampTendency(obsWorkflow * 0.6 + Number(pbHints.workflow) * 0.4);
   }
 
   const bluntBias = -(bluntWeighted - 50) * 1.25;
-  const reflectWeight = bots
+  const reflectWeight = allBots
     .filter((b) => b.drawerKind === "reflect")
     .reduce((acc, b) => acc + (threadStatsByBot.get(b.id)?.turns || 0), 0);
   const stanceRaw =
     bluntBias * 0.5 +
-    (countMatches(/温和|鼓励|陪伴|顺向/g) - countMatches(/挑刺|毒舌|真话|不附和|盲区|犀利/g)) * 13 -
-    challengerCueHits * 12 -
-    Math.min(18, reflectWeight * 1.5);
-  let obsStance = clampTendency(stanceRaw);
+    (countMatches(/温和|鼓励|陪伴|顺向/g) - countMatches(/挑刺|毒舌|真话|不附和|盲区|犀利/g)) * 12 -
+    (challengerCueHits / cueNorm) * 32 -
+    Math.min(18, reflectWeight * 1.4);
+  let obsStance = smoothAxis(stanceRaw, 60);
   if (Number.isFinite(Number(pbHints.stance))) {
     obsStance = clampTendency(obsStance * 0.6 + Number(pbHints.stance) * 0.4);
   }
@@ -2286,15 +2846,25 @@ export async function buildAtlasVisualCockpit({
     effectiveMap[ax.id] = effectiveVal;
     const hasDriftAnchor = Boolean(userVal !== null && sampleCount >= 4 && Math.abs(observedVal - userVal) >= 25);
     const leanLabel = observedVal < 0 ? ax.leftLabel : ax.rightLabel;
+    const leftPct = Math.max(5, Math.min(95, Math.round((100 - effectiveVal) / 2)));
+    const rightPct = 100 - leftPct;
+    const dominantSide = effectiveVal <= -6 ? "left" : effectiveVal >= 6 ? "right" : "balanced";
+    const dominantPct = Math.max(leftPct, rightPct);
+    const dominantLabel = dominantSide === "right" ? ax.rightLabel : ax.leftLabel;
     const evidenceReason =
       sampleCount < 3
-        ? "当前交互样本尚少，可直接拖动滑块定下你的偏好基线"
-        : `基于近 30 天 ${totalUserMsgs} 轮对话习惯与 ${activeTexts.length} 条已生效记忆实测偏向「${leanLabel}」`;
+        ? "当前交互样本尚少，开启调教模式可直接定下偏好基线"
+        : `基于近 30 天 ${totalUserMsgs + hostTurns30d} 轮交互与 ${activeTexts.length} 条记忆实测偏向「${leanLabel}」`;
     return {
       ...ax,
       effectiveVal,
       observedVal,
       userVal,
+      leftPct,
+      rightPct,
+      dominantSide,
+      dominantPct,
+      dominantLabel,
       isUserCalibrated: hasUser,
       hasDriftAnchor,
       sampleCount,
@@ -2312,7 +2882,485 @@ export async function buildAtlasVisualCockpit({
   );
   const archetype = deriveArchetype(effectiveMap, confirmedCount, sampleCount);
 
-  // 3) Build 30-Day Exponential-Decay Focus Star Clusters ( strictly excluding private:true diaries! )
+  // 3) 24 小时脑力生物钟 + 周内节律（融合 GeminiBot + 跨工具 Host AI 真实时间戳）
+  const hours24 = new Array(24).fill(0);
+  const weekdayCounts = new Array(7).fill(0);
+  for (const ts of gbUserTimestamps) {
+    const loc = getLocalNow(ts, atlasTz);
+    const hh = Number(loc.hour);
+    if (Number.isInteger(hh) && hh >= 0 && hh <= 23) hours24[hh] += 1;
+    const dow = getLocalDayOfWeek(ts, atlasTz);
+    const wdIdx = dow === 0 ? 6 : dow - 1;
+    weekdayCounts[wdIdx] += 1;
+    gbDateCounts.set(loc.date, (gbDateCounts.get(loc.date) || 0) + 1);
+  }
+  if (hostTel && Array.isArray(hostTel.hours24)) {
+    for (let h = 0; h < 24; h++) {
+      hours24[h] += Number(hostTel.hours24[h] || 0);
+    }
+  }
+  if (hostTel && Array.isArray(hostTel.weekdayBuckets)) {
+    for (let i = 0; i < 7; i++) {
+      weekdayCounts[i] += Number(hostTel.weekdayBuckets[i] || 0);
+    }
+  }
+
+  const totalClockSamples = hours24.reduce((a, b) => a + b, 0);
+  let peakHour = 16;
+  let peakCount = 0;
+  for (let h = 0; h < 24; h++) {
+    if (hours24[h] > peakCount) {
+      peakCount = hours24[h];
+      peakHour = h;
+    }
+  }
+  let nightPeakHour = null;
+  let nightPeakCount = 0;
+  for (const h of [21, 22, 23, 0, 1]) {
+    if (hours24[h] > nightPeakCount) {
+      nightPeakCount = hours24[h];
+      nightPeakHour = h;
+    }
+  }
+  if (peakCount <= 0 || nightPeakCount < Math.max(3, Math.round(peakCount * 0.22)) || (peakHour >= 21 || peakHour <= 1)) {
+    nightPeakHour = null;
+  }
+
+  const morningSum = hours24.slice(6, 12).reduce((a, b) => a + b, 0);
+  const afternoonSum = hours24.slice(12, 18).reduce((a, b) => a + b, 0);
+  const eveningSum = hours24.slice(18, 22).reduce((a, b) => a + b, 0);
+  const lateNightSum = hours24[22] + hours24[23] + hours24[0] + hours24[1];
+  let rhythmBadge = "作息数据积累中";
+  let rhythmDesc = "随着日常对话与 AI 协作积累，这里会实时绘出你的 24 小时脑力峰值曲线";
+  if (totalClockSamples >= 5) {
+    if (afternoonSum >= morningSum && nightPeakHour !== null) {
+      rhythmBadge = "午后 + 深夜双峰型";
+      rhythmDesc = `${String(peakHour).padStart(2, "0")}:00 前后达到全天主峰 · ${String(nightPeakHour).padStart(2, "0")}:00 夜间灵感回潮`;
+    } else if (lateNightSum > afternoonSum && lateNightSum > morningSum) {
+      rhythmBadge = "深夜心流派";
+      rhythmDesc = `夜间 22–01 点思维最活跃，巅峰集中在 ${String(peakHour).padStart(2, "0")}:00`;
+    } else if (morningSum > afternoonSum * 1.15) {
+      rhythmBadge = "清晨高效派";
+      rhythmDesc = `上午 08–12 点状态最佳，脑力主峰出现在 ${String(peakHour).padStart(2, "0")}:00`;
+    } else if (afternoonSum >= eveningSum) {
+      rhythmBadge = "午后深度专注型";
+      rhythmDesc = `午后 13–17 点火力全开，峰值集中在 ${String(peakHour).padStart(2, "0")}:00`;
+    } else {
+      rhythmBadge = "晚间冲刺型";
+      rhythmDesc = `傍晚至晚间效率拉满，峰值出现在 ${String(peakHour).padStart(2, "0")}:00`;
+    }
+  }
+
+  const wdLabels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+  const maxWd = Math.max(1, ...weekdayCounts);
+  const weekdayTotal = weekdayCounts.reduce((a, b) => a + b, 0);
+  const weekdayBuckets = wdLabels.map((label, idx) => ({
+    dayIndex: idx,
+    label,
+    count: weekdayCounts[idx],
+    pct: weekdayTotal > 0 ? Math.round((weekdayCounts[idx] / weekdayTotal) * 100) : 0,
+    barPct: weekdayCounts[idx] > 0 ? Math.max(10, Math.round((weekdayCounts[idx] / maxWd) * 100)) : 4,
+  }));
+  const peakWeekday = weekdayTotal > 0 ? weekdayBuckets.reduce((best, x) => (x.count > best.count ? x : best), weekdayBuckets[0]) : null;
+
+  const brainClock = {
+    timezone: atlasTz,
+    timezoneLabel: atlasTzLabel,
+    hours24,
+    totalSamples: totalClockSamples,
+    peakHour: totalClockSamples > 0 ? peakHour : null,
+    peakCount,
+    nightPeakHour,
+    rhythmBadge,
+    rhythmDesc,
+    weekdayBuckets,
+    peakWeekdayLabel: peakWeekday?.label || "",
+  };
+
+  // 4) AI 搭子亲密度榜（Top 6，含全部历史深度互动搭子并标记归档态）
+  const partnerRows = allBots
+    .map((b) => {
+      const st = threadStatsByBot.get(b.id);
+      if (!st || st.totalMsgs <= 0) return null;
+      const dom = mapBotToCleanDomain(b, sectionNameById);
+      return {
+        id: b.id,
+        name: String(b.name || "AI 搭子"),
+        color: String(b.color || dom.color || "#F97316"),
+        avatarId: String(b.avatarId || ""),
+        drawerKind: String(b.drawerKind || ""),
+        domainLabel: dom.label,
+        totalMsgs: st.totalMsgs,
+        userTurns: st.allUserTurns,
+        isPersonal: dom.isPersonal,
+        archived: Boolean(b.archived),
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.totalMsgs - a.totalMsgs || b.userTurns - a.userTurns)
+    .slice(0, 6);
+
+  const maxPartnerMsgs = partnerRows[0]?.totalMsgs || 1;
+  const partnerRanking = partnerRows.map((p) => ({
+    ...p,
+    sharePct: gbTotalMsgsAll > 0 ? Math.max(1, Math.round((p.totalMsgs / gbTotalMsgsAll) * 100)) : 0,
+    barPct: Math.max(12, Math.round((p.totalMsgs / maxPartnerMsgs) * 100)),
+  }));
+
+  // 5) 提问表达 DNA（融合 GeminiBot + Host AI 真实提问字数分布）
+  const dnaShort = gbShortTurns + Number(hostTel?.shortPrompts || 0);
+  const dnaMid = gbMidTurns + Number(hostTel?.midPrompts || 0);
+  const dnaLong = gbLongTurns + Number(hostTel?.longPrompts || 0);
+  const dnaTotal = dnaShort + dnaMid + dnaLong;
+  const dnaChars = gbUserChars + Number(hostTel?.totalPromptChars || 0);
+  const dnaQuestions = gbQuestionTurns + Number(hostTel?.questionPrompts || 0);
+  const shortPct = dnaTotal > 0 ? Math.round((dnaShort / dnaTotal) * 100) : 0;
+  const longPct = dnaTotal > 0 ? Math.round((dnaLong / dnaTotal) * 100) : 0;
+  const midPct = dnaTotal > 0 ? Math.max(0, 100 - shortPct - longPct) : 0;
+  const avgChars = dnaTotal > 0 ? Math.round(dnaChars / dnaTotal) : 0;
+  const questionRatioPct = dnaTotal > 0 ? Math.round((dnaQuestions / dnaTotal) * 100) : 0;
+  const expressionDna = {
+    shortCount: dnaShort,
+    midCount: dnaMid,
+    longCount: dnaLong,
+    totalCount: dnaTotal,
+    shortPct,
+    midPct,
+    longPct,
+    avgChars,
+    maxChars: Math.max(gbMaxTurnChars, Number(hostTel?.maxPromptChars || 0)),
+    questionRatioPct,
+    styleTag:
+      dnaTotal < 3
+        ? "语料积累中"
+        : shortPct >= 58
+        ? "高节奏短指令指挥官"
+        : longPct >= 26
+        ? "深度长规格架构师"
+        : "结构化拆解协作者",
+  };
+
+  // 6) 近 30 天日常活跃热力图 + 公开日记心情轨迹（严格排除 private: true 日记！）
+  const publicDiaries = [];
+  const publicDiaryByDate = new Map();
+  let moodSum = 0;
+  let moodCount = 0;
+  for (const d of diaries) {
+    if (!d || d.private || privateSet.has(d.relPath)) continue;
+    publicDiaries.push(d);
+    const dateKey = String(d.date || "").slice(0, 10);
+    const moodVal = Number(d.mood);
+    const validMood = Number.isFinite(moodVal) && moodVal >= 1 && moodVal <= 5 ? moodVal : null;
+    if (validMood !== null) {
+      moodSum += validMood;
+      moodCount += 1;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      publicDiaryByDate.set(dateKey, { hasDiary: true, mood: validMood, title: d.title || "" });
+    }
+    const tagLine = Array.isArray(d.tags) ? d.tags.join(" ") : "";
+    if (d.title || tagLine) {
+      publicKeywordInputs.push({ text: `${d.title || ""} ${tagLine}`, weight: 1.5 });
+    }
+  }
+
+  const last30Dates = Array.from({ length: 30 }, (_, i) => addCalendarDays(todayStr, -29 + i));
+  const rawDayCounts = last30Dates.map((d) => {
+    const gbCnt = gbDateCounts.get(d) || 0;
+    const hInfo = hostTel?.byDate?.[d] || null;
+    const hTurns = Number(hInfo?.userTurns || 0);
+    const hSess = Number(hInfo?.sessions || 0);
+    const diaryInfo = publicDiaryByDate.get(d) || null;
+    const total = gbCnt + hTurns + (diaryInfo ? 2 : 0);
+    return { date: d, gbCnt, hSess, hTurns, diaryInfo, total };
+  });
+  const maxHeat = Math.max(1, ...rawDayCounts.map((x) => x.total));
+  let activeDays30d = 0;
+  let totalHeatEvents = 0;
+  let longestStreakDays = 0;
+  let runningStreak = 0;
+  const heatmapDays = rawDayCounts.map((x) => {
+    const active = x.total > 0;
+    if (active) {
+      activeDays30d += 1;
+      totalHeatEvents += x.total;
+      runningStreak += 1;
+      if (runningStreak > longestStreakDays) longestStreakDays = runningStreak;
+    } else {
+      runningStreak = 0;
+    }
+    let level = 0;
+    if (x.total > 0) {
+      const r = x.total / maxHeat;
+      level = r >= 0.72 ? 4 : r >= 0.42 ? 3 : r >= 0.18 ? 2 : 1;
+    }
+    const dow = getLocalDayOfWeek(Date.parse(`${x.date}T12:00:00Z`), "UTC");
+    const wdName = "周" + ["日", "一", "二", "三", "四", "五", "六"][dow];
+    return {
+      date: x.date,
+      md: x.date.slice(5),
+      weekday: wdName,
+      count: x.total,
+      gbTurns: x.gbCnt,
+      hostSessions: x.hSess,
+      hasDiary: Boolean(x.diaryInfo),
+      mood: x.diaryInfo?.mood ?? null,
+      level,
+    };
+  });
+
+  // 计算截止今日或昨日的当前连续活跃天数
+  let currentStreakDays = 0;
+  const lastIdx = heatmapDays.length - 1;
+  let startIdx = heatmapDays[lastIdx]?.count > 0 ? lastIdx : lastIdx - 1;
+  while (startIdx >= 0 && heatmapDays[startIdx]?.count > 0) {
+    currentStreakDays += 1;
+    startIdx -= 1;
+  }
+
+  const heatmap30d = {
+    days: heatmapDays,
+    activeDays: activeDays30d,
+    totalEvents: totalHeatEvents,
+    currentStreak: currentStreakDays,
+    longestStreak: longestStreakDays,
+    diaryMoodAvg: moodCount > 0 ? Number((moodSum / moodCount).toFixed(1)) : null,
+  };
+
+  // 7) 跨工具生态 & 模型池偏好分布（融合 Host AI + GeminiBot store usageStats）
+  const toolColors = {
+    Antigravity: "#F97316",
+    "Claude Code": "#8B5CF6",
+    GeminiBot: "#10B981",
+    Codex: "#0EA5E9",
+    Cursor: "#EC4899",
+  };
+  const toolRows = [];
+  if (hostTel?.byTool) {
+    for (const [tName, tVal] of Object.entries(hostTel.byTool)) {
+      const sessions = Number(tVal?.sessions || 0);
+      const turns = Number(tVal?.userTurns || 0);
+      if (sessions <= 0 && turns <= 0) continue;
+      toolRows.push({
+        name: tName,
+        sessions,
+        userTurns: turns,
+        toolCalls: Number(tVal?.toolCalls || 0),
+        color: toolColors[tName] || "#6366F1",
+      });
+    }
+  }
+  if (gbActiveThreads > 0 || gbAllUserTurns > 0) {
+    toolRows.push({
+      name: "GeminiBot",
+      sessions: gbActiveThreads,
+      userTurns: gbAllUserTurns,
+      toolCalls: 0,
+      color: toolColors.GeminiBot,
+    });
+  }
+  toolRows.sort((a, b) => b.sessions - a.sessions || b.userTurns - a.userTurns);
+  const totalToolSessions = toolRows.reduce((s, t) => s + t.sessions, 0) || 1;
+  const toolsList = toolRows.map((t) => ({
+    ...t,
+    pct: Math.max(1, Math.round((t.sessions / totalToolSessions) * 100)),
+  }));
+
+  const poolCounts = {
+    claude: Number(hostTel?.byModelPool?.claude || 0),
+    gemini: Number(hostTel?.byModelPool?.gemini || 0),
+    deepseek: Number(hostTel?.byModelPool?.deepseek || 0),
+    gpt: Number(hostTel?.byModelPool?.gpt || 0),
+    other: Number(hostTel?.byModelPool?.other || 0),
+  };
+  const usageStats = store?.studio?.modelRouting?.usageStats || {};
+  for (const st of Object.values(usageStats)) {
+    if (!st || typeof st !== "object") continue;
+    poolCounts.gemini += Number(st.geminiCalls || 0);
+    poolCounts.claude += Number(st.claudeCalls || 0);
+    poolCounts.gpt += Number(st.gptCalls || 0);
+    poolCounts.other += Number(st.otherCalls || 0);
+  }
+  const poolMeta = [
+    ["claude", "Claude 系列", "#8B5CF6"],
+    ["gemini", "Gemini 系列", "#0EA5E9"],
+    ["deepseek", "DeepSeek 系列", "#10B981"],
+    ["gpt", "GPT / OpenAI", "#F59E0B"],
+    ["other", "其他模型", "#94A3B8"],
+  ];
+  const totalModelCalls = Object.values(poolCounts).reduce((a, b) => a + b, 0);
+  const modelsList = poolMeta
+    .map(([pool, label, color]) => ({
+      pool,
+      label,
+      calls: poolCounts[pool],
+      pct: totalModelCalls > 0 ? Math.round((poolCounts[pool] / totalModelCalls) * 100) : 0,
+      color,
+    }))
+    .filter((m) => m.calls > 0)
+    .sort((a, b) => b.calls - a.calls);
+
+  const modelAndToolMix = {
+    tools: toolsList,
+    models: modelsList,
+    totalToolCalls: Number(hostTel?.totalToolCalls || 0),
+    totalModelCalls,
+  };
+
+  // 8) 六维思考与协作能力雷达（平滑饱和算法 44..95，展现真实相对长短板轮廓而非全顶天花板）
+  const smoothRadar = (raw, scale = 55) => Math.max(42, Math.min(95, Math.round(44 + 51 * (1 - Math.exp(-Math.max(0, raw) / scale)))));
+  const hasRealSignals = sampleCount >= 3 || activeDays30d >= 2;
+  const hostSessions30d = Number(hostTel?.uniqueSessions || 0);
+  const totalToolCalls30d = Number(hostTel?.totalToolCalls || 0);
+  const toolCallsPerTurn = hostTurns30d > 0 ? totalToolCalls30d / hostTurns30d : 0;
+  const visualBotsMsgs = partnerRanking
+    .filter((p) => /视频|视觉|设计|游戏|审美|选题/.test(`${p.name} ${p.domainLabel}`))
+    .reduce((s, p) => s + p.totalMsgs, 0);
+
+  const logicRadar = hasRealSignals
+    ? smoothRadar(Math.max(0, -effectiveMap.reasoning) * 0.9 + (logicCueHits / cueNorm) * 28 + countMatches(/第一性|逻辑|证据|实证|拆解|数据/g) * 6, 56)
+    : 50;
+  const conciseRadar = hasRealSignals
+    ? smoothRadar(shortPct * 0.85 + Math.max(0, -effectiveMap.granularity) * 0.55 + Math.max(0, conciseWeighted - 45) * 0.5, 62)
+    : 50;
+  const iterRadar = hasRealSignals
+    ? smoothRadar(Math.max(0, -effectiveMap.workflow) * 0.75 + (rapidDemoCueHits / cueNorm) * 26 + Math.min(30, (totalUserMsgs + hostTurns30d) / 40), 60)
+    : 50;
+  const aestheticRadar = hasRealSignals
+    ? smoothRadar((intuitionCueHits / cueNorm) * 30 + countMatches(/审美|视觉|图文|画面|质感|设计|交互|好看|直观/g) * 8 + Math.min(26, visualBotsMsgs / 16), 58)
+    : 50;
+  const leverageRadar = hasRealSignals
+    ? smoothRadar(toolsList.length * 10 + partnerRanking.length * 4 + Math.min(34, toolCallsPerTurn * 1.4) + Math.min(18, hostSessions30d / 10), 60)
+    : 50;
+  const consistencyRadar = hasRealSignals
+    ? smoothRadar((activeDays30d / 30) * 58 + Math.min(24, longestStreakDays * 1.4) + Math.min(14, publicDiaries.length * 1.2), 62)
+    : 50;
+
+  const radarAxes = [
+    { id: "logic", label: "第一性逻辑", score: logicRadar, reason: "基于逻辑拆解语料、反思深度与实证偏好" },
+    { id: "concise", label: "凝练直给", score: conciseRadar, reason: `短指令占比 ${shortPct}%，均长 ${avgChars || 0} 字` },
+    { id: "iteration", label: "快刀迭代", score: iterRadar, reason: "基于快速小样试错与高频对话推进节奏" },
+    { id: "aesthetic", label: "视觉审美", score: aestheticRadar, reason: "基于图文质感、交互打磨与视觉创作投入" },
+    { id: "leverage", label: "工具杠杆", score: leverageRadar, reason: `跨 ${toolsList.length} 个 AI 工具 · 调度 ${totalToolCalls30d} 次工具调用` },
+    { id: "consistency", label: "深耕连续", score: consistencyRadar, reason: `近 30 天活跃 ${activeDays30d} 天 · 最长连击 ${longestStreakDays} 天` },
+  ];
+  const radarSorted = [...radarAxes].sort((a, b) => b.score - a.score);
+  const radarSummary = {
+    overallScore: Math.round(radarAxes.reduce((s, a) => s + a.score, 0) / radarAxes.length),
+    strongAxisLabel: radarSorted[0]?.label || "第一性逻辑",
+    growthAxisLabel: radarSorted[radarSorted.length - 1]?.label || "深耕连续",
+  };
+
+  // 9) 高频思维关键词云（严格隔离 private: true 日记与自动简报）
+  const thinkingKeywords = extractThinkingKeywords(publicKeywordInputs);
+
+  // 10) 顶部 4-KPI 数字名片指标汇总
+  const totalSessions = hostSessions30d + gbActiveThreads;
+  const topPartner = partnerRanking[0] || null;
+  const kpis = {
+    totalSessions,
+    hostSessionCount: hostSessions30d,
+    gbThreadCount: gbActiveThreads,
+    gbTotalMsgs: gbTotalMsgsAll,
+    totalUserTurns: gbAllUserTurns + hostTurns30d,
+    totalUserChars: dnaChars,
+    avgCharsPerTurn: avgChars,
+    activeDays30d,
+    currentStreakDays,
+    longestStreakDays,
+    peakHour: totalClockSamples > 0 ? peakHour : null,
+    peakHourLabel: totalClockSamples > 0 ? `${String(peakHour).padStart(2, "0")}:00` : "—",
+    peakPeriodLabel: totalClockSamples > 0 ? getHourPeriodLabel(peakHour) : "待积累",
+    secondaryPeakLabel: nightPeakHour !== null ? `${String(nightPeakHour).padStart(2, "0")}:00 夜间二峰` : peakWeekday ? `${peakWeekday.label}最活跃` : "持续记录中",
+    topPartnerName: topPartner?.name || "待结识",
+    topPartnerMsgs: topPartner?.totalMsgs || 0,
+    topPartnerId: topPartner?.id || "",
+    diariesCount: publicDiaries.length,
+    confirmedTraitsCount: confirmedCount,
+    toolCallsTotal: totalToolCalls30d,
+    subagentsTotal: Number(hostTel?.totalSubagents || 0),
+  };
+
+  // 11) 自动合成 4–6 条「数据素描洞察」（纯真实统计生成，零 LLM 编造）
+  const behavioralInsights = [];
+  if (totalClockSamples >= 5) {
+    behavioralInsights.push({
+      id: "ins-rhythm",
+      icon: "⏰",
+      category: "脑力节律",
+      title: rhythmBadge,
+      detail: `${rhythmDesc}${peakWeekday ? `；一周里「${peakWeekday.label}」产出密度最高（占 ${peakWeekday.pct}%）。` : "。"}`,
+      metric: `${kpis.peakHourLabel} 巅峰`,
+      isPersonal: false,
+    });
+  }
+  if (dnaTotal >= 5) {
+    const dnaClosing =
+      shortPct >= 58
+        ? "习惯用精准短句快速推进，绝不拖泥带水。"
+        : longPct >= 26
+        ? "擅长一次交代清晰上下文与硬规格，降低来回沟通损耗。"
+        : "短句快跑与中段结构化拆解结合，按任务复杂度灵活收放。";
+    behavioralInsights.push({
+      id: "ins-dna",
+      icon: "🗣️",
+      category: "指令风格",
+      title: expressionDna.styleTag,
+      detail: `${shortPct}% 短指令（<40字）、${midPct}% 中段拆解、${longPct}% 长规格，均长 ${avgChars} 字，追问率 ${questionRatioPct}% —— ${dnaClosing}`,
+      metric: `均长 ${avgChars} 字`,
+      isPersonal: false,
+    });
+  }
+  if (partnerRanking.length >= 1) {
+    const top3 = partnerRanking.slice(0, 3).map((p) => `${p.name}(${p.totalMsgs})`).join("、");
+    behavioralInsights.push({
+      id: "ins-partners",
+      icon: "🤝",
+      category: "核心搭档",
+      title: `高频共振的 ${partnerRanking.length} 位 AI 搭子`,
+      detail: `近期与你深度联动最多的是 ${top3}，累计沉淀 ${gbTotalMsgsAll} 条协作对话，形成稳定的专属智囊团。`,
+      metric: `Top1 ${topPartner.name}`,
+      isPersonal: false,
+    });
+  }
+  if (toolsList.length >= 1 && (totalToolCalls30d > 0 || modelsList.length > 0)) {
+    const topModel = modelsList[0];
+    const toolsStr = toolsList.slice(0, 3).map((t) => t.name).join(" + ");
+    behavioralInsights.push({
+      id: "ins-leverage",
+      icon: "🛠️",
+      category: "工程杠杆",
+      title: topModel ? `主力偏爱 ${topModel.label}` : "多工具协同作战",
+      detail: `近 30 天联动 ${toolsStr}${totalToolCalls30d > 0 ? `，指挥 AI 完成 ${totalToolCalls30d.toLocaleString("en-US")} 次工具调用` : ""}${topModel ? `，其中 ${topModel.label} 占比 ${topModel.pct}%` : ""}。`,
+      metric: totalToolCalls30d > 0 ? `${totalToolCalls30d >= 1000 ? `${(totalToolCalls30d / 1000).toFixed(1)}k` : totalToolCalls30d} 次调用` : `${toolsList.length} 个工具`,
+      isPersonal: false,
+    });
+  }
+  if (activeDays30d >= 1) {
+    behavioralInsights.push({
+      id: "ins-streak",
+      icon: "🔥",
+      category: "持续心流",
+      title: `近 30 天活跃 ${activeDays30d} 天`,
+      detail: `最长连续深耕 ${longestStreakDays} 天${currentStreakDays > 0 ? `（当前已连续 ${currentStreakDays} 天在线）` : ""}${publicDiaries.length > 0 ? `，同步归档了 ${publicDiaries.length} 篇公开日记` : ""}。`,
+      metric: `连击 ${longestStreakDays} 天`,
+      isPersonal: false,
+    });
+  }
+  const profile = store?.studio?.userProfile || {};
+  if (profile.role || profile.currentFocus || confirmedCount > 0) {
+    behavioralInsights.push({
+      id: "ins-identity",
+      icon: "🧭",
+      category: "身份锚点",
+      title: profile.role || archetype.title,
+      detail: `${profile.currentFocus ? `当前主线：${profile.currentFocus}。` : ""}已沉淀 ${confirmedCount} 条经你亲自核实确认的长期画像词条，实时驱动全员配合。`,
+      metric: `${confirmedCount} 条已确认`,
+      isPersonal: false,
+    });
+  }
+
+  // 12) Build 30-Day Exponential-Decay Focus Star Clusters (strictly excluding private:true diaries & auto-briefs!)
   const clusterMap = new Map();
   const addClusterWeight = (label, weight, { color = "#F97316", isPersonal = false, countInc = 1, sourceHint = "" } = {}) => {
     const clean = String(label || "").trim().slice(0, 14);
@@ -2332,7 +3380,6 @@ export async function buildAtlasVisualCockpit({
     clusterMap.set(clean, cur);
   };
 
-  // A) Thread interactions per companion domain
   for (const b of bots) {
     const st = threadStatsByBot.get(b.id);
     if (!st || st.weight <= 0) continue;
@@ -2345,9 +3392,7 @@ export async function buildAtlasVisualCockpit({
     });
   }
 
-  // B) Public diaries (#tags + personal reflection cluster, strictly skipping d.private!)
-  for (const d of diaries) {
-    if (!d || d.private || privateSet.has(d.relPath)) continue;
+  for (const d of publicDiaries) {
     const age = parseDayAge(d.date, nowMs);
     if (age > 35) continue;
     const w = Math.exp(-age / 14);
@@ -2361,7 +3406,6 @@ export async function buildAtlasVisualCockpit({
     }
   }
 
-  // C) Kanban topicCards
   for (const tc of topicCards) {
     if (!tc) continue;
     const age = parseDayAge(tc.createdAt, nowMs);
@@ -2371,20 +3415,6 @@ export async function buildAtlasVisualCockpit({
     addClusterWeight(cat, w * 1.5, { color: "#F97316", isPersonal: false, countInc: 1, sourceHint: "选题看板" });
   }
 
-  // D) Public timeline items (fallback signal when threads aren't in memory)
-  for (const tl of timeline) {
-    if (!tl || isPrivateDiaryRef(tl, privateSet)) continue;
-    const age = parseDayAge(tl.date, nowMs);
-    if (age > 35) continue;
-    const w = Math.exp(-age / 14) * 0.7;
-    if (tl.domain === "briefs") {
-      addClusterWeight("每日热点简报", w, { color: "#0EA5E9", isPersonal: false, countInc: 1, sourceHint: "早报归档" });
-    } else if (tl.domain === "board") {
-      addClusterWeight("选题与内容看板", w, { color: "#F97316", isPersonal: false, countInc: 1, sourceHint: "看板动态" });
-    }
-  }
-
-  // E) Piggybacked clean semantic themes from generateAtlasProposal
   const pbThemes = Array.isArray(safeAtlas?.piggybackSignals?.focusThemes) ? safeAtlas.piggybackSignals.focusThemes : [];
   const pbAge = parseDayAge(safeAtlas?.piggybackSignals?.updatedAt, nowMs);
   if (pbThemes.length && pbAge <= 21) {
@@ -2399,12 +3429,9 @@ export async function buildAtlasVisualCockpit({
     });
   }
 
-  const sortedClusters = [...clusterMap.values()]
-    .sort((a, b) => b.weight - a.weight)
-    .slice(0, 5);
+  const sortedClusters = [...clusterMap.values()].sort((a, b) => b.weight - a.weight).slice(0, 5);
   const totalClusterWeight = sortedClusters.reduce((s, c) => s + c.weight, 0);
 
-  // Detect up to 2 dormant commitments (open >= 2 days, no overlap with active cluster labels/timeline)
   const recentActivityHay = [
     ...sortedClusters.map((c) => c.label),
     ...timeline.filter((t) => parseDayAge(t?.date, nowMs) <= 14 && !isPrivateDiaryRef(t, privateSet)).map((t) => t?.headline || ""),
@@ -2431,7 +3458,6 @@ export async function buildAtlasVisualCockpit({
     if (dormantFlags.length >= 2) break;
   }
 
-  // Collision-free orbital layout inside 380 x 214 SVG
   const activeSlots =
     sortedClusters.length === 1 && dormantFlags.length === 0
       ? [{ cx: 186, cy: 98 }]
@@ -2449,7 +3475,10 @@ export async function buildAtlasVisualCockpit({
 
   const stars = sortedClusters.map((c, idx) => {
     const sharePct = totalClusterWeight > 0 ? Math.max(4, Math.round((c.weight / totalClusterWeight) * 100)) : 20;
-    const r = idx === 0 ? Math.min(42, Math.max(28, 22 + Math.round(sharePct * 0.36))) : Math.min(32, Math.max(17, 14 + Math.round(sharePct * 0.32)));
+    const r =
+      idx === 0
+        ? Math.min(42, Math.max(28, 22 + Math.round(sharePct * 0.36)))
+        : Math.min(32, Math.max(17, 14 + Math.round(sharePct * 0.32)));
     const slot = activeSlots[idx] || { cx: 190, cy: 108 };
     const srcList = [...c.sources].slice(0, 2).join("、");
     return {
@@ -2484,7 +3513,7 @@ export async function buildAtlasVisualCockpit({
     };
   });
 
-  // 4) Build desensitized Desk-Safe Collaboration Manual text for 1-click colleague sharing
+  // 13) Build 100% Desensitized Desk-Safe Collaboration Manual text for 1-click colleague sharing
   const publicBeliefs = [];
   for (const sec of ["values", "taste", "traits"]) {
     for (const it of safeAtlas?.sections?.[sec] || []) {
@@ -2496,28 +3525,40 @@ export async function buildAtlasVisualCockpit({
     if (publicBeliefs.length >= 4) break;
   }
 
-  const nick = store?.studio?.userProfile?.nickname || "我";
+  const nick = profile.nickname || "我";
   const shareLines = [
     `🪪【${nick} 的协作与沟通说明书】`,
     `风格原型：${archetype.badge} · ${archetype.title}`,
+    ...(profile.role ? [`定位标签：${profile.role}`] : []),
+    ...(totalClockSamples >= 5 ? [`黄金协作时段：${kpis.peakHourLabel}（${rhythmBadge}）`] : []),
+    ...(dnaTotal >= 5 ? [`表达节奏：${expressionDna.styleTag}（短促直给 ${shortPct}% · 均长 ${avgChars} 字）`] : []),
     ...tendencyAxes.map((ax) => {
-      if (Math.abs(ax.effectiveVal) < 12) return `• ${ax.title}：左右均衡（视场景灵活切换）`;
-      const pole = ax.effectiveVal < 0 ? ax.leftLabel : ax.rightLabel;
-      const deg = Math.abs(ax.effectiveVal) >= 55 ? "强烈偏向" : "偏向";
-      return `• ${ax.title}：${deg} ${pole}`;
+      if (ax.dominantSide === "balanced") return `• ${ax.title}：左右均衡（视场景灵活切换）`;
+      return `• ${ax.title}：${ax.dominantPct}% 偏向 ${ax.dominantLabel}`;
     }),
     ...(publicBeliefs.length ? [`核心做事信条：${publicBeliefs.join(" ｜ ")}`] : []),
   ];
 
   return {
     archetype,
+    kpis,
+    radarAxes,
+    radarSummary,
     tendencyAxes,
     hasUserTendencies: Object.keys(userTendencies).some((k) => k !== "updatedAt"),
+    brainClock,
+    partnerRanking,
+    expressionDna,
+    heatmap30d,
+    modelAndToolMix,
+    thinkingKeywords,
+    behavioralInsights,
     focusNebula: {
-      totalSamples: totalUserMsgs + diaries.length + topicCards.length,
+      totalSamples: totalUserMsgs + hostTurns30d + publicDiaries.length + topicCards.length,
       stars,
       dormantStars,
     },
+    telemetryPending: Boolean(hostRes.pending),
     shareManualText: shareLines.join("\n"),
   };
 }

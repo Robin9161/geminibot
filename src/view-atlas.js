@@ -51,6 +51,7 @@ const DEFAULT_TENDENCY_AXES = [
     leftLabel: "🗡️ 直奔结论",
     rightLabel: "语境铺垫 🌊",
     color: "#F97316",
+    grad: "linear-gradient(90deg,#EA580C,#FB923C)",
   },
   {
     id: "reasoning",
@@ -58,6 +59,7 @@ const DEFAULT_TENDENCY_AXES = [
     leftLabel: "🔬 第一性逻辑",
     rightLabel: "直觉与审美 ✨",
     color: "#8B5CF6",
+    grad: "linear-gradient(90deg,#7C3AED,#A78BFA)",
   },
   {
     id: "workflow",
@@ -65,6 +67,7 @@ const DEFAULT_TENDENCY_AXES = [
     leftLabel: "⚡ 小样快跑",
     rightLabel: "推演先行 📐",
     color: "#10B981",
+    grad: "linear-gradient(90deg,#059669,#34D399)",
   },
   {
     id: "stance",
@@ -72,94 +75,377 @@ const DEFAULT_TENDENCY_AXES = [
     leftLabel: "🔥 犀利挑刺",
     rightLabel: "顺向搭梯 🤝",
     color: "#0EA5E9",
+    grad: "linear-gradient(90deg,#0284C7,#38BDF8)",
   },
 ];
 
+const AXIS_GRAD_MAP = Object.fromEntries(DEFAULT_TENDENCY_AXES.map((a) => [a.id, a.grad]));
+
+const DEFAULT_RADAR_AXES = [
+  { id: "logic", label: "第一性逻辑", score: 50, reason: "待对话样本积累" },
+  { id: "concise", label: "凝练直给", score: 50, reason: "待对话样本积累" },
+  { id: "iteration", label: "快刀迭代", score: 50, reason: "待对话样本积累" },
+  { id: "aesthetic", label: "视觉审美", score: 50, reason: "待对话样本积累" },
+  { id: "leverage", label: "工具杠杆", score: 50, reason: "待对话样本积累" },
+  { id: "consistency", label: "深耕连续", score: 50, reason: "待对话样本积累" },
+];
+
+function formatCompactCount(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  if (num >= 10000) return `${(num / 10000).toFixed(1)}w`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(Math.round(num));
+}
+
 function getEffectiveCockpit(state) {
-  if (state.atlasVisualCockpit && Array.isArray(state.atlasVisualCockpit.tendencyAxes)) {
-    return state.atlasVisualCockpit;
-  }
+  const raw = state.atlasVisualCockpit && typeof state.atlasVisualCockpit === "object" ? state.atlasVisualCockpit : null;
   const userT = state.atlas?.tendencies && typeof state.atlas.tendencies === "object" ? state.atlas.tendencies : {};
-  const axes = DEFAULT_TENDENCY_AXES.map((ax) => {
+  const rawAxes = Array.isArray(raw?.tendencyAxes) && raw.tendencyAxes.length ? raw.tendencyAxes : DEFAULT_TENDENCY_AXES;
+  const tendencyAxes = rawAxes.map((ax) => {
     const hasU = Object.hasOwn(userT, ax.id) && Number.isFinite(Number(userT[ax.id]));
-    const val = hasU ? Math.max(-95, Math.min(95, Math.round(Number(userT[ax.id])))) : 0;
+    const eff = Number.isFinite(Number(ax.effectiveVal))
+      ? Math.max(-95, Math.min(95, Math.round(Number(ax.effectiveVal))))
+      : hasU
+      ? Math.max(-95, Math.min(95, Math.round(Number(userT[ax.id]))))
+      : 0;
+    const obs = Number.isFinite(Number(ax.observedVal)) ? Number(ax.observedVal) : eff;
+    const leftPct = Number.isFinite(Number(ax.leftPct))
+      ? Number(ax.leftPct)
+      : Math.max(5, Math.min(95, Math.round((100 - eff) / 2)));
+    const rightPct = Number.isFinite(Number(ax.rightPct)) ? Number(ax.rightPct) : 100 - leftPct;
+    const dominantSide = ax.dominantSide || (eff <= -6 ? "left" : eff >= 6 ? "right" : "balanced");
     return {
       ...ax,
-      effectiveVal: val,
-      observedVal: val,
-      userVal: hasU ? val : null,
-      isUserCalibrated: hasU,
-      hasDriftAnchor: false,
-      sampleCount: 0,
-      evidenceReason: "左右拖动滑块可实时校准所有 AI 搭子与你的配合语气",
+      effectiveVal: eff,
+      observedVal: obs,
+      leftPct,
+      rightPct,
+      dominantSide,
+      dominantPct: Math.max(leftPct, rightPct),
+      dominantLabel: dominantSide === "right" ? ax.rightLabel : ax.leftLabel,
+      isUserCalibrated: Boolean(ax.isUserCalibrated ?? hasU),
+      hasDriftAnchor: Boolean(ax.hasDriftAnchor),
+      sampleCount: Number(ax.sampleCount || 0),
+      evidenceReason: ax.evidenceReason || "开启「校准调教 AI」可实时改写所有 AI 搭子的配合语气",
     };
   });
+
+  const radarAxes = Array.isArray(raw?.radarAxes) && raw.radarAxes.length === 6 ? raw.radarAxes : DEFAULT_RADAR_AXES;
+  const overallScore =
+    Number(raw?.radarSummary?.overallScore) ||
+    Math.round(radarAxes.reduce((s, a) => s + Number(a.score || 50), 0) / radarAxes.length);
+
   return {
-    archetype: {
+    archetype: raw?.archetype || {
       badge: "🧭 协作脾气基线",
       title: state.atlas?.headline ? "个人真实协作画像" : "均衡开放型协作者",
-      subtitle: "左右拖动滑块即可定下全局沟通默契，点击右侧星团查看近 30 天真实心力落点",
+      subtitle: "基于本机真实协作对话、作息节律与确认记忆实时绘出",
     },
-    tendencyAxes: axes,
-    hasUserTendencies: Object.keys(userT).some((k) => k !== "updatedAt"),
-    focusNebula: { totalSamples: 0, stars: [], dormantStars: [] },
-    shareManualText: "",
+    kpis: raw?.kpis || {
+      totalSessions: 0,
+      hostSessionCount: 0,
+      gbThreadCount: 0,
+      gbTotalMsgs: 0,
+      totalUserTurns: 0,
+      totalUserChars: 0,
+      avgCharsPerTurn: 0,
+      activeDays30d: 0,
+      currentStreakDays: 0,
+      longestStreakDays: 0,
+      peakHour: null,
+      peakHourLabel: "—",
+      peakPeriodLabel: "待积累",
+      secondaryPeakLabel: "持续记录中",
+      topPartnerName: "待结识",
+      topPartnerMsgs: 0,
+      diariesCount: 0,
+      confirmedTraitsCount: 0,
+      toolCallsTotal: 0,
+      subagentsTotal: 0,
+    },
+    radarAxes,
+    radarSummary: raw?.radarSummary || {
+      overallScore,
+      strongAxisLabel: radarAxes[0]?.label || "第一性逻辑",
+      growthAxisLabel: radarAxes[radarAxes.length - 1]?.label || "深耕连续",
+    },
+    tendencyAxes,
+    hasUserTendencies: Boolean(raw?.hasUserTendencies ?? Object.keys(userT).some((k) => k !== "updatedAt")),
+    brainClock: raw?.brainClock || {
+      timezone: "Asia/Shanghai",
+      timezoneLabel: "北京时间",
+      hours24: new Array(24).fill(0),
+      totalSamples: 0,
+      peakHour: null,
+      peakCount: 0,
+      nightPeakHour: null,
+      rhythmBadge: "作息数据积累中",
+      rhythmDesc: "随着日常对话与 AI 协作积累，这里会实时绘出你的 24 小时脑力峰值曲线",
+      weekdayBuckets: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map((label, idx) => ({
+        dayIndex: idx,
+        label,
+        count: 0,
+        pct: 0,
+        barPct: 4,
+      })),
+      peakWeekdayLabel: "",
+    },
+    partnerRanking: Array.isArray(raw?.partnerRanking) ? raw.partnerRanking : [],
+    expressionDna: raw?.expressionDna || {
+      shortCount: 0,
+      midCount: 0,
+      longCount: 0,
+      totalCount: 0,
+      shortPct: 0,
+      midPct: 0,
+      longPct: 0,
+      avgChars: 0,
+      maxChars: 0,
+      questionRatioPct: 0,
+      styleTag: "语料积累中",
+    },
+    heatmap30d: raw?.heatmap30d || {
+      days: [],
+      activeDays: 0,
+      totalEvents: 0,
+      currentStreak: 0,
+      longestStreak: 0,
+      diaryMoodAvg: null,
+    },
+    modelAndToolMix: raw?.modelAndToolMix || {
+      tools: [],
+      models: [],
+      totalToolCalls: 0,
+      totalModelCalls: 0,
+    },
+    thinkingKeywords: Array.isArray(raw?.thinkingKeywords) ? raw.thinkingKeywords : [],
+    behavioralInsights: Array.isArray(raw?.behavioralInsights) ? raw.behavioralInsights : [],
+    focusNebula: raw?.focusNebula || { totalSamples: 0, stars: [], dormantStars: [] },
+    telemetryPending: Boolean(raw?.telemetryPending),
+    shareManualText: raw?.shareManualText || "",
   };
+}
+
+function renderRadarSvg(radarAxes) {
+  const cx = 148;
+  const cy = 104;
+  const maxR = 66;
+  const angles = [-90, -30, 30, 90, 150, 210].map((deg) => (deg * Math.PI) / 180);
+
+  const ringPoints = (ratio) =>
+    angles.map((a) => `${(cx + maxR * ratio * Math.cos(a)).toFixed(1)},${(cy + maxR * ratio * Math.sin(a)).toFixed(1)}`).join(" ");
+
+  const dataCoords = radarAxes.slice(0, 6).map((ax, i) => {
+    const score = Math.max(15, Math.min(100, Number(ax?.score || 50)));
+    const r = (score / 100) * maxR;
+    const a = angles[i];
+    return {
+      x: cx + r * Math.cos(a),
+      y: cy + r * Math.sin(a),
+      score,
+      label: ax?.label || "",
+      reason: ax?.reason || "",
+    };
+  });
+
+  const polyPts = dataCoords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const labelPositions = [
+    { x: cx, y: 20, anchor: "middle" },
+    { x: cx + maxR * 0.866 + 10, y: cy - maxR * 0.5 + 3, anchor: "start" },
+    { x: cx + maxR * 0.866 + 10, y: cy + maxR * 0.5 + 7, anchor: "start" },
+    { x: cx, y: cy + maxR + 22, anchor: "middle" },
+    { x: cx - maxR * 0.866 - 10, y: cy + maxR * 0.5 + 7, anchor: "end" },
+    { x: cx - maxR * 0.866 - 10, y: cy - maxR * 0.5 + 3, anchor: "end" },
+  ];
+
+  return `<svg viewBox="0 0 296 206" class="gb-atlas-radar-svg" aria-label="六维思考与协作能力雷达图">
+    <defs>
+      <linearGradient id="gbRadarFill" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#F97316" stop-opacity="0.34" />
+        <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.22" />
+      </linearGradient>
+    </defs>
+    <polygon points="${ringPoints(1)}" fill="none" stroke="var(--bd-strong)" stroke-width="1" />
+    <polygon points="${ringPoints(0.68)}" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="2.5 2.5" />
+    <polygon points="${ringPoints(0.36)}" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="2 3" />
+    ${angles
+      .slice(0, 3)
+      .map((a, idx) => {
+        const opp = angles[idx + 3];
+        return `<line x1="${(cx + maxR * Math.cos(a)).toFixed(1)}" y1="${(cy + maxR * Math.sin(a)).toFixed(1)}" x2="${(cx + maxR * Math.cos(opp)).toFixed(1)}" y2="${(cy + maxR * Math.sin(opp)).toFixed(1)}" stroke="var(--bd)" stroke-width="1" />`;
+      })
+      .join("")}
+    <polygon points="${polyPts}" fill="url(#gbRadarFill)" stroke="#F97316" stroke-width="2.2" stroke-linejoin="round" />
+    ${dataCoords
+      .map(
+        (p) => `<g>
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4" fill="#F97316" stroke="var(--bg-1)" stroke-width="1.6"><title>${escapeHtml(p.label)} ${p.score} 分 · ${escapeHtml(p.reason)}</title></circle>
+        </g>`
+      )
+      .join("")}
+    ${dataCoords
+      .map((p, idx) => {
+        const pos = labelPositions[idx];
+        return `<text x="${pos.x.toFixed(1)}" y="${pos.y.toFixed(1)}" text-anchor="${pos.anchor}" fill="var(--fg-0)" font-size="11" font-weight="700">${escapeHtml(p.label)} <tspan fill="#F97316" font-family="ui-monospace,monospace">${p.score}</tspan></text>`;
+      })
+      .join("")}
+  </svg>`;
+}
+
+function renderAtlasKpiStrip(cockpit, deskMode) {
+  const k = cockpit.kpis || {};
+  const visiblePartners = deskMode
+    ? (cockpit.partnerRanking || []).filter((p) => !p.isPersonal)
+    : cockpit.partnerRanking || [];
+  const topP = visiblePartners[0] || null;
+  const topPartnerName = topP ? topP.name : deskMode ? "公开协作者" : k.topPartnerName || "待结识";
+  const topPartnerSub = topP
+    ? `${topP.totalMsgs} 条深度互动`
+    : deskMode
+    ? "名片态已隐去私密角色"
+    : k.topPartnerMsgs > 0
+    ? `${k.topPartnerMsgs} 条深度互动`
+    : "开始对话后自动排行";
+
+  const sessionsSub =
+    k.hostSessionCount > 0
+      ? `跨工具 ${k.hostSessionCount} · 搭子 ${k.gbThreadCount}`
+      : k.gbThreadCount > 0
+      ? `搭子频道 ${k.gbThreadCount} 个`
+      : "持续同步本地记录";
+
+  const charsSub =
+    k.totalUserTurns > 0
+      ? `${k.totalUserTurns.toLocaleString("en-US")} 轮 · 均长 ${k.avgCharsPerTurn} 字`
+      : "等待更多对话样本";
+
+  return `<div id="atlas-kpi-strip" class="gb-atlas-kpis">
+    <div class="gb-atlas-kpi-card">
+      <div class="gb-atlas-kpi-lbl">累计深度对话</div>
+      <div class="gb-atlas-kpi-val">${k.totalSessions || 0} <span class="gb-atlas-kpi-unit">场</span></div>
+      <div class="gb-atlas-kpi-sub" style="color:#F97316;">${escapeHtml(sessionsSub)}</div>
+    </div>
+    <div class="gb-atlas-kpi-card">
+      <div class="gb-atlas-kpi-lbl">原创表达字数</div>
+      <div class="gb-atlas-kpi-val">${escapeHtml(formatCompactCount(k.totalUserChars))} <span class="gb-atlas-kpi-unit">字</span></div>
+      <div class="gb-atlas-kpi-sub" style="color:#10B981;">${escapeHtml(charsSub)}</div>
+    </div>
+    <div class="gb-atlas-kpi-card">
+      <div class="gb-atlas-kpi-lbl">脑力巅峰时刻</div>
+      <div class="gb-atlas-kpi-val">${escapeHtml(k.peakHourLabel || "—")} <span class="gb-atlas-kpi-unit">${escapeHtml(k.peakPeriodLabel || "")}</span></div>
+      <div class="gb-atlas-kpi-sub" style="color:#818CF8;">${escapeHtml(k.secondaryPeakLabel || "持续积累中")}</div>
+    </div>
+    <div class="gb-atlas-kpi-card">
+      <div class="gb-atlas-kpi-lbl">头号灵魂搭子</div>
+      <div class="gb-atlas-kpi-val" style="font-size:18px;">${escapeHtml(topPartnerName)}</div>
+      <div class="gb-atlas-kpi-sub" style="color:#38BDF8;">${escapeHtml(topPartnerSub)}</div>
+    </div>
+  </div>`;
 }
 
 function renderAtlasCockpit(state) {
   const cockpit = getEffectiveCockpit(state);
-  const arch = cockpit.archetype || {};
   const axes = cockpit.tendencyAxes || DEFAULT_TENDENCY_AXES;
   const activeTab = state.atlasCockpitTab === "nebula" ? "nebula" : "sliders";
+  const tuneMode = Boolean(state.atlasTuneMode);
   const deskMode = Boolean(state.atlasDeskCardMode || state.privacyMode);
-
-  const rawStars = Array.isArray(cockpit.focusNebula?.stars) ? cockpit.focusNebula.stars : [];
-  const rawDormant = Array.isArray(cockpit.focusNebula?.dormantStars) ? cockpit.focusNebula.dormantStars : [];
-  const visibleStars = deskMode ? rawStars.filter((s) => !s.isPersonal) : rawStars;
-  const visibleDormant = deskMode ? [] : rawDormant;
-  const selStarId = state.atlasSelectedStarId || visibleStars[0]?.id || visibleDormant[0]?.id || "";
-  const selStar = [...visibleStars, ...visibleDormant].find((s) => s.id === selStarId) || visibleStars[0] || visibleDormant[0] || null;
+  const clock = cockpit.brainClock || {};
+  const hours24 = Array.isArray(clock.hours24) && clock.hours24.length === 24 ? clock.hours24 : new Array(24).fill(0);
+  const maxH = Math.max(1, ...hours24);
+  const weekdays = Array.isArray(clock.weekdayBuckets) ? clock.weekdayBuckets : [];
+  const dna = cockpit.expressionDna || {};
+  const visiblePartners = deskMode
+    ? (cockpit.partnerRanking || []).filter((p) => !p.isPersonal)
+    : cockpit.partnerRanking || [];
 
   return `
     <div id="atlas-visual-cockpit" class="gb-atlas-cockpit">
-      <div class="gb-atlas-cockpit-tabs" role="tablist" aria-label="切换画像图形视图">
-        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "sliders" ? "active" : ""}" data-cockpit-tab="sliders">🎚️ 4 轴协作脾气</button>
-        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "nebula" ? "active" : ""}" data-cockpit-tab="nebula">🌌 30天心力星团</button>
+      ${renderAtlasKpiStrip(cockpit, deskMode)}
+
+      <div class="gb-atlas-cockpit-tabs" role="tablist" aria-label="切换画像视觉板块">
+        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "sliders" ? "active" : ""}" data-cockpit-tab="sliders">🧭 雷达与性格占比</button>
+        <button type="button" class="gb-atlas-cockpit-tab ${activeTab === "nebula" ? "active" : ""}" data-cockpit-tab="nebula">⏰ 生物钟与搭子榜</button>
       </div>
 
+      <!-- Row 1: 六维能力雷达 + 16Personalities 级粗占比条（独立调教开关） -->
       <div class="gb-atlas-cockpit-grid">
-        <!-- 左擎：4 轴协作脾气拔河尺 -->
+        <div id="atlas-engine-radar" class="gb-card gb-atlas-engine ${activeTab !== "sliders" ? "is-narrow-hidden" : ""}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">🕸️ 六维思考与协作雷达</div>
+              <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">综合对话语料、跨工具调度与活跃节律推演</div>
+            </div>
+            <span class="gb-badge-sm" style="color:#F97316;border-color:rgba(249,115,22,0.42);font-weight:800;font-family:ui-monospace,monospace;">综合 ${cockpit.radarSummary?.overallScore || 50}</span>
+          </div>
+
+          ${renderRadarSvg(cockpit.radarAxes)}
+
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.2px;color:var(--fg-2);padding-top:6px;border-top:1px dashed var(--bd);">
+            <span>🏆 优势长板：<b style="color:var(--fg-0);">${escapeHtml(cockpit.radarSummary?.strongAxisLabel || "第一性逻辑")}</b></span>
+            <span>🌱 拓展空间：<b style="color:var(--fg-1);">${escapeHtml(cockpit.radarSummary?.growthAxisLabel || "深耕连续")}</b></span>
+          </div>
+        </div>
+
         <div id="atlas-engine-sliders" class="gb-card gb-atlas-engine ${activeTab !== "sliders" ? "is-narrow-hidden" : ""}">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
             <div style="min-width:0;flex:1;">
               <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-                <span class="gb-badge-sm" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));font-weight:700;">${escapeHtml(arch.badge || "🧭 协作光谱")}</span>
-                <span style="font-size:14.5px;font-weight:800;color:var(--fg-0);">${escapeHtml(arch.title || "协作与沟通光谱")}</span>
+                <span style="font-size:13.5px;font-weight:800;color:var(--fg-0);">📊 四维行为倾向分布</span>
+                <span class="gb-badge-sm" style="color:var(--fg-2);">${cockpit.kpis?.totalUserTurns ? `基于 ${cockpit.kpis.totalUserTurns} 轮实测` : "默认基线"}</span>
               </div>
-              <div style="font-size:11.5px;color:var(--fg-2);margin-top:3px;line-height:1.45;">${escapeHtml(arch.subtitle || "")}</div>
+              <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">${
+                tuneMode
+                  ? "调教模式已开启：左右拖动滑块即可实时改写全员 AI 搭子的沟通脾气"
+                  : "直观呈现你的真实协作倾向占比；点击右侧按钮可手动校准调教 AI"
+              }</div>
             </div>
-            ${
-              cockpit.hasUserTendencies
-                ? `<button type="button" id="atlas-reset-tendencies" class="gb-mini-btn" title="清除手动微调，恢复为近期真实对话实测值">恢复实测</button>`
-                : `<span class="gb-badge-sm" style="color:var(--fg-3);">可拖拽调教 AI</span>`
-            }
+            <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+              ${
+                cockpit.hasUserTendencies
+                  ? `<button type="button" id="atlas-reset-tendencies" class="gb-mini-btn" title="清除手动微调，恢复为近期真实对话实测值">恢复实测</button>`
+                  : ""
+              }
+              <button type="button" id="atlas-tog-tune" class="gb-mini-btn ${tuneMode ? "active" : ""}" style="${tuneMode ? "border-color:var(--accent);color:var(--accent);font-weight:700;" : ""}">
+                ${tuneMode ? "✓ 完成调教" : "🎚️ 校准调教 AI"}
+              </button>
+            </div>
           </div>
 
-          <div style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;flex-direction:column;gap:12px;">
             ${axes
               .map((ax) => {
                 const val = Number(ax.effectiveVal || 0);
-                const pct = Math.max(2.5, Math.min(97.5, (val + 100) / 2));
-                const barLeft = Math.min(50, pct);
-                const barWidth = Math.abs(pct - 50);
-                const leanLeft = val < -8;
-                const leanRight = val > 8;
+                const leftPct = Number(ax.leftPct ?? 50);
+                const rightPct = Number(ax.rightPct ?? 50);
+                const leanRight = ax.dominantSide === "right";
+                const grad = AXIS_GRAD_MAP[ax.id] || `linear-gradient(90deg,${ax.color},${ax.color})`;
+                const pctPos = Math.max(2.5, Math.min(97.5, (val + 100) / 2));
                 const obsPct = Math.max(3, Math.min(97, (Number(ax.observedVal || 0) + 100) / 2));
+
+                if (!tuneMode) {
+                  return `<div class="gb-ratio-row" data-ratio-row="${escapeHtml(ax.id)}" title="${escapeHtml(ax.evidenceReason || "")}">
+                    <div class="gb-ratio-head">
+                      <span class="gb-ratio-pole ${!leanRight ? "is-dom" : ""}" style="${!leanRight ? `color:${escapeHtml(ax.color)};` : ""}">
+                        <span class="gb-ratio-pct">${leftPct}%</span> · ${escapeHtml(ax.leftLabel)}
+                      </span>
+                      <span class="gb-ratio-pole ${leanRight ? "is-dom" : ""}" style="${leanRight ? `color:${escapeHtml(ax.color)};` : ""}">
+                        ${escapeHtml(ax.rightLabel)} · <span class="gb-ratio-pct">${rightPct}%</span>
+                      </span>
+                    </div>
+                    <div class="gb-ratio-track ${leanRight ? "is-right" : ""}">
+                      <div class="gb-ratio-fill" style="width:${leanRight ? rightPct : leftPct}%;background:${grad};"></div>
+                      <span class="gb-ratio-mid"></span>
+                    </div>
+                  </div>`;
+                }
+
+                const barLeft = Math.min(50, pctPos);
+                const barWidth = Math.abs(pctPos - 50);
                 return `<div class="gb-tendency-row" data-tendency-row="${escapeHtml(ax.id)}">
                   <div class="gb-tendency-poles">
-                    <span class="${leanLeft ? "is-lean" : ""}" data-pole-left="${escapeHtml(ax.id)}">${escapeHtml(ax.leftLabel)}</span>
-                    <span class="${leanRight ? "is-lean" : ""}" data-pole-right="${escapeHtml(ax.id)}">${escapeHtml(ax.rightLabel)}</span>
+                    <span class="${val < -8 ? "is-lean" : ""}" data-pole-left="${escapeHtml(ax.id)}">${leftPct}% · ${escapeHtml(ax.leftLabel)}</span>
+                    <span class="${val > 8 ? "is-lean" : ""}" data-pole-right="${escapeHtml(ax.id)}">${escapeHtml(ax.rightLabel)} · ${rightPct}%</span>
                   </div>
                   <div class="gb-tendency-track-wrap">
                     <div class="gb-tendency-track">
@@ -171,7 +457,7 @@ function renderAtlasCockpit(state) {
                         ? `<button type="button" class="gb-tendency-drift" data-tendency-snap="${escapeHtml(ax.id)}" data-obs-val="${ax.observedVal}" style="left:${obsPct.toFixed(1)}%;border-color:${escapeHtml(ax.color)};" title="${escapeHtml(ax.evidenceReason)}（点击一键吸附至实测位置）" aria-label="吸附至${escapeHtml(ax.title)}实测位置"></button>`
                         : ""
                     }
-                    <span class="gb-tendency-handle" data-tendency-handle="${escapeHtml(ax.id)}" style="left:${pct.toFixed(1)}%;background:${escapeHtml(ax.color)};"></span>
+                    <span class="gb-tendency-handle" data-tendency-handle="${escapeHtml(ax.id)}" style="left:${pctPos.toFixed(1)}%;background:${escapeHtml(ax.color)};"></span>
                     <input type="range" min="-95" max="95" value="${val}" class="gb-tendency-range" data-tendency-axis="${escapeHtml(ax.id)}" data-axis-reason="${escapeHtml(ax.evidenceReason || "")}" aria-label="${escapeHtml(ax.title)}倾向调节" />
                   </div>
                 </div>`;
@@ -182,70 +468,348 @@ function renderAtlasCockpit(state) {
           <div id="atlas-tendency-hint" style="font-size:11.2px;color:var(--fg-3);padding-top:6px;border-top:1px dashed var(--bd);line-height:1.45;">
             ${
               axes.some((a) => a.hasDriftAnchor)
-                ? "💡 虚线圆环代表近 30 天真实习惯与你设定值存在明显温差，点击虚线圈可一键同步校准"
-                : "🎚️ 左右拖动滑块即可实时改写所有 AI 伙伴的全局沟通默契（中轴为不偏不倚）"
+                ? "💡 检测到近期实测习惯与你的手动设定存在温差，点击「校准调教 AI」中的虚线圈可一键同步"
+                : tuneMode
+                ? "🎚️ 拖动任意滑块松手即自动保存并注入全员搭子 Prompt"
+                : "✨ 以上百分比实时结合你近 30 天真实提问习惯与已确认的画像记忆推算"
+            }
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 2: 24小时脑力生物钟 + 周内节律 | AI搭子亲密度榜 + 提问表达DNA -->
+      <div class="gb-atlas-row-2">
+        <div id="atlas-engine-clock" class="gb-card gb-atlas-engine ${activeTab !== "nebula" ? "is-narrow-hidden" : ""}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+            <div>
+              <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">⏰ 24 小时真实脑力生物钟（${escapeHtml(clock.timezoneLabel || "北京时间")}）</div>
+              <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">${escapeHtml(clock.rhythmDesc || "")}</div>
+            </div>
+            <span class="gb-badge-sm" style="color:#F97316;border-color:rgba(249,115,22,0.4);font-weight:700;">${escapeHtml(clock.rhythmBadge || "持续积累")}</span>
+          </div>
+
+          <div class="gb-clock-chart" aria-label="24小时活跃分布柱状图">
+            ${hours24
+              .map((v, h) => {
+                const pct = v === 0 ? 5 : Math.max(14, Math.round((v / maxH) * 100));
+                const isPeak = v > 0 && v >= maxH * 0.72;
+                const isNight = (h >= 22 || h <= 1) && v > 0;
+                const cls = isPeak ? "is-peak" : isNight ? "is-night" : v > 0 ? "is-active" : "is-idle";
+                return `<div class="gb-clock-col" title="${String(h).padStart(2, "0")}:00 · ${v} 次真实交互">
+                  <div class="gb-clock-bar ${cls}" style="height:${pct}%;"></div>
+                </div>`;
+              })
+              .join("")}
+          </div>
+          <div class="gb-clock-axis">
+            ${[0, 4, 8, 12, 16, 20, 23]
+              .map((tick) => {
+                const isPeakTick =
+                  clock.peakHour !== null &&
+                  clock.peakHour !== undefined &&
+                  Math.abs(clock.peakHour - tick) <= 1;
+                const lbl = `${String(tick).padStart(2, "0")}:00`;
+                return `<span${isPeakTick ? ' style="color:#F97316;font-weight:700;"' : ""}>${lbl}</span>`;
+              })
+              .join("")}
+          </div>
+
+          ${
+            weekdays.length
+              ? `<div class="gb-weekday-strip">
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--fg-3);margin-bottom:6px;">
+                    <span style="font-weight:700;color:var(--fg-1);">📆 周内精力波动（周一至周日）</span>
+                    <span>${clock.peakWeekdayLabel ? `产出最高：${escapeHtml(clock.peakWeekdayLabel)}` : "统计中"}</span>
+                  </div>
+                  <div class="gb-weekday-bars">
+                    ${weekdays
+                      .map((wd) => {
+                        const isTop = wd.label === clock.peakWeekdayLabel && wd.count > 0;
+                        return `<div class="gb-wd-item" title="${escapeHtml(wd.label)} · ${wd.count} 轮（${wd.pct}%）">
+                          <div class="gb-wd-track"><div class="gb-wd-fill ${isTop ? "is-top" : ""}" style="height:${wd.barPct}%;"></div></div>
+                          <span class="gb-wd-lbl ${isTop ? "is-top" : ""}">${escapeHtml(wd.label.replace("周", ""))}</span>
+                        </div>`;
+                      })
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
+        </div>
+
+        <div id="atlas-engine-partners" class="gb-card gb-atlas-engine ${activeTab !== "nebula" ? "is-narrow-hidden" : ""}">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+              <div>
+                <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">🤝 最默契 AI 搭子亲密度榜</div>
+                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">按真实历史互动消息量排序${deskMode ? "（已隐去个人随笔搭子）" : ""}</div>
+              </div>
+              <span class="gb-badge-sm" style="color:var(--fg-2);">${visiblePartners.length} 位活跃</span>
+            </div>
+
+            ${
+              visiblePartners.length
+                ? `<div class="gb-partner-list">
+                    ${visiblePartners
+                      .map(
+                        (p) => `<div class="gb-partner-row" title="${escapeHtml(p.name)} · 共 ${p.totalMsgs} 条对话（${p.userTurns} 轮提问 · 占 ${p.sharePct}%）">
+                          <span class="gb-partner-name">
+                            <span class="gb-partner-dot" style="background:${escapeHtml(p.color || "#F97316")};"></span>
+                            <span class="gb-partner-txt">${escapeHtml(p.name)}</span>
+                            ${p.archived ? `<span class="gb-partner-arch">归档</span>` : ""}
+                          </span>
+                          <div class="gb-partner-track">
+                            <div class="gb-partner-fill" style="width:${p.barPct}%;background:${escapeHtml(p.color || "#F97316")};"></div>
+                          </div>
+                          <span class="gb-partner-num">${p.totalMsgs}</span>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>`
+                : `<div style="padding:20px 12px;text-align:center;font-size:12px;color:var(--fg-3);border:1px dashed var(--bd);border-radius:10px;">与 AI 搭子开始对话后，这里会自动排布你的专属亲密度榜单</div>`
+            }
+          </div>
+
+          <div class="gb-dna-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:700;color:var(--fg-0);">🗣️ 提问表达 DNA</span>
+              <span class="gb-badge-sm" style="color:var(--accent);">${escapeHtml(dna.styleTag || "语料积累中")}</span>
+            </div>
+            ${
+              dna.totalCount > 0
+                ? `<div class="gb-dna-ribbon">
+                    <div style="width:${dna.shortPct}%;background:#F97316;" title="短促直给 (<40字)：${dna.shortPct}%（${dna.shortCount}轮）"></div>
+                    <div style="width:${dna.midPct}%;background:#6366F1;" title="中段拆解 (40-150字)：${dna.midPct}%（${dna.midCount}轮）"></div>
+                    <div style="width:${dna.longPct}%;background:#10B981;" title="深度长规格 (>150字)：${dna.longPct}%（${dna.longCount}轮）"></div>
+                  </div>
+                  <div class="gb-dna-legend">
+                    <span><i style="background:#F97316;"></i>短促 ${dna.shortPct}%</span>
+                    <span><i style="background:#6366F1;"></i>中段 ${dna.midPct}%</span>
+                    <span><i style="background:#10B981;"></i>长规格 ${dna.longPct}%</span>
+                    <span style="margin-left:auto;color:var(--fg-2);">追问率 ${dna.questionRatioPct}% · 均 ${dna.avgChars} 字</span>
+                  </div>`
+                : `<div style="font-size:11.5px;color:var(--fg-3);">积累几轮对话后自动解析你的指令长度与提问习惯</div>`
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDeepTelemetrySection(state) {
+  const cockpit = getEffectiveCockpit(state);
+  const deskMode = Boolean(state.atlasDeskCardMode || state.privacyMode);
+  const heat = cockpit.heatmap30d || { days: [], activeDays: 0, currentStreak: 0, longestStreak: 0 };
+  const mix = cockpit.modelAndToolMix || { tools: [], models: [], totalToolCalls: 0, totalModelCalls: 0 };
+  const keywords = cockpit.thinkingKeywords || [];
+  const insights = (cockpit.behavioralInsights || []).filter((i) => !deskMode || !i.isPersonal);
+
+  const rawStars = Array.isArray(cockpit.focusNebula?.stars) ? cockpit.focusNebula.stars : [];
+  const rawDormant = Array.isArray(cockpit.focusNebula?.dormantStars) ? cockpit.focusNebula.dormantStars : [];
+  const visibleStars = deskMode ? rawStars.filter((s) => !s.isPersonal) : rawStars;
+  const visibleDormant = deskMode ? [] : rawDormant;
+  const selStarId = state.atlasSelectedStarId || visibleStars[0]?.id || visibleDormant[0]?.id || "";
+  const selStar =
+    [...visibleStars, ...visibleDormant].find((s) => s.id === selStarId) || visibleStars[0] || visibleDormant[0] || null;
+
+  return `
+    <div id="atlas-deep-analytics" class="gb-atlas-deep-wrap">
+      <div class="gb-atlas-deep-grid">
+        <!-- 左卡：30 天心流热力图 + 跨工具 & 模型池偏好 -->
+        <div id="atlas-heatmap-card" class="gb-card gb-atlas-engine">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <div>
+                <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">🔥 近 30 天持续心流热力图</div>
+                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">合并本机全部 AI 协作与公开记录 · 圆点代表当日归档日记</div>
+              </div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <span class="gb-badge-sm" style="color:#F97316;font-weight:700;">活跃 ${heat.activeDays || 0}/30 天</span>
+                <span class="gb-badge-sm" style="color:#10B981;">最长连击 ${heat.longestStreak || 0} 天</span>
+              </div>
+            </div>
+
+            ${
+              Array.isArray(heat.days) && heat.days.length
+                ? `<div class="gb-heat-grid" aria-label="近30天活跃热力图">
+                    ${heat.days
+                      .map(
+                        (d) => `<div class="gb-heat-cell lv-${d.level || 0}" title="${escapeHtml(d.date)} (${escapeHtml(d.weekday)}) · ${d.count} 次活跃${d.hostSessions ? ` · ${d.hostSessions} 场跨工具会话` : ""}${d.hasDiary && !deskMode ? " · 含公开日记" : ""}">
+                          <span class="gb-heat-md">${escapeHtml(d.md.slice(3))}</span>
+                          ${d.hasDiary && !deskMode ? `<span class="gb-heat-diary-dot"></span>` : ""}
+                        </div>`
+                      )
+                      .join("")}
+                  </div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:10.8px;color:var(--fg-3);margin-top:7px;">
+                    <span>${escapeHtml(heat.days[0]?.date || "")} → ${escapeHtml(heat.days[heat.days.length - 1]?.date || "")}</span>
+                    <span style="display:inline-flex;align-items:center;gap:4px;">低 <i class="gb-heat-leg lv-0"></i><i class="gb-heat-leg lv-1"></i><i class="gb-heat-leg lv-2"></i><i class="gb-heat-leg lv-3"></i><i class="gb-heat-leg lv-4"></i> 高</span>
+                  </div>`
+                : `<div style="padding:14px;text-align:center;font-size:12px;color:var(--fg-3);border:1px dashed var(--bd);border-radius:10px;">近 30 天活跃热力图将在记录积累后自动点亮</div>`
+            }
+          </div>
+
+          <div class="gb-mix-section">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <span style="font-size:12.5px;font-weight:700;color:var(--fg-0);">🛠️ 跨工具生态与主力模型偏好</span>
+              ${
+                mix.totalToolCalls > 0
+                  ? `<span class="gb-badge-sm" style="color:#8B5CF6;font-family:ui-monospace,monospace;">${escapeHtml(formatCompactCount(mix.totalToolCalls))} 次工具调用</span>`
+                  : ""
+              }
+            </div>
+
+            ${
+              mix.tools.length
+                ? `<div class="gb-dna-ribbon" style="height:10px;margin-bottom:8px;">
+                    ${mix.tools
+                      .map(
+                        (t) => `<div style="width:${t.pct}%;background:${escapeHtml(t.color)};" title="${escapeHtml(t.name)}：${t.sessions} 场会话 · ${t.userTurns} 轮对话${t.toolCalls ? ` · ${t.toolCalls} 次工具调用` : ""}"></div>`
+                      )
+                      .join("")}
+                  </div>
+                  <div class="gb-mix-pills">
+                    ${mix.tools
+                      .map(
+                        (t) => `<span class="gb-mix-pill"><i style="background:${escapeHtml(t.color)};"></i><b>${escapeHtml(t.name)}</b> ${t.sessions}场 (${t.pct}%)</span>`
+                      )
+                      .join("")}
+                  </div>`
+                : `<div style="font-size:11.5px;color:var(--fg-3);">暂无跨工具会话统计${cockpit.telemetryPending ? "（后台预热中，稍后刷新即见）" : ""}</div>`
+            }
+
+            ${
+              mix.models.length
+                ? `<div class="gb-model-bars">
+                    ${mix.models
+                      .slice(0, 4)
+                      .map(
+                        (m) => `<div class="gb-model-row">
+                          <span class="gb-model-lbl">${escapeHtml(m.label)}</span>
+                          <div class="gb-model-track"><div class="gb-model-fill" style="width:${Math.max(4, m.pct)}%;background:${escapeHtml(m.color)};"></div></div>
+                          <span class="gb-model-num">${m.pct === 0 && m.calls > 0 ? "&lt;1%" : `${m.pct}%`} <small>(${escapeHtml(formatCompactCount(m.calls))})</small></span>
+                        </div>`
+                      )
+                      .join("")}
+                  </div>`
+                : ""
             }
           </div>
         </div>
 
-        <!-- 右擎：近 30 天心力引力星团 -->
-        <div id="atlas-engine-nebula" class="gb-card gb-atlas-engine ${activeTab !== "nebula" ? "is-narrow-hidden" : ""}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <div>
-              <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">🌌 近 30 天心力引力星团</div>
-              <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">球越大越亮 = 真实投入越多${visibleDormant.length ? " · 虚线环 = 待点亮目标" : ""}</div>
+        <!-- 右卡：高频思维关键词云 + 近 30 天心力聚焦星团 -->
+        <div id="atlas-engine-nebula" class="gb-card gb-atlas-engine">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px;">
+              <div>
+                <div style="font-size:13.5px;font-weight:800;color:var(--fg-0);">☁️ 高频思维关键词云</div>
+                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">从你真实公开提问与确认记忆提炼（严格隔离私密日记与自动简报）</div>
+              </div>
+              <span class="gb-badge-sm" style="color:var(--fg-2);">${keywords.length} 个实测热词</span>
             </div>
-            <span class="gb-badge-sm" style="color:var(--fg-2);">${deskMode ? "🛡️ 已隐去私密域" : "14天指数衰减"}</span>
+
+            ${
+              keywords.length
+                ? `<div id="atlas-keyword-cloud" class="gb-kw-cloud">
+                    ${keywords
+                      .map(
+                        (kw) => `<span class="gb-kw-tag tier-${kw.tier || 1}" style="--kw-col:${escapeHtml(kw.color || "#F97316")};" title="近期高频提及权重：${kw.count}">
+                          <span>${escapeHtml(kw.word)}</span>
+                          <span class="gb-kw-cnt">${kw.count}</span>
+                        </span>`
+                      )
+                      .join("")}
+                  </div>`
+                : `<div style="padding:14px;text-align:center;font-size:12px;color:var(--fg-3);border:1px dashed var(--bd);border-radius:10px;">多与 AI 搭子交流后，这里会自动浮现你的高频思考母题词云</div>`
+            }
           </div>
 
-          ${
-            visibleStars.length || visibleDormant.length
-              ? `<svg viewBox="0 0 380 206" style="width:100%;height:auto;max-height:206px;display:block;user-select:none;" aria-label="近30天心力引力星团图">
-                  <ellipse cx="176" cy="105" rx="92" ry="62" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7" />
-                  <ellipse cx="186" cy="105" rx="158" ry="88" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="2 4" opacity="0.45" />
-                  ${
-                    visibleStars.length >= 2
-                      ? visibleStars
-                          .slice(1)
-                          .map(
-                            (s) => `<line x1="${visibleStars[0].cx}" y1="${visibleStars[0].cy}" x2="${s.cx}" y2="${s.cy}" stroke="${escapeHtml(s.color)}" stroke-width="1.2" opacity="0.22" />`
-                          )
-                          .join("")
-                      : ""
-                  }
-                  ${visibleStars
-                    .map((s) => {
-                      const isSel = selStar?.id === s.id;
-                      return `<g data-nebula-star="${escapeHtml(s.id)}" data-star-detail="${escapeHtml(s.detail)}" style="cursor:pointer;">
-                        <circle cx="${s.cx}" cy="${s.cy}" r="${s.r + (isSel ? 8 : 4)}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.24" : "0.13"}" />
-                        <circle cx="${s.cx}" cy="${s.cy}" r="${s.r}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.88" : "0.74"}" stroke="${isSel ? "var(--fg-0)" : "none"}" stroke-width="1.6" />
-                        <text x="${s.cx}" y="${s.cy + 3}" text-anchor="middle" fill="#FFFFFF" font-size="${s.r >= 26 ? "11.5" : "10"}" font-weight="700">${s.sharePct}%</text>
-                        <text x="${s.cx}" y="${s.cy + s.r + 13}" text-anchor="middle" fill="var(--fg-0)" font-size="11" font-weight="${isSel ? "700" : "600"}">${escapeHtml(s.label)}</text>
-                      </g>`;
-                    })
-                    .join("")}
-                  ${visibleDormant
-                    .map((d) => {
-                      const isSel = selStar?.id === d.id;
-                      return `<g data-nebula-star="${escapeHtml(d.id)}" data-star-detail="${escapeHtml(d.detail)}" style="cursor:pointer;">
-                        <circle cx="${d.cx}" cy="${d.cy}" r="${d.r}" fill="var(--bg-2)" stroke="var(--fg-3)" stroke-width="1.6" stroke-dasharray="4 3" opacity="${isSel ? "1" : "0.8"}" />
-                        <text x="${d.cx}" y="${d.cy + 3.5}" text-anchor="middle" fill="var(--fg-2)" font-size="9.5">待点亮</text>
-                        <text x="${d.cx}" y="${d.cy + d.r + 13}" text-anchor="middle" fill="var(--fg-2)" font-size="10.5">${escapeHtml(d.label)}</text>
-                      </g>`;
-                    })
-                    .join("")}
-                </svg>`
-              : `<div style="height:170px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;border:1px dashed var(--bd);border-radius:12px;padding:12px;">
-                  <div style="font-size:12.5px;font-weight:700;color:var(--fg-1);">${deskMode ? "公开领域暂无足够近期记录" : "心力星团待点亮"}</div>
-                  <div style="font-size:11.5px;color:var(--fg-3);max-width:260px;line-height:1.5;">${deskMode ? "日常私密随笔已在工位名片态中自动隐藏" : "随日常对话、日记与看板积累，这里会自动凝聚出你真实投入心血的主题星球"}</div>
-                </div>`
-          }
+          <div class="gb-mix-section">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-size:12.5px;font-weight:700;color:var(--fg-0);">🌌 近 30 天心力聚焦星团</span>
+              <span class="gb-badge-sm" style="color:var(--fg-2);">${deskMode ? "🛡️ 已隐去私密域" : "14天衰减 · 点击下钻"}</span>
+            </div>
 
-          <div id="atlas-nebula-hint" style="font-size:11.2px;color:var(--fg-2);padding-top:6px;border-top:1px dashed var(--bd);line-height:1.45;">
-            ${selStar ? `📌 ${escapeHtml(selStar.detail)}` : "👆 点击任意主题星球可查看近 30 天真实留痕来源"}
+            ${
+              visibleStars.length || visibleDormant.length
+                ? `<svg viewBox="0 0 380 186" style="width:100%;height:auto;max-height:186px;display:block;user-select:none;" aria-label="近30天心力引力星团图">
+                    <ellipse cx="176" cy="95" rx="92" ry="56" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7" />
+                    <ellipse cx="186" cy="95" rx="158" ry="80" fill="none" stroke="var(--bd)" stroke-width="1" stroke-dasharray="2 4" opacity="0.45" />
+                    ${
+                      visibleStars.length >= 2
+                        ? visibleStars
+                            .slice(1)
+                            .map(
+                              (s) => `<line x1="${visibleStars[0].cx}" y1="${Math.min(156, s.cy - 8 + (visibleStars[0].cy - s.cy))}" x2="${s.cx}" y2="${Math.min(156, s.cy - 8)}" stroke="${escapeHtml(s.color)}" stroke-width="1.2" opacity="0.22" />`
+                            )
+                            .join("")
+                        : ""
+                    }
+                    ${visibleStars
+                      .map((s) => {
+                        const isSel = selStar?.id === s.id;
+                        const cy = Math.max(30, Math.min(148, Math.round((s.cy || 95) * 0.88)));
+                        const r = Math.max(15, Math.round((s.r || 22) * 0.9));
+                        return `<g data-nebula-star="${escapeHtml(s.id)}" data-star-detail="${escapeHtml(s.detail)}" style="cursor:pointer;">
+                          <circle cx="${s.cx}" cy="${cy}" r="${r + (isSel ? 7 : 4)}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.24" : "0.13"}" />
+                          <circle cx="${s.cx}" cy="${cy}" r="${r}" fill="${escapeHtml(s.color)}" opacity="${isSel ? "0.88" : "0.74"}" stroke="${isSel ? "var(--fg-0)" : "none"}" stroke-width="1.6" />
+                          <text x="${s.cx}" y="${cy + 3}" text-anchor="middle" fill="#FFFFFF" font-size="${r >= 24 ? "11" : "9.5"}" font-weight="700">${s.sharePct}%</text>
+                          <text x="${s.cx}" y="${cy + r + 12}" text-anchor="middle" fill="var(--fg-0)" font-size="10.5" font-weight="${isSel ? "700" : "600"}">${escapeHtml(s.label)}</text>
+                        </g>`;
+                      })
+                      .join("")}
+                    ${visibleDormant
+                      .map((d) => {
+                        const isSel = selStar?.id === d.id;
+                        const cy = Math.max(30, Math.min(148, Math.round((d.cy || 95) * 0.88)));
+                        return `<g data-nebula-star="${escapeHtml(d.id)}" data-star-detail="${escapeHtml(d.detail)}" style="cursor:pointer;">
+                          <circle cx="${d.cx}" cy="${cy}" r="16" fill="var(--bg-2)" stroke="var(--fg-3)" stroke-width="1.5" stroke-dasharray="4 3" opacity="${isSel ? "1" : "0.8"}" />
+                          <text x="${d.cx}" y="${cy + 3}" text-anchor="middle" fill="var(--fg-2)" font-size="9">待点亮</text>
+                          <text x="${d.cx}" y="${cy + 28}" text-anchor="middle" fill="var(--fg-2)" font-size="10">${escapeHtml(d.label)}</text>
+                        </g>`;
+                      })
+                      .join("")}
+                  </svg>
+                  <div id="atlas-nebula-hint" style="font-size:11.2px;color:var(--fg-2);margin-top:4px;line-height:1.45;">
+                    ${selStar ? `📌 ${escapeHtml(selStar.detail)}` : "👆 点击任意主题星球可查看近 30 天真实留痕来源"}
+                  </div>`
+                : `<div style="padding:14px;text-align:center;font-size:11.5px;color:var(--fg-3);border:1px dashed var(--bd);border-radius:10px;">${
+                    deskMode ? "日常私密随笔已在工位名片态中自动隐藏" : "随日常对话、日记与看板积累，这里会自动凝聚主题星团"
+                  }</div>`
+            }
           </div>
         </div>
       </div>
+
+      <!-- 数据素描洞察墙（4-6 条纯真实数据自动生成的硬核人物结论） -->
+      ${
+        insights.length
+          ? `<div id="atlas-insights-digest" class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <div style="font-size:14px;font-weight:800;color:var(--fg-0);">🧬 全景行为素描洞察</div>
+                  <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">全部由本机真实行为指标实时归纳，拒绝空洞星座式套话</div>
+                </div>
+                <span class="gb-badge-sm" style="color:var(--accent);">${insights.length} 维数据实证</span>
+              </div>
+              <div class="gb-atlas-insights-grid">
+                ${insights
+                  .map(
+                    (ins) => `<div class="gb-atlas-insight-card">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                        <span class="gb-insight-cat">${escapeHtml(ins.icon || "✨")} ${escapeHtml(ins.category || "")}</span>
+                        <span class="gb-insight-metric">${escapeHtml(ins.metric || "")}</span>
+                      </div>
+                      <div class="gb-insight-title">${escapeHtml(ins.title || "")}</div>
+                      <div class="gb-insight-desc">${escapeHtml(ins.detail || "")}</div>
+                    </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
     </div>
   `;
 }
@@ -257,25 +821,36 @@ function isStaleOver60Days(updatedAt) {
   return (Date.now() - ms) / 86_400_000 > 60;
 }
 
-function renderCapsuleUnit(secKey, it, state, revOpenMap) {
+function renderPortraitCardUnit(secKey, it, state, revOpenMap) {
   const isPattern = secKey === "patterns";
   const patternCount = isPattern && Number.isFinite(Number(it.count)) ? Number(it.count) : 0;
   const verifiedEvCount = (it.evidence || []).filter((e) => e?.verified === true).length;
+  const totalEvCount = (it.evidence || []).length;
   const isExpanded =
     state.atlasExpandedId === it.id ||
     state.atlasEditId === it.id ||
     Boolean(revOpenMap[it.id]);
   const secIcon = SECTION_ICON_MAP[secKey] || "user";
-  const dots = verifiedEvCount > 0 ? "●".repeat(Math.min(3, verifiedEvCount)) : "";
+  const secLbl = SECTION_LABEL_MAP[secKey] || "特质";
+  const [stIco, stLbl, stCol] = STATUS_BADGES[it.status] || STATUS_BADGES.active;
 
-  return `<div class="gb-capsule-unit ${isExpanded ? "is-open" : ""} ${it.privateOnly ? "gb-privacy-blur" : ""}">
-    <button type="button" class="gb-atlas-capsule ${isPattern ? "is-pattern" : ""} ${isExpanded ? "active" : ""}" data-cap-tog="${escapeHtml(it.id)}" title="点击展开详情、原文证据与校准操作">
-      <span style="color:${isPattern ? "#F59E0B" : "var(--accent)"};display:inline-flex;">${icon(secIcon, 12)}</span>
-      <span class="gb-capsule-title">${escapeHtml(it.title)}</span>
-      ${patternCount > 0 ? `<span class="gb-badge-sm" style="color:#F59E0B;border-color:rgba(245,158,11,0.4);padding:1px 6px;font-size:10.5px;">出现 ${patternCount} 次</span>` : ""}
-      ${!isPattern && dots ? `<span class="gb-capsule-dots" title="${verifiedEvCount} 条已核实原文">${dots}</span>` : ""}
-      ${it.privateOnly ? `<span style="color:var(--fg-3);display:inline-flex;" title="仅个人角色可见">${icon("lock", 11)}</span>` : ""}
-      ${it.status === "archived_past" ? `<span class="gb-badge-sm" style="font-size:10px;padding:0 5px;">以前</span>` : ""}
+  return `<div class="gb-portrait-unit ${isExpanded ? "is-open" : ""} ${it.privateOnly ? "gb-privacy-blur" : ""}">
+    <button type="button" class="gb-portrait-card ${isPattern ? "is-pattern" : ""} ${isExpanded ? "active" : ""}" data-cap-tog="${escapeHtml(it.id)}" title="点击展开完整原文实证、历史修订与校准操作">
+      <div class="gb-portrait-card-top">
+        <span class="gb-portrait-sec-pill" style="color:${isPattern ? "#F59E0B" : "var(--accent)"};">${icon(secIcon, 11)}<span>${escapeHtml(secLbl)}</span></span>
+        <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+          ${patternCount > 0 ? `<span class="gb-badge-sm" style="color:#F59E0B;border-color:rgba(245,158,11,0.45);padding:1px 6px;font-size:10px;">出现 ${patternCount} 次</span>` : ""}
+          ${verifiedEvCount > 0 ? `<span class="gb-badge-sm" style="color:#10B981;border-color:rgba(16,185,129,0.35);padding:1px 6px;font-size:10px;">✓ ${verifiedEvCount} 条实证</span>` : totalEvCount > 0 ? `<span class="gb-badge-sm" style="color:var(--fg-2);padding:1px 6px;font-size:10px;">${totalEvCount} 条引文</span>` : ""}
+          ${it.privateOnly ? `<span style="color:var(--fg-3);display:inline-flex;" title="仅个人角色可见">${icon("lock", 11)}</span>` : ""}
+          <span class="gb-badge-sm" style="color:${stCol};padding:1px 6px;font-size:10px;">${icon(stIco, 10)}<span>${stLbl}</span></span>
+        </div>
+      </div>
+      <div class="gb-portrait-card-title">${escapeHtml(it.title)}</div>
+      ${it.detail ? `<div class="gb-portrait-card-summary">${escapeHtml(it.detail)}</div>` : ""}
+      <div class="gb-portrait-card-foot">
+        <span>${it.updatedAt ? `更新于 ${escapeHtml(it.updatedAt)}` : "已生效"}</span>
+        <span style="color:var(--accent);font-weight:600;">${isExpanded ? "收起详情 ▲" : "查看实证 / 校准 ▼"}</span>
+      </div>
     </button>
     ${isExpanded ? `<div class="gb-capsule-drawer">${renderAtlasItemCard(secKey, it, state, revOpenMap)}</div>` : ""}
   </div>`;
@@ -736,8 +1311,11 @@ export function renderAtlasView(state) {
     })}</div>`;
   }
 
+  const cockpit = getEffectiveCockpit(state);
+  const arch = cockpit.archetype || {};
   const showPast = Boolean(state.atlasShowPast);
   const showTrash = Boolean(state.atlasShowTrash);
+  const showManage = Boolean(state.atlasManageOpen || showPast || showTrash || state.atlasAddMode);
   const showUnverified = Boolean(state.atlasShowUnverified);
   const revOpenMap = state.atlasRevOpenMap || {};
   const prop = atlas.pendingProposal;
@@ -749,33 +1327,45 @@ export function renderAtlasView(state) {
   const isEmptyAtlas = totalItems === 0 && !atlas.headline;
 
   return `
-    <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:20px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+    <div class="gb-stage-inner" style="display:flex;flex-direction:column;gap:16px;">
+      <!-- Clean Executive Header -->
+      <div class="gb-atlas-header">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
           <button type="button" id="btn-mobile-sb-open" class="gb-icon-btn gb-mobile-menu-btn" title="打开侧边栏" aria-label="打开侧边栏">${icon("panelOpen", 16)}</button>
           <div style="min-width:0;">
-            <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:700;">${icon("user", 20)}<span>我的画像</span></h1>
-            <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;">仅注入你已确认或校准的条目给 AI 伙伴；每条都附本地原文核验状态</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h1 class="gb-row-inline" style="margin:0;font-size:20px;font-weight:800;">${icon("user", 20)}<span>我的画像</span></h1>
+              <span class="gb-badge-sm" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));font-weight:700;">${escapeHtml(arch.badge || "🧭 协作基线")} · ${escapeHtml(arch.title || "")}</span>
+            </div>
+            <div style="font-size:12px;color:var(--fg-2);margin-top:4px;line-height:1.45;">${escapeHtml(arch.subtitle || "仅注入你已确认或校准的条目给 AI 伙伴；全部图表均由本机真实行为实测生成")}</div>
           </div>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div class="gb-atlas-header-actions">
           <button type="button" id="atlas-tog-desk-card" class="gb-btn ${state.atlasDeskCardMode ? "active" : ""}" style="${state.atlasDeskCardMode ? "border-color:var(--accent);color:var(--accent);" : ""}" title="工位演示或投屏时一键隐去私密星团与个人卡点">
             ${icon(state.atlasDeskCardMode ? "shield" : "eye", 14)}<span>${state.atlasDeskCardMode ? "退出名片态" : "🪪 工位名片态"}</span>
           </button>
           <button type="button" id="atlas-copy-desk-card" class="gb-btn" title="复制100%脱敏的《个人协作说明书》发给同事">
             ${icon("copy", 14)}<span>复制说明书</span>
           </button>
-          <button type="button" id="atlas-tog-trash" class="gb-btn">${icon("clock", 14)}<span>${showTrash ? "收起回收站" : `回收站 (${deletedItems.length})`}</span></button>
-          <button type="button" id="atlas-tog-past" class="gb-btn">${icon(showPast ? "eyeOff" : "clock", 14)}<span>${showPast ? "隐藏以前的记录" : "查看以前"}</span></button>
-          <button type="button" id="atlas-add-open" class="gb-btn">${icon("plus", 14)}<span>手动添一条</span></button>
-          <button type="button" id="atlas-detect-patterns" class="gb-btn" ${state.atlasPatternsLoading ? "disabled" : ""}>
-            ${icon("search", 14)}<span>${state.atlasPatternsLoading ? "正在检测本月卡点…" : "检测本月重复卡点"}</span>
+          <button type="button" id="atlas-tog-manage" class="gb-btn ${showManage ? "active" : ""}" title="展开手动添加、卡点检测、历史记录与回收站">
+            ${icon("sliders", 14)}<span>${showManage ? "收起管理" : "管理"}</span>
           </button>
           <button type="button" id="atlas-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>
-            ${icon("refresh", 14)}<span>${state.atlasLoading ? "正在整理最近记录…" : "更新画像"}</span>
+            ${icon("refresh", 14)}<span>${state.atlasLoading ? "正在整理记录…" : "更新画像"}</span>
           </button>
         </div>
       </div>
+
+      ${
+        showManage
+          ? `<div id="atlas-manage-bar" class="gb-atlas-manage-bar">
+              <button type="button" id="atlas-add-open" class="gb-mini-btn ${state.atlasAddMode ? "active" : ""}">${icon("plus", 12)}<span>手动添一条</span></button>
+              <button type="button" id="atlas-detect-patterns" class="gb-mini-btn" ${state.atlasPatternsLoading ? "disabled" : ""}>${icon("search", 12)}<span>${state.atlasPatternsLoading ? "正在检测本月卡点…" : "检测本月重复卡点"}</span></button>
+              <button type="button" id="atlas-tog-past" class="gb-mini-btn ${showPast ? "active" : ""}">${icon(showPast ? "eyeOff" : "clock", 12)}<span>${showPast ? "隐藏以前记录" : "查看以前"}</span></button>
+              <button type="button" id="atlas-tog-trash" class="gb-mini-btn ${showTrash ? "active" : ""}">${icon("clock", 12)}<span>${showTrash ? "收起回收站" : `回收站 (${deletedItems.length})`}</span></button>
+            </div>`
+          : ""
+      }
 
       ${
         state.atlasError
@@ -789,22 +1379,24 @@ export function renderAtlasView(state) {
           : ""
       }
 
+      <!-- 上半区：4-KPI + 六维雷达 + 粗占比倾向 + 24h脑力生物钟 + 搭子榜 & DNA -->
       ${renderAtlasCockpit(state)}
 
+      <!-- 中段镜像总结 / 空态提示 -->
       ${
         isEmptyAtlas
           ? `<div class="gb-card gb-privacy-blur" style="background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 40%,var(--bd));display:flex;flex-direction:column;gap:10px;">
               <div style="font-size:12px;font-weight:700;color:var(--accent);">尚未建立个人画像（真实空态 · 零预置模板）</div>
-              <div style="font-size:13.5px;line-height:1.65;color:var(--fg-1);">为了确保认知真实性，系统不会预先编造任何性格标签或假引文。你可以先拨动上方滑块定下配合脾气，或写几篇日记后点击「更新画像」，也可直接手动添一条真实记录。</div>
+              <div style="font-size:13.5px;line-height:1.65;color:var(--fg-1);">为了确保认知真实性，系统不会预先编造任何性格标签或假引文。你可以先点击上方「校准调教 AI」定下配合脾气，或写几篇日记后点击「更新画像」，也可直接手动添一条真实记录。</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button type="button" id="atlas-empty-add" class="gb-btn">${icon("plus", 14)}<span>手动添第一条</span></button>
                 <button type="button" id="atlas-empty-propose" class="gb-btn gb-btn-primary" ${state.atlasLoading ? "disabled" : ""}>${icon("sparkles", 14)}<span>从近期记录整理</span></button>
               </div>
             </div>`
           : atlas.headline
-          ? `<div class="gb-card gb-privacy-blur" style="padding:11px 15px;background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 36%,var(--bd));display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-              <div style="font-size:13.2px;font-weight:600;line-height:1.55;flex:1;min-width:200px;">🪞 ${escapeHtml(atlas.headline)}</div>
-              <span style="font-size:11px;color:var(--fg-3);flex-shrink:0;">更新于 ${escapeHtml(atlas.updatedAt || "近期")}</span>
+          ? `<div class="gb-card gb-privacy-blur" style="padding:12px 16px;background:linear-gradient(135deg,var(--accent-soft),var(--bg-2));border-color:color-mix(in srgb,var(--accent) 36%,var(--bd));display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div style="font-size:13.5px;font-weight:700;line-height:1.55;flex:1;min-width:200px;">🪞 ${escapeHtml(atlas.headline)}</div>
+              <span style="font-size:11px;color:var(--fg-3);flex-shrink:0;">画像更新于 ${escapeHtml(atlas.updatedAt || "近期")}</span>
             </div>`
           : ""
       }
@@ -884,6 +1476,10 @@ export function renderAtlasView(state) {
           : ""
       }
 
+      <!-- 下半区 I：30天心流热力图 + 跨工具/模型生态 + 高频思维词云 + 心力星团 + 数据素描洞察墙 -->
+      ${renderDeepTelemetrySection(state)}
+
+      <!-- 下半区 II：立体人物志档案卡片墙（丰富直观呈现） + 重复卡点模式 -->
       ${(() => {
         const deskMode = Boolean(state.atlasDeskCardMode);
         const secFilter = state.atlasSecFilter || "all";
@@ -918,17 +1514,17 @@ export function renderAtlasView(state) {
         const allPat = atlas.sections?.[patKey] || [];
         const patItems = showPast ? allPat : allPat.filter((x) => x.status !== "archived_past");
 
-        return `<div class="gb-atlas-capsule-wall">
-          <div class="gb-card" style="display:flex;flex-direction:column;gap:11px;">
+        return `<div class="gb-atlas-portrait-section">
+          <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
-                <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon("compass", 15)}<span>核心信条与偏好胶囊（${flatBeliefs.length}）</span></div>
-                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">一行一词条高密度总览 · 点击任意胶囊展开原文实证与校准</div>
+                <div class="gb-row-inline" style="font-weight:800;font-size:14px;">${icon("compass", 16)}<span>立体人物志档案（${flatBeliefs.length}）</span></div>
+                <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">性格底色、做事原则、审美偏好与阶段演进全景展示 · 点击任意卡片下钻原文实证与校准</div>
               </div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;">
                 ${[["all", "全部"], ...SECTION_META.map(([k, _i, l]) => [k, l])]
                   .map(
-                    ([k, lbl]) => `<button type="button" class="gb-mini-btn ${secFilter === k ? "active" : ""}" data-atlas-sec-filt="${k}" style="padding:2px 8px;font-size:11px;${secFilter === k ? "border-color:var(--accent);color:var(--accent);" : ""}">${lbl}</button>`
+                    ([k, lbl]) => `<button type="button" class="gb-mini-btn ${secFilter === k ? "active" : ""}" data-atlas-sec-filt="${k}" style="padding:3px 9px;font-size:11.2px;${secFilter === k ? "border-color:var(--accent);color:var(--accent);font-weight:700;" : ""}">${lbl}</button>`
                   )
                   .join("")}
               </div>
@@ -936,20 +1532,20 @@ export function renderAtlasView(state) {
 
             ${
               activeTop.length
-                ? `<div class="gb-capsule-list">
-                    ${activeTop.map(({ secKey, it }) => renderCapsuleUnit(secKey, it, state, revOpenMap)).join("")}
+                ? `<div class="gb-portrait-grid">
+                    ${activeTop.map(({ secKey, it }) => renderPortraitCardUnit(secKey, it, state, revOpenMap)).join("")}
                   </div>`
-                : `<div style="padding:16px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">当前分类下暂无词条，可点击右上角「手动添一条」或「更新画像」提取</div>`
+                : `<div style="padding:16px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">当前分类下暂无词条，可点击右上角「管理 → 手动添一条」或「更新画像」提取</div>`
             }
 
             ${
               staleOverflow.length
-                ? `<div style="padding-top:6px;border-top:1px dashed var(--bd);display:flex;justify-content:space-between;align-items:center;">
-                    <span style="font-size:11.2px;color:var(--fg-3);">📦 另有 ${staleOverflow.length} 条超过 60 天未新触发的历史沉淀词条已折叠</span>
+                ? `<div style="padding-top:8px;border-top:1px dashed var(--bd);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:11.5px;color:var(--fg-3);">📦 另有 ${staleOverflow.length} 条超过 60 天未新触发的历史沉淀词条已折叠</span>
                     <button type="button" id="atlas-tog-stale" class="gb-mini-btn">展开历史沉淀</button>
                   </div>`
                 : state.atlasShowStale
-                ? `<div style="padding-top:6px;border-top:1px dashed var(--bd);display:flex;justify-content:flex-end;">
+                ? `<div style="padding-top:8px;border-top:1px dashed var(--bd);display:flex;justify-content:flex-end;">
                     <button type="button" id="atlas-tog-stale" class="gb-mini-btn">收起超 60 天旧词条</button>
                   </div>`
                 : ""
@@ -959,8 +1555,8 @@ export function renderAtlasView(state) {
           <div id="atlas-patterns-card" class="gb-card" style="display:flex;flex-direction:column;gap:11px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
-                <div class="gb-row-inline" style="font-weight:700;font-size:13.5px;">${icon(patIcon, 15)}<span>${patTitle}</span></div>
-                <div style="font-size:11.2px;color:var(--fg-3);margin-top:2px;">跨记录重复 ≥ 3 次的惯性阻力 · 点击胶囊查看实证</div>
+                <div class="gb-row-inline" style="font-weight:800;font-size:13.5px;">${icon(patIcon, 15)}<span>${patTitle}</span></div>
+                <div style="font-size:11.5px;color:var(--fg-3);margin-top:2px;">跨记录重复 ≥ 3 次的惯性阻力 · 点击卡片查看原文实证与复盘</div>
               </div>
               ${!deskMode ? `<button type="button" id="atlas-patterns-scan" class="gb-mini-btn" ${state.atlasPatternsLoading ? "disabled" : ""}>${icon("search", 12)}<span>${state.atlasPatternsLoading ? "检测中…" : "扫描本月"}</span></button>` : ""}
             </div>
@@ -968,8 +1564,8 @@ export function renderAtlasView(state) {
               deskMode
                 ? `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">🛡️ 工位名片态已自动隐去个人卡点与脆弱性复盘细节</div>`
                 : patItems.length
-                ? `<div class="gb-capsule-list">
-                    ${patItems.map((it) => renderCapsuleUnit(patKey, it, state, revOpenMap)).join("")}
+                ? `<div class="gb-portrait-grid">
+                    ${patItems.map((it) => renderPortraitCardUnit(patKey, it, state, revOpenMap)).join("")}
                   </div>`
                 : `<div style="padding:14px;text-align:center;color:var(--fg-3);font-size:12px;border:1px dashed var(--bd);border-radius:10px;">暂无已确认的重复卡点模式。点击「扫描本月」可从真实日记与复盘中检出出现 ≥ 3 次的阻力点。</div>`
             }
@@ -977,6 +1573,7 @@ export function renderAtlasView(state) {
         </div>`;
       })()}
 
+      <!-- 下半区 III：承诺履约校准 & 月度演进时间线 -->
       ${renderCalibrationAndWvaPanel(state)}
       <div class="gb-card" style="display:flex;flex-direction:column;gap:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
@@ -1100,6 +1697,14 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     renderMain();
     showToast(state.atlasDeskCardMode ? "🪪 已切换至工位名片态（私密星团与个人卡点已隐去）" : "👁️ 已恢复完整画像自省视图");
   });
+  host.querySelector("#atlas-tog-manage")?.addEventListener("click", () => {
+    state.atlasManageOpen = !state.atlasManageOpen;
+    renderMain();
+  });
+  host.querySelector("#atlas-tog-tune")?.addEventListener("click", () => {
+    state.atlasTuneMode = !state.atlasTuneMode;
+    renderMain();
+  });
   host.querySelector("#atlas-copy-desk-card")?.addEventListener("click", async () => {
     const cockpit = getEffectiveCockpit(state);
     const manual = cockpit.shareManualText || `🪪【个人协作说明书】\n${cockpit.archetype?.badge || ""} · ${cockpit.archetype?.title || ""}`;
@@ -1121,6 +1726,8 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
     inp.addEventListener("input", () => {
       const val = Number(inp.value || 0);
       const pct = Math.max(2.5, Math.min(97.5, (val + 100) / 2));
+      const leftPct = Math.max(5, Math.min(95, Math.round((100 - val) / 2)));
+      const rightPct = 100 - leftPct;
       const fillEl = host.querySelector(`[data-tendency-fill="${axisId}"]`);
       const handleEl = host.querySelector(`[data-tendency-handle="${axisId}"]`);
       const leftPole = host.querySelector(`[data-pole-left="${axisId}"]`);
@@ -1131,10 +1738,16 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
         fillEl.style.width = `${Math.abs(pct - 50).toFixed(1)}%`;
       }
       if (handleEl) handleEl.style.left = `${pct.toFixed(1)}%`;
-      if (leftPole) leftPole.classList.toggle("is-lean", val < -8);
-      if (rightPole) rightPole.classList.toggle("is-lean", val > 8);
+      if (leftPole) {
+        leftPole.classList.toggle("is-lean", val < -8);
+        leftPole.textContent = leftPole.textContent.replace(/^\d+%/, `${leftPct}%`);
+      }
+      if (rightPole) {
+        rightPole.classList.toggle("is-lean", val > 8);
+        rightPole.textContent = rightPole.textContent.replace(/\d+%$/, `${rightPct}%`);
+      }
       if (hintEl && inp.dataset.axisReason) {
-        hintEl.textContent = `🎚️ 正在调节 · ${inp.dataset.axisReason}`;
+        hintEl.textContent = `🎚️ 正在调节（${leftPct}% / ${rightPct}%） · ${inp.dataset.axisReason}`;
       }
     });
     inp.addEventListener("change", async () => {
@@ -1255,7 +1868,7 @@ export function bindAtlasView({ app, state, renderMain, openDrawerFor, selectThr
       if (Array.isArray(sc.evolution)) state.atlasEvolution = sc.evolution;
       state.pendingAtlasCount = state.atlas?.pendingProposal?.changes?.length || 0;
       const cnt = Array.isArray(sc.patterns) ? sc.patterns.length : 0;
-      showToast(cnt > 0 ? `🔄 检出 ${cnt} 条跨记录重复卡点（已加入上方待确认列表）` : (sc.message || "本月暂未发现出现 ≥ 3 次的重复卡点"));
+      showToast(cnt > 0 ? `🔄 检出 ${cnt} 条跨记录重复卡点（已加入上方待确认列表）` : sc.message || "本月暂未发现出现 ≥ 3 次的重复卡点");
     } finally {
       state.atlasPatternsLoading = false;
       renderMain();

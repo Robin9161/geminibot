@@ -108,13 +108,34 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
         nowMs,
       });
 
-      // 私密日记标签绝不可泄漏进星团
+      // 私密日记标签绝不可泄漏进星团与关键词云
       const starLabels = cockpit.focusNebula.stars.map((s) => s.label);
       assert.ok(starLabels.some((l) => l.includes("产品交互打磨") || l.includes("选题")));
       assert.equal(
         starLabels.some((l) => l.includes("绝密薪资谈判")),
         false,
         "private: true 私密日记标签严禁进入心力星团"
+      );
+      const kwWords = (cockpit.thinkingKeywords || []).map((k) => k.word);
+      assert.equal(
+        kwWords.some((w) => w.includes("绝密") || w.includes("薪资")),
+        false,
+        "private: true 私密日记词汇严禁泄漏进高频思维关键词云"
+      );
+
+      // v6.5 全景画像新字段完备性验证：KPI、六维雷达、粗占比百分比、24h 脑力钟、搭子榜、表达 DNA、30天热力图、洞察墙
+      assert.equal(cockpit.radarAxes.length, 6);
+      assert.ok(cockpit.radarSummary.overallScore >= 40 && cockpit.radarSummary.overallScore <= 96);
+      assert.equal(cockpit.brainClock.hours24.length, 24);
+      assert.equal(cockpit.brainClock.weekdayBuckets.length, 7);
+      assert.equal(cockpit.heatmap30d.days.length, 30);
+      assert.ok(cockpit.partnerRanking.length >= 1 && cockpit.partnerRanking[0].name === "选题师");
+      assert.ok(cockpit.expressionDna.totalCount >= 6);
+      assert.ok(Array.isArray(cockpit.behavioralInsights) && cockpit.behavioralInsights.length >= 3);
+      assert.equal(
+        cockpit.tendencyAxes.every((a) => a.leftPct + a.rightPct === 100),
+        true,
+        "四轴倾向占比左右相加必须严格等于 100%"
       );
 
       // 悬空承诺应成为待点亮暗星
@@ -200,6 +221,28 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
         atlasVisualCockpit: {
           archetype: { badge: "⚡ 锋芒求真派", title: "快刀证伪的破局匠人", subtitle: "测试副标题" },
           hasUserTendencies: false,
+          kpis: {
+            totalSessions: 42,
+            hostSessionCount: 30,
+            gbThreadCount: 12,
+            totalUserTurns: 240,
+            totalUserChars: 18500,
+            avgCharsPerTurn: 77,
+            peakHourLabel: "16:00",
+            peakPeriodLabel: "午后",
+            secondaryPeakLabel: "23:00 夜间二峰",
+            topPartnerName: "选题师",
+            topPartnerMsgs: 124,
+          },
+          radarAxes: [
+            { id: "logic", label: "第一性逻辑", score: 91, reason: "测试" },
+            { id: "concise", label: "凝练直给", score: 83, reason: "测试" },
+            { id: "iteration", label: "快刀迭代", score: 86, reason: "测试" },
+            { id: "aesthetic", label: "视觉审美", score: 84, reason: "测试" },
+            { id: "leverage", label: "工具杠杆", score: 89, reason: "测试" },
+            { id: "consistency", label: "深耕连续", score: 78, reason: "测试" },
+          ],
+          radarSummary: { overallScore: 85, strongAxisLabel: "第一性逻辑", growthAxisLabel: "深耕连续" },
           tendencyAxes: [
             {
               id: "granularity",
@@ -209,9 +252,48 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
               color: "#F97316",
               effectiveVal: -50,
               observedVal: -50,
+              leftPct: 75,
+              rightPct: 25,
+              dominantSide: "left",
+              dominantPct: 75,
               hasDriftAnchor: false,
               evidenceReason: "实测偏直奔结论",
             },
+          ],
+          brainClock: {
+            timezone: "Asia/Shanghai",
+            timezoneLabel: "北京时间",
+            hours24: [4, 2, 0, 0, 0, 0, 0, 0, 0, 2, 8, 12, 6, 20, 18, 10, 28, 14, 6, 2, 4, 10, 14, 16],
+            totalSamples: 176,
+            peakHour: 16,
+            rhythmBadge: "午后 + 深夜双峰型",
+            rhythmDesc: "16:00 达到全天主峰",
+            weekdayBuckets: [
+              { dayIndex: 0, label: "周一", count: 30, pct: 20, barPct: 75 },
+              { dayIndex: 1, label: "周二", count: 40, pct: 27, barPct: 100 },
+            ],
+            peakWeekdayLabel: "周二",
+          },
+          partnerRanking: [
+            { id: "b1", name: "选题师", color: "#F97316", totalMsgs: 124, userTurns: 25, sharePct: 60, barPct: 100, isPersonal: false },
+            { id: "b2", name: "日记师", color: "#EC4899", totalMsgs: 82, userTurns: 20, sharePct: 40, barPct: 66, isPersonal: true },
+          ],
+          expressionDna: { shortCount: 70, midCount: 20, longCount: 10, totalCount: 100, shortPct: 70, midPct: 20, longPct: 10, avgChars: 77, questionRatioPct: 32, styleTag: "高节奏短指令指挥官" },
+          heatmap30d: {
+            days: [{ date: "2026-12-09", md: "12-09", weekday: "周三", count: 12, level: 4, hasDiary: true }],
+            activeDays: 22,
+            currentStreak: 6,
+            longestStreak: 11,
+          },
+          modelAndToolMix: {
+            tools: [{ name: "Antigravity", sessions: 30, userTurns: 200, toolCalls: 4200, pct: 71, color: "#F97316" }],
+            models: [{ pool: "claude", label: "Claude 系列", calls: 3000, pct: 75, color: "#8B5CF6" }],
+            totalToolCalls: 4200,
+            totalModelCalls: 4000,
+          },
+          thinkingKeywords: [{ word: "第一性原理", count: 24, tier: 4, color: "#F97316" }],
+          behavioralInsights: [
+            { id: "ins-1", icon: "⏰", category: "脑力节律", title: "午后 + 深夜双峰型", detail: "16:00 专注主峰", metric: "16:00 巅峰", isPersonal: false },
           ],
           focusNebula: {
             totalSamples: 20,
@@ -250,19 +332,29 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
 
       renderMain();
 
-      // (a) 默认高密度胶囊态：前 12 条展示，超 60 天的第 13、14 条自动折叠进 #atlas-tog-stale，且未点击前不铺开长详情
+      // (a) 默认全景数据展示：4-KPI、六维雷达、粗占比条、30天热力图、词云、数据洞察墙、立体人物志摘要卡片与 60 天新陈代谢折叠
+      assert.ok(host.querySelector("#atlas-kpi-strip"), "顶部应渲染 4-KPI 个人数字名片条");
+      assert.ok(host.querySelector("#atlas-engine-radar svg"), "应渲染六维思考与协作雷达 SVG");
+      assert.ok(host.querySelector("#atlas-heatmap-card"), "底部应渲染 30 天心流热力图与跨工具生态卡");
+      assert.ok(host.querySelector("#atlas-keyword-cloud"), "底部应渲染高频思维关键词云");
+      assert.ok(host.querySelector("#atlas-insights-digest"), "底部应渲染数据素描洞察墙");
       assert.ok(host.querySelector("#atlas-tog-stale"), "超过 12 条且超 60 天的旧词条应自动折叠");
       assert.equal(host.textContent.includes("信条词条-13"), false);
-      assert.equal(host.textContent.includes("详细展开说明-1"), false, "胶囊未点击前不应平铺长文详情");
+      assert.equal(host.textContent.includes("详细展开说明-1"), true, "底部人物志卡片应直观展示精炼摘要");
+      assert.equal(Boolean(host.querySelector('[data-at-edit="tr-1"]')), false, "未点击卡片前不平铺编辑校准操作栏");
 
-      // (b) 点击胶囊 tr-1 -> 原地抽屉展开详情；再点收起
+      // (b) 点击人物志卡片 tr-1 -> 原地展开原文实证与校准操作抽屉；再点收起
       host.querySelector('[data-cap-tog="tr-1"]').click();
-      assert.equal(host.textContent.includes("详细展开说明-1"), true, "点击胶囊后应原地展开详情与实证抽屉");
+      assert.equal(Boolean(host.querySelector('[data-at-edit="tr-1"]')), true, "点击卡片后应展开实证与校准操作抽屉");
       host.querySelector('[data-cap-tog="tr-1"]').click();
-      assert.equal(host.textContent.includes("详细展开说明-1"), false, "再次点击胶囊应收起抽屉");
+      assert.equal(Boolean(host.querySelector('[data-at-edit="tr-1"]')), false, "再次点击卡片应收起操作抽屉");
 
-      // (c) 拖动滑块触发 set_tendencies 实时落盘
+      // (c) 浏览态默认渲染清晰百分比占比条；点击「校准调教 AI」后切入可拖拽滑块并触发 set_tendencies 实时落盘
+      assert.ok(host.querySelector('[data-ratio-row="granularity"]'), "默认浏览态应渲染粗占比分布条");
+      assert.equal(host.querySelector('[data-tendency-axis="granularity"]'), null, "默认浏览态不直接裸露设置滑块");
+      host.querySelector("#atlas-tog-tune").click();
       const rangeEl = host.querySelector('[data-tendency-axis="granularity"]');
+      assert.ok(rangeEl, "开启调教模式后应出现可拖拽滑块");
       rangeEl.value = "-80";
       rangeEl.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
       rangeEl.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
@@ -270,7 +362,12 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
       assert.equal(rpcCalls[0]?.args?.action, "set_tendencies");
       assert.equal(rpcCalls[0]?.args?.tendencies?.granularity, -80);
 
-      // (d) 开启「🪪 工位名片态」：自动隐去私密星团、待点亮暗星、仅个人胶囊与个人卡点细节
+      // (d) 顶栏折叠管理抽屉一键展开「手动添一条 / 回收站」
+      assert.equal(host.querySelector("#atlas-manage-bar"), null);
+      host.querySelector("#atlas-tog-manage").click();
+      assert.ok(host.querySelector("#atlas-manage-bar"), "点击管理按钮应展开低频操作工具条");
+
+      // (e) 开启「🪪 工位名片态」：自动隐去私密星团、待点亮暗星、私密搭子、仅个人卡片与个人卡点细节
       assert.equal(host.textContent.includes("日常思考随笔"), true);
       assert.equal(host.textContent.includes("大步发散导致返工"), true);
       host.querySelector("#atlas-tog-desk-card").click();
@@ -281,11 +378,11 @@ describe("Phase 14 — 极简双擎画像舱（4轴协作脾气拔河尺 + 30天
       assert.equal(host.textContent.includes("大步发散导致返工"), false, "工位名片态应隐去个人卡点细节");
       assert.equal(host.textContent.includes("产品工程打磨"), true, "公开主线星团继续正常展示");
 
-      // (e) 窄栏顶部分页切换器
+      // (f) 窄栏顶部分页切换器
       host.querySelector('[data-cockpit-tab="nebula"]').click();
       assert.equal(state.atlasCockpitTab, "nebula");
       assert.equal(host.querySelector("#atlas-engine-sliders").classList.contains("is-narrow-hidden"), true);
-      assert.equal(host.querySelector("#atlas-engine-nebula").classList.contains("is-narrow-hidden"), false);
+      assert.equal(host.querySelector("#atlas-engine-clock").classList.contains("is-narrow-hidden"), false);
     } finally {
       if (prevWin === undefined) delete globalThis.window;
       else globalThis.window = prevWin;

@@ -86,6 +86,7 @@ import {
   listAtlasSnapshots,
   loadPersonaAtlas,
   markAtlasAutoProposeDate,
+  prewarmAtlasHostTelemetry,
   saveAtlasSnapshot,
   saveOnboardingInterviewToAtlas,
   savePersonaAtlas,
@@ -879,6 +880,7 @@ setTimeout(() => {
   if (process.env.GEMINIBOT_DISABLE_HOST_LOG_SCAN === "1") return;
   if (store.studio?.aiWorkReview?.enabled === false) return;
   void computeAiWorkTierCard({ days: 7, store }).catch(() => {});
+  void prewarmAtlasHostTelemetry({ store, threads }).catch(() => {});
 }, 1_200).unref();
 
 setTimeout(async () => {
@@ -2395,7 +2397,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         reset: action === "reset_tendencies",
       });
       clusterRuntime.markDirtyRelPaths("state/persona-atlas.json");
-      const visualCockpit = await buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null);
+      const visualCockpit = await buildAtlasVisualCockpit({ store, atlas, threads, hostScanWaitMs: 0 }).catch(() => null);
       return ok({
         ok: true,
         atlas,
@@ -2439,14 +2441,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const atlas = await applyAtlasProposal(store, args);
       const [snapshots, visualCockpit] = await Promise.all([
         listAtlasSnapshots(),
-        buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null),
+        buildAtlasVisualCockpit({ store, atlas, threads, hostScanWaitMs: 0 }).catch(() => null),
       ]);
       return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots), ...(visualCockpit ? { visualCockpit } : {}) });
     }
     const atlas = await calibrateAtlasItem(store, args);
     const [snapshots, visualCockpit] = await Promise.all([
       listAtlasSnapshots(),
-      buildAtlasVisualCockpit({ store, atlas, threads }).catch(() => null),
+      buildAtlasVisualCockpit({ store, atlas, threads, hostScanWaitMs: 0 }).catch(() => null),
     ]);
     return ok({ ok: true, atlas, snapshots, evolution: computeAtlasEvolution(snapshots), ...(visualCockpit ? { visualCockpit } : {}) });
   }
