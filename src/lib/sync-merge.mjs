@@ -43,7 +43,7 @@ export function isWindowsUnsafeOrNoisePath(relPath) {
 }
 
 export function isConflictRelPath(relPath) {
-  return /\.conflict-[^/]+$/i.test(normalizeSyncRelPath(relPath));
+  return /\.(?:sync-)?conflict-[^/]+$/i.test(normalizeSyncRelPath(relPath));
 }
 
 export function isTextSyncRelPath(relPath) {

@@ -4,6 +4,23 @@
 
 ---
 
+## [6.6.2] - 2026-12-13
+
+### AI 复盘异步防超时、双端共享库实时/手动同步与冲突免疫
+- **AI 协作复盘异步后台生成与超时透传（`src/server-src.mjs`、`src/lib/tool-schema.mjs`、`src/lib/tools-manifest.mjs`、`src/ui/api.js`、`src/view-calendar.js`、`src/view-today.js`）**：
+  - `ai_work_generate` 支持 `async: true` 后台执行与同日并发防重，新增 `ai_work_generate_status` 查询实时阶段与结果；前端封装 `runAsyncAiWorkGenerate` 轮询进度，彻底消除 MCP 客户端/宿主机 60 秒 `Request timed out`。
+  - `callTool` 支持 `timeoutMs` 透传，为 `sync_now`、`digest_generate`、`narrative`、`catchup_digest` 等长耗时请求放宽超时。
+- **双设备共用共享库：上线自动同步 + 全局一键手动同步（`src/lib/cluster-runtime.mjs`、`src/server-src.mjs`、`src/ui/sidebar.js`、`src/client.js`、`src/view-calendar.js`）**：
+  - `clusterRuntime.start()` 首次心跳就绪后立即执行一次上线全量双向同步（并在同步前自动增量补采本机近 7 天快照），不再干等 60 秒。
+  - 侧边栏底部在线状态旁新增一键「同步」按钮，支持任意页面手动触发整库双向无损同步并自动刷新当前激活视图与 FTS5 索引。
+  - 复盘页「双端同步」（`ai_work_sync_snapshot`）在采集本机快照后立即联动 `clusterRuntime.syncNow()` 拉取另一台设备的最新快照与复盘。
+- **冲突副本全面屏蔽、快照防缩水与 SMB 锁加固（`src/lib/sync-merge.mjs`、`src/lib/sync-engine.mjs`、`src/nas-sync.mjs`、`src/ai-work-review-store.mjs`、`src/lib/storage.mjs`）**：
+  - `isConflictRelPath` 与 `shouldSkipSyncPath` 同时识别并跳过 `.conflict-*` 与 Syncthing `.sync-conflict-*` 副本；`listAiWorkReviews` 严格匹配 `YYYY-MM-DD.md` 并按日期去重，杜绝趋势图重复日期。
+  - 本机 AI 快照导出改为与已有磁盘快照按 `tool::sessionId` 并集合并，避免重扫导致历史会话缩水丢失。
+  - `withFileLock` 释放锁遇 Windows SMB 盘 `EBUSY/EPERM/EACCES` 自动退避重试。
+
+---
+
 ## [6.6.1] - 2026-12-10
 
 ### 全链路交互反馈升级、实时状态透视与 Windows 原生适配

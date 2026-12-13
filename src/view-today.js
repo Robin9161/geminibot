@@ -2,7 +2,7 @@ import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
 import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
 import { openTierCardModal } from "./modals.js";
-import { callTool, refreshDrawerIndex } from "./ui/api.js";
+import { callTool, refreshDrawerIndex, runAsyncAiWorkGenerate } from "./ui/api.js";
 import {
   findBotByRole,
   fmtGreeting,
@@ -581,7 +581,7 @@ export function bindTodayView(ctx) {
       ev.currentTarget,
       "同步中…",
       async () => {
-        const res = await callTool(app, "app_nas_backup", { action: "sync_now" }, { actionLabel: "NAS 备份", showToast });
+        const res = await callTool(app, "app_nas_backup", { action: "sync_now" }, { actionLabel: "NAS 同步", showToast, timeoutMs: 180_000 });
         if (!res.ok) return;
         await refreshBootstrap?.();
         renderMain?.();
@@ -618,15 +618,23 @@ export function bindTodayView(ctx) {
   const runTodayAiWorkGen = async (btnEl) => {
     const targetDate = state.aiWorkSummary?.date || getLocalNow(Date.now(), getFrontendTz(state)).date;
     state.aiWorkGenerating = true;
+    state.aiWorkGenPhase = "正在准备数据…";
     if (btnEl) btnEl.disabled = true;
     renderMain?.();
     try {
-      const res = await callTool(
+      const res = await runAsyncAiWorkGenerate({
         app,
-        "app_insights",
-        { action: "ai_work_generate", date: targetDate },
-        { actionLabel: "生成今日 AI 协作复盘", showToast }
-      );
+        date: targetDate,
+        actionLabel: "生成今日 AI 协作复盘",
+        showToast,
+        onProgress: (job) => {
+          const nextPhase = String(job?.phase || "后台生成中…");
+          if (state.aiWorkGenPhase !== nextPhase) {
+            state.aiWorkGenPhase = nextPhase;
+            renderMain?.();
+          }
+        },
+      });
       if (!res.ok || res.data?.degraded) return;
       if (res.data?.status) state.aiWorkSummary = res.data.status;
       if (res.data?.empty) {
@@ -648,6 +656,7 @@ export function bindTodayView(ctx) {
       });
     } finally {
       state.aiWorkGenerating = false;
+      state.aiWorkGenPhase = "";
       renderMain?.();
     }
   };

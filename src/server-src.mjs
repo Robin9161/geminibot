@@ -213,7 +213,17 @@ let store = storeMgr.getStore();
 let threads = storeMgr.getThreads();
 let secrets = storeMgr.getSecrets();
 const activeJobs = new Map();
+const aiWorkGenerateJobs = new Map();
 let viewingThreadId = null;
+
+function pruneAiWorkGenerateJobs() {
+  if (aiWorkGenerateJobs.size <= 24) return;
+  const entries = [...aiWorkGenerateJobs.entries()].sort((a, b) => (a[1].startedAt || 0) - (b[1].startedAt || 0));
+  for (const [jid, j] of entries) {
+    if (aiWorkGenerateJobs.size <= 24) break;
+    if (j.status !== "running") aiWorkGenerateJobs.delete(jid);
+  }
+}
 
 function syncRefs() {
   store = storeMgr.getStore();
@@ -706,6 +716,16 @@ const clusterRuntime = createClusterRuntime({
   },
   pushToFeishuFn: pushToFeishu,
   sendFeishuMessageFn: sendFeishuMessage,
+  beforeSyncExportFn: async ({ workspaceDir: wsDir, deviceIdentity }) => {
+    if (store.studio?.aiWorkReview?.enabled === false) return;
+    await exportRecentLocalAiWorkSnapshots({
+      days: 7,
+      workspaceDir: wsDir,
+      store,
+      deviceIdentity,
+      force: false,
+    }).catch(() => null);
+  },
   onExecuteDispatchTaskFn: async (task, { selfDevice, deliverLaterFn }) => {
     if (storeMgr.isRecoveryMode()) return { silent: true };
     let settled = false;
@@ -2580,7 +2600,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           ...(Array.isArray(recentExp?.changedRelPaths) ? recentExp.changedRelPaths : []),
         ]),
       ];
-      if (dirtyPaths.length) {
+      let clusterSync = null;
+      if (clusterRuntime.isBidirectionalActive()) {
+        clusterSync = await clusterRuntime.syncNow({ includeLocalSnapshotExport: false }).catch((err) => ({
+          ok: false,
+          error: "SYNC_FAILED",
+          message: err?.message || "共享库双向同步失败",
+        }));
+        syncRefs();
+      } else if (dirtyPaths.length) {
         clusterRuntime.markDirtyRelPaths(dirtyPaths);
       }
       const status = await getAiWorkStatus({ date: date || exp?.date || null, store });
@@ -2588,6 +2616,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ...exp,
         backfilledCount: Number(recentExp?.changedCount || 0),
         changedRelPaths: dirtyPaths,
+        ...(clusterSync ? { clusterSync } : {}),
         status,
       });
     }
@@ -2610,38 +2639,159 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         };
       }
     }
+    if (action === "ai_work_generate_status") {
+      const reqJobId = String(args.jobId || "").trim();
+      let job = reqJobId ? aiWorkGenerateJobs.get(reqJobId) || null : null;
+      if (!job && date) {
+        const target = String(date).trim();
+        for (const cand of [...aiWorkGenerateJobs.values()].reverse()) {
+          if (cand.date === target) {
+            job = cand;
+            break;
+          }
+        }
+      }
+      if (!job) {
+        return ok({ ok: true, found: false, job: null });
+      }
+      return ok({
+        ok: true,
+        found: true,
+        job: {
+          jobId: job.jobId,
+          date: job.date,
+          modelId: job.modelId,
+          status: job.status,
+          phase: job.phase,
+          startedAt: job.startedAt,
+          finishedAt: job.finishedAt,
+          error: job.error,
+          result: job.status === "running" ? null : job.result,
+        },
+      });
+    }
     if (action === "ai_work_generate") {
       assertWritableMode();
-      const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
-      const genRes = await generateAiWorkReview({
-        date: date || null,
-        store,
-        modelId: args.modelId || null,
-        isAuto: false,
-        skipLocalExport: Boolean(args.skipLocalExport),
-        runAgyStreamFn: runAgyStream,
-        deviceIdentity: devIdent,
-      });
-      if (genRes?.exportedSnapshotRelPath) {
-        clusterRuntime.markDirtyRelPaths(genRes.exportedSnapshotRelPath);
-      }
-      if (genRes?.ok && !genRes?.empty && genRes?.relPath) {
-        clusterRuntime.markDirtyRelPaths(genRes.relPath);
-      }
-      if (genRes?.ok || genRes?.degraded || genRes?.reason === "BUDGET_LIMIT_REACHED") {
-        await persistStore().catch(() => {});
-      }
-      let feishuPush = null;
-      if (args.pushFeishu && genRes?.ok && !genRes?.empty && genRes?.review) {
-        feishuPush = await pushAiWorkSummaryToFeishu({
-          review: genRes.review,
+      const tz = store?.studio?.timezone || undefined;
+      const targetDate = String(date || "").trim() || getLocalDate(Date.now(), tz);
+
+      const executeAiWorkGenerate = async (onPhase = () => {}) => {
+        const devIdent = await clusterRuntime.getDeviceIdentity().catch(() => null);
+        if (clusterRuntime.isBidirectionalActive() && !args.skipLocalExport) {
+          onPhase("正在同步双端数据…");
+          await clusterRuntime.syncNow({ includeLocalSnapshotExport: false }).catch(() => null);
+          syncRefs();
+        }
+        onPhase("正在调用模型生成复盘…");
+        const genRes = await generateAiWorkReview({
+          date: targetDate,
           store,
-          secrets,
-          pushToFeishuFn: pushToFeishu,
-        }).catch((e) => ({ ok: false, error: e?.message || "PUSH_FAILED" }));
+          modelId: args.modelId || null,
+          isAuto: false,
+          skipLocalExport: Boolean(args.skipLocalExport),
+          runAgyStreamFn: runAgyStream,
+          deviceIdentity: devIdent,
+        });
+        const dirtyToPush = [];
+        if (genRes?.exportedSnapshotRelPath) {
+          dirtyToPush.push(genRes.exportedSnapshotRelPath);
+        }
+        if (genRes?.ok && !genRes?.empty && genRes?.relPath) {
+          dirtyToPush.push(genRes.relPath);
+        }
+        if (genRes?.ok || genRes?.degraded || genRes?.reason === "BUDGET_LIMIT_REACHED") {
+          await persistStore().catch(() => {});
+          if (clusterRuntime.isBidirectionalActive()) dirtyToPush.push("state/store.json");
+        }
+        if (dirtyToPush.length) {
+          clusterRuntime.markDirtyRelPaths(dirtyToPush);
+          if (clusterRuntime.isBidirectionalActive()) {
+            onPhase("正在推送到共享库…");
+            await clusterRuntime.flushDirtyPaths().catch(() => null);
+          }
+        }
+        let feishuPush = null;
+        if (args.pushFeishu && genRes?.ok && !genRes?.empty && genRes?.review) {
+          onPhase("正在推送飞书摘要…");
+          feishuPush = await pushAiWorkSummaryToFeishu({
+            review: genRes.review,
+            store,
+            secrets,
+            pushToFeishuFn: pushToFeishu,
+          }).catch((e) => ({ ok: false, error: e?.message || "PUSH_FAILED" }));
+        }
+        const status = await getAiWorkStatus({ date: targetDate || genRes?.date || null, store }).catch(() => null);
+        return { ...genRes, status, ...(feishuPush ? { feishuPush } : {}) };
+      };
+
+      if (args.async === true) {
+        for (const existingJob of aiWorkGenerateJobs.values()) {
+          if (existingJob.status === "running" && existingJob.date === targetDate) {
+            return ok({
+              ok: true,
+              async: true,
+              alreadyRunning: true,
+              jobId: existingJob.jobId,
+              date: existingJob.date,
+              jobStatus: existingJob.status,
+              phase: existingJob.phase,
+            });
+          }
+        }
+        const jobId = `aiw-${crypto.randomUUID().slice(0, 12)}`;
+        const job = {
+          jobId,
+          date: targetDate,
+          modelId: args.modelId || store?.studio?.aiWorkReview?.modelId || "",
+          status: "running",
+          phase: "正在准备生成…",
+          startedAt: Date.now(),
+          finishedAt: null,
+          result: null,
+          error: "",
+        };
+        aiWorkGenerateJobs.set(jobId, job);
+        pruneAiWorkGenerateJobs();
+
+        void (async () => {
+          try {
+            const payload = await executeAiWorkGenerate((phase) => {
+              job.phase = phase;
+            });
+            job.result = payload;
+            job.finishedAt = Date.now();
+            if (payload?.empty) {
+              job.status = "empty";
+              job.phase = "该日暂无日志";
+            } else if (payload?.ok === false || payload?.degraded) {
+              job.status = "error";
+              job.error = payload?.error || "生成每日 AI 协作复盘失败";
+              job.phase = "生成失败";
+            } else {
+              job.status = "done";
+              job.phase = "已完成";
+            }
+          } catch (err) {
+            job.status = "error";
+            job.error = err?.message || "生成每日 AI 协作复盘失败";
+            job.phase = "生成失败";
+            job.finishedAt = Date.now();
+          }
+        })();
+
+        return ok({
+          ok: true,
+          async: true,
+          alreadyRunning: false,
+          jobId,
+          date: targetDate,
+          jobStatus: "running",
+          phase: job.phase,
+        });
       }
-      const status = await getAiWorkStatus({ date: date || genRes?.date || null, store }).catch(() => null);
-      return ok({ ...genRes, status, ...(feishuPush ? { feishuPush } : {}) });
+
+      const syncPayload = await executeAiWorkGenerate();
+      return ok(syncPayload);
     }
     if (action === "ai_work_trend") {
       return ok({ ok: true, trend: await computeAiWorkTrend({ days: args.days || 30 }) });
@@ -3052,7 +3202,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         webdavPass: secrets.nasWebdavPass || "",
       };
       if (cfg.syncMode === "bidirectional" || action === "force_join_cluster") {
-        const res = await clusterRuntime.syncNow({ forceJoinCluster: action === "force_join_cluster" });
+        const res = await clusterRuntime.syncNow({
+          forceJoinCluster: action === "force_join_cluster",
+          includeLocalSnapshotExport: true,
+        });
+        syncRefs();
         await persistBridgeConfig().catch(() => {});
         return ok({
           ...res,

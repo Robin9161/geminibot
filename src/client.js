@@ -7,6 +7,7 @@ import {
   createPollController,
   initPostBootUpdates,
   mergeMessagesById,
+  refreshActiveViewAfterSync as apiRefreshActiveViewAfterSync,
   refreshBootstrap as apiRefreshBootstrap,
   refreshDrawerIndex as apiRefreshDrawerIndex,
   warmTopThreadsInIdle,
@@ -66,7 +67,9 @@ function openConfirm(opts) {
 }
 
 function renderSidebar() {
-  renderSidebarDOM({ app, state, setView, selectThread, refreshBootstrap, renderAll, renderModalHost });
+  const onAfterManualSync = () =>
+    apiRefreshActiveViewAfterSync({ app, state, renderAll, renderMain, showToast, loadCalendarData, loadAiWorkReviewData, loadAtlasData, loadAtlasDecisionsData, loadDiyTabData, pollController });
+  renderSidebarDOM({ app, state, setView, selectThread, refreshBootstrap, renderAll, renderModalHost, onAfterManualSync });
 }
 
 function getChatCtx() {

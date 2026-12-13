@@ -562,7 +562,7 @@ export async function listConflictFiles(workspaceDir) {
         await walk(full, rel);
       } else if (ent.isFile() && isConflictRelPath(rel)) {
         const st = await fs.stat(full).catch(() => null);
-        const origRel = rel.replace(/\.conflict-[^.]+(\.[^.]+)?$/i, "$1");
+        const origRel = rel.replace(/\.(?:sync-)?conflict-[^.]+(\.[^.]+)?$/i, "$1");
         conflicts.push({
           conflictRelPath: rel,
           originalRelPath: origRel,
@@ -587,7 +587,7 @@ export async function resolveConflictFile({ workspaceDir, conflictRelPath, resol
   if (!isConflictRelPath(conflictNorm) || !lst || lst.isSymbolicLink() || !lst.isFile()) {
     return { ok: false, error: "CONFLICT_NOT_FOUND", message: `未找到冲突文件：${conflictRelPath}` };
   }
-  const origRel = conflictNorm.replace(/\.conflict-[^.]+(\.[^.]+)?$/i, "$1");
+  const origRel = conflictNorm.replace(/\.(?:sync-)?conflict-[^.]+(\.[^.]+)?$/i, "$1");
   const { absPath: origAbs } = resolveSafeWorkspaceRel(workspaceDir, origRel);
   await assertPathSafeInsideWorkspace(workspaceDir, origAbs);
 

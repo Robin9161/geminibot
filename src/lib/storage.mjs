@@ -200,11 +200,22 @@ export async function withFileLock(filePath, fn, opts = {}) {
     try {
       return await activeLockAls.run(nextHeld, fn);
     } finally {
-      await release().catch((err) => {
-        if (err?.code !== "ERELEASED" && err?.code !== "ENOTACQUIRED") {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await release();
+          break;
+        } catch (err) {
+          if (err?.code === "ERELEASED" || err?.code === "ENOTACQUIRED" || err?.code === "ENOENT") {
+            break;
+          }
+          if (RETRYABLE_FS_CODES.has(err?.code) && attempt < 3) {
+            await sleep(50 * 2 ** attempt);
+            continue;
+          }
           log.warn("释放跨进程文件锁失败", { filePath: resolved, error: err });
+          break;
         }
-      });
+      }
     }
   };
 

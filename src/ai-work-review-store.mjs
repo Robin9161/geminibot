@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -26,6 +27,7 @@ import { syncWorkspaceIndex } from "./lib/index-db.mjs";
 import { createLogger } from "./lib/log.mjs";
 import { recordDeviceDailyUsage, recordModelUsage, syncBudgetPauseState } from "./lib/quota.mjs";
 import { atomicWriteJson, atomicWriteText, readJsonStrict, withFileLock } from "./lib/storage.mjs";
+import { isConflictRelPath } from "./lib/sync-merge.mjs";
 import {
   addCalendarDays,
   getConfiguredTimezone,
@@ -54,6 +56,59 @@ export function resolveSnapshotRelPath(dateStr, deviceId) {
 export function resolveAiWorkReviewRelPath(dateStr) {
   const safeDate = normalizeValidDateStr(dateStr);
   return validateDrawerRelPath(`${AI_WORK_REVIEWS_DIR_REL}/${safeDate}.md`, { forSave: true });
+}
+
+const STRICT_REVIEW_FILENAME_RE = /^\d{4}-\d{2}-\d{2}\.md$/;
+
+function mergeCollectedWithExistingSnapshot(existing, collected, targetDate) {
+  const prevSessions = Array.isArray(existing?.sessions) ? existing.sessions : [];
+  const nextSessions = Array.isArray(collected?.sessions) ? collected.sessions : [];
+  if (!prevSessions.length) return collected;
+
+  const byKey = new Map();
+  const makeKey = (s) => `${String(s?.tool || "")}::${String(s?.sessionId || s?.shortId || "")}`;
+  const score = (s) =>
+    Number(s?.toolCalls || 0) * 10 +
+    Number(s?.planTurns || 0) * 3 +
+    Number(s?.userTurns || 0) * 2 +
+    (Array.isArray(s?.prompts) ? s.prompts.length : 0);
+
+  for (const s of prevSessions) {
+    if (!s || typeof s !== "object") continue;
+    const key = makeKey(s);
+    if (key !== "::") byKey.set(key, s);
+  }
+  for (const s of nextSessions) {
+    if (!s || typeof s !== "object") continue;
+    const key = makeKey(s);
+    if (key === "::") continue;
+    const prev = byKey.get(key);
+    if (!prev || score(s) >= score(prev)) {
+      byKey.set(key, s);
+    }
+  }
+
+  const mergedList = [...byKey.values()].sort(
+    (a, b) =>
+      Number(b.toolCalls || 0) + Number(b.userTurns || 0) - (Number(a.toolCalls || 0) + Number(a.userTurns || 0)) ||
+      (a.spanStart || "").localeCompare(b.spanStart || "")
+  );
+  const sessions = mergedList.slice(0, 40);
+  const crossToolDuplicates = detectCrossToolDuplicates(sessions);
+  const metrics = summarizeAiWorkMetrics(sessions, crossToolDuplicates);
+  const contentHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ date: targetDate, sessions }))
+    .digest("hex")
+    .slice(0, 16);
+
+  return {
+    ...collected,
+    sessions,
+    crossToolDuplicates,
+    metrics,
+    contentHash,
+  };
 }
 
 function unquoteScalar(val) {
@@ -277,6 +332,8 @@ export async function exportLocalAiWorkSnapshot({
     };
   }
 
+  const effectiveCollected = mergeCollectedWithExistingSnapshot(existing, collected, targetDate);
+
   const snapshot = {
     version: 1,
     date: targetDate,
@@ -284,11 +341,11 @@ export async function exportLocalAiWorkSnapshot({
     deviceId: String(dev.deviceId),
     deviceName: String(dev.name || dev.deviceId),
     platform: String(dev.platform || process.platform),
-    contentHash: collected.contentHash,
+    contentHash: effectiveCollected.contentHash,
     updatedAt: new Date().toISOString(),
-    metrics: collected.metrics,
-    crossToolDuplicates: collected.crossToolDuplicates,
-    sessions: collected.sessions,
+    metrics: effectiveCollected.metrics,
+    crossToolDuplicates: effectiveCollected.crossToolDuplicates,
+    sessions: effectiveCollected.sessions,
   };
 
   const unchanged =
@@ -300,7 +357,7 @@ export async function exportLocalAiWorkSnapshot({
     return {
       ok: true,
       changed: false,
-      empty: collected.sessions.length === 0,
+      empty: effectiveCollected.sessions.length === 0,
       date: targetDate,
       relPath,
       snapshot: existing,
@@ -316,7 +373,7 @@ export async function exportLocalAiWorkSnapshot({
   return {
     ok: true,
     changed: true,
-    empty: collected.sessions.length === 0,
+    empty: effectiveCollected.sessions.length === 0,
     date: targetDate,
     relPath,
     snapshot,
@@ -393,6 +450,7 @@ export async function exportRecentLocalAiWorkSnapshots({
     if (!collected.sessions.length && !existing && !force) continue;
     exportedCount++;
 
+    const effectiveCollected = mergeCollectedWithExistingSnapshot(existing, collected, d);
     const snapshot = {
       version: 1,
       date: d,
@@ -400,11 +458,11 @@ export async function exportRecentLocalAiWorkSnapshots({
       deviceId: String(dev.deviceId),
       deviceName: String(dev.name || dev.deviceId),
       platform: String(dev.platform || process.platform),
-      contentHash: collected.contentHash,
+      contentHash: effectiveCollected.contentHash,
       updatedAt: new Date().toISOString(),
-      metrics: collected.metrics,
-      crossToolDuplicates: collected.crossToolDuplicates,
-      sessions: collected.sessions,
+      metrics: effectiveCollected.metrics,
+      crossToolDuplicates: effectiveCollected.crossToolDuplicates,
+      sessions: effectiveCollected.sessions,
     };
 
     const unchanged =
@@ -450,7 +508,7 @@ export async function pruneOldSnapshots({
   const deletedFiles = [];
 
   for (const ent of entries) {
-    if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".json")) continue;
+    if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".json") || isConflictRelPath(ent.name)) continue;
     const m = ent.name.match(/^(\d{4}-\d{2}-\d{2})--/);
     if (!m) continue;
     if (m[1] < cutoffDate) {
@@ -489,7 +547,7 @@ export async function loadDaySnapshotsRange({
   if (fsSync.existsSync(dirAbs)) {
     const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
-      if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".json")) continue;
+      if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.endsWith(".json") || isConflictRelPath(ent.name)) continue;
       const datePrefix = ent.name.slice(0, 10);
       if (ent.name.slice(10, 12) !== "--" || !dateSet.has(datePrefix)) continue;
       const relPath = `${SNAPSHOTS_DIR_REL}/${ent.name}`;
@@ -786,7 +844,12 @@ export async function listAiWorkReviews({
 
   const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
   const mdEntries = entries.filter(
-    (ent) => ent.isFile() && !ent.isSymbolicLink() && ent.name.endsWith(".md") && !ent.name.startsWith(".")
+    (ent) =>
+      ent.isFile() &&
+      !ent.isSymbolicLink() &&
+      !ent.name.startsWith(".") &&
+      !isConflictRelPath(ent.name) &&
+      STRICT_REVIEW_FILENAME_RE.test(ent.name)
   );
   if (!mdEntries.length) return [];
 
@@ -842,7 +905,15 @@ export async function listAiWorkReviews({
     })
   );
 
-  const items = loaded.filter(Boolean);
+  const dedupByDate = new Map();
+  for (const item of loaded) {
+    if (!item) continue;
+    const prev = dedupByDate.get(item.date);
+    if (!prev || String(item.generatedAt || "") >= String(prev.generatedAt || "")) {
+      dedupByDate.set(item.date, item);
+    }
+  }
+  const items = [...dedupByDate.values()];
   items.sort((a, b) => b.date.localeCompare(a.date));
   return items.slice(0, Math.max(1, Number(limit || 60)));
 }
@@ -862,7 +933,12 @@ export async function listAiWorkSnapshotDates({
 
   const entries = await fs.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
   const jsonEntries = entries.filter(
-    (ent) => ent.isFile() && !ent.isSymbolicLink() && ent.name.endsWith(".json") && !ent.name.startsWith(".")
+    (ent) =>
+      ent.isFile() &&
+      !ent.isSymbolicLink() &&
+      ent.name.endsWith(".json") &&
+      !ent.name.startsWith(".") &&
+      !isConflictRelPath(ent.name)
   );
   if (!jsonEntries.length) return [];
 

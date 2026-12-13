@@ -179,11 +179,17 @@ export function renderSidebarHtml(state) {
             ? "⚙️ 工作机"
             : "⏳ 待接管";
           return col
-            ? `<button type="button" id="btn-sb-cluster" class="gb-icon-btn" style="margin-bottom:6px;${isWarn ? "color:#F59E0B;" : ""}" title="多设备双向同步（${onCnt} 台在线 · ${roleText}${confCnt ? ` · 冲突 ${confCnt}` : ""}）" aria-label="多设备同步状态">${icon("hardDrive", 15)}</button>`
-            : `<button type="button" id="btn-sb-cluster" class="gb-mini-btn" style="width:100%;justify-content:space-between;margin-bottom:6px;padding:0 9px;${isWarn ? "border-color:rgba(245,158,11,0.55);color:#F59E0B;" : ""}" title="点击管理绿联 NAS 同步与多设备状态">
-                <span>${isWarn ? "⚠️" : "☁️"} ${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}</span>
-                <span style="font-size:10.5px;opacity:0.85;">${roleText}</span>
-              </button>`;
+            ? `<button type="button" id="btn-sb-cluster" class="gb-icon-btn" style="margin-bottom:6px;${isWarn ? "color:#F59E0B;" : ""}" title="多设备双向同步（${onCnt} 台在线 · ${roleText}${confCnt ? ` · 冲突 ${confCnt}` : ""}）" aria-label="多设备同步状态">${icon("hardDrive", 15)}</button>
+               <button type="button" id="btn-sb-sync-now" class="gb-icon-btn" style="margin-bottom:6px;" ${state.manualSyncing ? "disabled" : ""} title="手动立即与共享库双向同步" aria-label="手动双向同步">${icon("refresh", 14)}</button>`
+            : `<div style="display:flex;align-items:center;gap:5px;margin-bottom:6px;">
+                <button type="button" id="btn-sb-cluster" class="gb-mini-btn" style="flex:1;min-width:0;justify-content:space-between;padding:0 9px;${isWarn ? "border-color:rgba(245,158,11,0.55);color:#F59E0B;" : ""}" title="点击管理绿联 NAS 同步与多设备状态">
+                  <span>${isWarn ? "⚠️" : "☁️"} ${onCnt} 台在线${confCnt ? ` · 冲突 ${confCnt}` : ""}</span>
+                  <span style="font-size:10.5px;opacity:0.85;">${roleText}</span>
+                </button>
+                <button type="button" id="btn-sb-sync-now" class="gb-mini-btn" style="flex-shrink:0;padding:0 8px;" ${state.manualSyncing ? "disabled" : ""} title="手动立即双向同步共享数据库（上传本机并拉取其他设备最新数据）" aria-label="手动双向同步">
+                  ${icon("refresh", 12)}<span>${state.manualSyncing ? "同步中" : "同步"}</span>
+                </button>
+              </div>`;
         })()
       }
       ${
@@ -266,6 +272,31 @@ export function renderSidebarDOM(ctx) {
     closeMobileIfOpen();
     state.diyTab = "nas";
     setView("diy");
+  });
+  host.querySelector("#btn-sb-sync-now")?.addEventListener("click", async () => {
+    if (state.manualSyncing) return;
+    closeMobileIfOpen();
+    state.manualSyncing = true;
+    renderSidebarDOM(ctx);
+    try {
+      const res = await callTool(
+        app,
+        "app_nas_backup",
+        { action: "sync_now" },
+        { actionLabel: "双端手动同步", showToast, timeoutMs: 180_000 }
+      );
+      if (!res.ok) return;
+      await refreshBootstrap();
+      if (typeof ctx.onAfterManualSync === "function") {
+        await ctx.onAfterManualSync(res.data || {});
+      } else {
+        renderAll();
+      }
+      showToast(`✅ ${res.data?.message || "双端数据同步完成"}`);
+    } finally {
+      state.manualSyncing = false;
+      renderSidebarDOM(ctx);
+    }
   });
   host.querySelector("#btn-sb-update")?.addEventListener("click", () => {
     closeMobileIfOpen();

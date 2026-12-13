@@ -2018,7 +2018,7 @@ export function bindDiyView(ctx) {
           app,
           "app_nas_backup",
           { action: "sync_now" },
-          { actionLabel: "NAS 增量同步", showToast }
+          { actionLabel: "NAS 增量同步", showToast, timeoutMs: 180_000 }
         );
         if (!res.ok) return;
         await refreshBootstrap();
@@ -2039,7 +2039,12 @@ export function bindDiyView(ctx) {
       confirmLabel: "确认合并加入",
       danger: true,
       onConfirm: async () => {
-        const res = await callTool(app, "app_nas_backup", { action: "force_join_cluster" }, { actionLabel: "加入 NAS 集群", showToast });
+        const res = await callTool(
+          app,
+          "app_nas_backup",
+          { action: "force_join_cluster" },
+          { actionLabel: "加入 NAS 集群", showToast, timeoutMs: 180_000 }
+        );
         if (!res.ok) return;
         await refreshBootstrap();
         await loadNasTab();

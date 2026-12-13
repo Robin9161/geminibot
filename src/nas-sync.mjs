@@ -546,6 +546,7 @@ export function shouldSkipSyncPath(relPath, baseName, { excludeThreads = false }
   if (baseName.endsWith(".tmp")) return true;
   if (baseName.endsWith(".lock")) return true;
   if (baseName.includes(".corrupt-")) return true;
+  if (/\.(?:sync-)?conflict-/i.test(baseName)) return true;
   if (/\.bak\.\d+$/i.test(baseName)) return true;
   if (baseName.startsWith(".backup-v5-")) return true;
   if (baseName.startsWith(".writer.lock")) return true;
@@ -656,6 +657,8 @@ export function buildRsyncArgs(targetDest, extra = [], { excludeThreads = false,
     "--exclude=*.lock",
     "--exclude=*.lock/**",
     "--exclude=*.corrupt-*",
+    "--exclude=*.conflict-*",
+    "--exclude=*.sync-conflict-*",
     "--exclude=*.bak.[0-9]*",
     "--exclude=.backup-v5-*",
     "--exclude=.writer.lock*",

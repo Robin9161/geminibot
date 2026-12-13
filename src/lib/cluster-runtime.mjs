@@ -88,6 +88,7 @@ export function createClusterRuntime({
   pushToFeishuFn = null,
   sendFeishuMessageFn = null,
   onExecuteDispatchTaskFn = null,
+  beforeSyncExportFn = null,
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   syncIntervalMs = 60_000,
   dirtyDebounceMs = 3000,
@@ -348,7 +349,7 @@ export function createClusterRuntime({
     }
   }
 
-  async function syncNow({ forceJoinCluster = false } = {}) {
+  async function syncNow({ forceJoinCluster = false, includeLocalSnapshotExport = true } = {}) {
     if (syncBusy) return { ok: false, error: "SYNC_IN_PROGRESS", message: "同步正在进行中，请稍候" };
     syncBusy = true;
     try {
@@ -356,6 +357,12 @@ export function createClusterRuntime({
       const backend = await resolveBackend({ allowBackupFallback: forceJoinCluster });
       if (!backend) {
         return { ok: false, error: "BACKEND_NOT_READY", message: "尚未启用双向 NAS 同步或同步配置不完整" };
+      }
+
+      if (includeLocalSnapshotExport && typeof beforeSyncExportFn === "function") {
+        await Promise.resolve(beforeSyncExportFn({ workspaceDir: wsDir, deviceIdentity: dev })).catch((err) => {
+          log.warn("双向同步前补采本机快照失败，将继续执行整库同步", { error: err?.message });
+        });
       }
 
       await ensureTimezonePinned();
@@ -651,8 +658,13 @@ export function createClusterRuntime({
   function start() {
     if (started) return;
     started = true;
-    void tickHeartbeatAndLease().then(() => {
-      if (isBidirectionalActive()) dispatchPoller.start();
+    void tickHeartbeatAndLease().then(async () => {
+      if (stopping || !isBidirectionalActive()) return;
+      dispatchPoller.start();
+      const canRun = await Promise.resolve(canRunClusterTasksFn()).catch(() => false);
+      if (canRun && !stopping) {
+        void syncNow({ includeLocalSnapshotExport: true }).catch(() => {});
+      }
     });
 
     hbTimer = setInterval(() => {

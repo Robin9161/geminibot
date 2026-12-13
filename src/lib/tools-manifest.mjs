@@ -322,6 +322,8 @@ export const TOOLS_MANIFEST = [
         modelId: { type: "string" },
         days: { type: "integer" },
         skipLocalExport: { type: "boolean" },
+        async: { type: "boolean" },
+        jobId: { type: "string" },
         dateFrom: { type: "string" },
         dateTo: { type: "string" },
         limit: { type: "integer" },

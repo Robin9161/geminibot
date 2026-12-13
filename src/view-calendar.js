@@ -2,7 +2,7 @@ import { renderAvatarHtml } from "./avatars-data.js";
 import { icon } from "./icons.js";
 import { addCalendarDays, getLocalNow } from "./lib/time.mjs";
 import { openTierCardModal } from "./modals.js";
-import { callTool, refreshDrawerIndex } from "./ui/api.js";
+import { callTool, refreshDrawerIndex, runAsyncAiWorkGenerate } from "./ui/api.js";
 import {
   getFrontendTz,
   renderViewFeedback,
@@ -700,8 +700,8 @@ function renderAiWorkPanel(state) {
         </div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;">
           <button type="button" id="aiw-open-tier-card" class="gb-btn" style="border-color:var(--accent);color:var(--accent);"><span>🪪 协作段位卡</span></button>
-          <button type="button" id="aiw-sync-snap" class="gb-btn" ${state.aiWorkSyncing ? "disabled" : ""}>${icon("refresh", 13)}<span>${state.aiWorkSyncing ? "采集中…" : "同步本机日志"}</span></button>
-          <button type="button" id="aiw-generate" class="gb-btn gb-btn-primary" ${state.aiWorkGenerating ? "disabled" : ""}>${icon("sparkles", 13)}<span>${state.aiWorkGenerating ? "生成中…" : doc ? "重新生成" : "生成当天复盘"}</span></button>
+          <button type="button" id="aiw-sync-snap" class="gb-btn" ${state.aiWorkSyncing ? "disabled" : ""} title="${state.clusterSummary?.bidirectionalActive ? "采集本机 AI 日志并立即与共享库双向同步" : "采集并更新本机 AI 协作日志快照"}">${icon("refresh", 13)}<span>${state.aiWorkSyncing ? "同步中…" : state.clusterSummary?.bidirectionalActive ? "双端同步" : "同步本机日志"}</span></button>
+          <button type="button" id="aiw-generate" class="gb-btn gb-btn-primary" ${state.aiWorkGenerating ? "disabled" : ""}>${icon("sparkles", 13)}<span>${state.aiWorkGenerating ? escapeHtml(state.aiWorkGenPhase || "生成中…") : doc ? "重新生成" : "生成当天复盘"}</span></button>
           ${doc ? `<button type="button" id="aiw-push-feishu" class="gb-btn">${icon("send", 13)}<span>推飞书摘要</span></button>` : ""}
         </div>
       </div>
@@ -1251,18 +1251,26 @@ export function bindCalendarView(ctx) {
         app,
         "app_insights",
         { action: "ai_work_sync_snapshot", date: targetDate, force: true },
-        { actionLabel: "采集本机 AI 协作日志", showToast }
+        { actionLabel: state.clusterSummary?.bidirectionalActive ? "双端数据同步" : "采集本机 AI 协作日志", showToast, timeoutMs: 180_000 }
       );
       if (!res.ok) return;
       if (res.data?.status) state.aiWorkStatus = res.data.status;
       const backfilled = Number(res.data?.backfilledCount || 0);
-      showToast(
-        backfilled > 0
-          ? `✅ 已同步本机日志，并补全近 7 天 ${backfilled} 份快照`
-          : res.data?.empty
-          ? "✓ 采集完成（当前设备该日暂无活跃日志）"
-          : "✅ 本机 AI 协作日志快照已更新"
-      );
+      const clusterSync = res.data?.clusterSync;
+      if (clusterSync?.ok) {
+        showToast(`✅ ${clusterSync.message || "双端数据已同步"}${backfilled > 0 ? `（含本机补扫 ${backfilled} 天）` : ""}`);
+      } else if (clusterSync && clusterSync.ok === false && clusterSync.message) {
+        showToast(`⚠️ 本机日志已更新，但共享库同步提示：${clusterSync.message}`, { type: "error" });
+      } else {
+        showToast(
+          backfilled > 0
+            ? `✅ 已同步本机日志，并补全近 7 天 ${backfilled} 份快照`
+            : res.data?.empty
+            ? "✓ 采集完成（当前设备该日暂无活跃日志）"
+            : "✅ 本机 AI 协作日志快照已更新"
+        );
+      }
+      await refreshBootstrap?.();
       await loadAiWorkReviewData({ ...ctx, date: targetDate });
     } finally {
       state.aiWorkSyncing = false;
@@ -1273,15 +1281,24 @@ export function bindCalendarView(ctx) {
     const targetDate = host.querySelector("#aiw-date-input")?.value || state.aiWorkActiveDate || getLocalNow(Date.now(), getFrontendTz(state)).date;
     const modelId = host.querySelector("#aiw-model-sel")?.value || state.studio?.aiWorkReview?.modelId || "claude-opus-5-5-high";
     state.aiWorkGenerating = true;
+    state.aiWorkGenPhase = "正在准备数据…";
     state.aiWorkError = "";
     renderMain();
     try {
-      const res = await callTool(
+      const res = await runAsyncAiWorkGenerate({
         app,
-        "app_insights",
-        { action: "ai_work_generate", date: targetDate, modelId },
-        { actionLabel: "生成 AI 协作复盘", showToast }
-      );
+        date: targetDate,
+        modelId,
+        actionLabel: "生成 AI 协作复盘",
+        showToast,
+        onProgress: (job) => {
+          const nextPhase = String(job?.phase || "后台生成中…");
+          if (state.aiWorkGenPhase !== nextPhase) {
+            state.aiWorkGenPhase = nextPhase;
+            renderMain();
+          }
+        },
+      });
       if (!res.ok || res.data?.degraded) {
         state.aiWorkError = res.error || res.data?.error || "生成 AI 协作复盘失败";
         return;
@@ -1301,6 +1318,7 @@ export function bindCalendarView(ctx) {
       showToast(`✨ ${targetDate} AI 协作复盘已生成！`);
     } finally {
       state.aiWorkGenerating = false;
+      state.aiWorkGenPhase = "";
       renderMain();
     }
   };
@@ -1421,7 +1439,7 @@ export function bindCalendarView(ctx) {
         app,
         "app_calendar",
         { action: "digest_generate", level: lvl, period: per },
-        { silent: true }
+        { silent: true, timeoutMs: 260_000 }
       );
       const sc = res.data || {};
       if (!res.ok || sc.degraded) {
@@ -1452,7 +1470,7 @@ export function bindCalendarView(ctx) {
         app,
         "app_insights",
         { action: "narrative", yearMonth: state.calMonth },
-        { silent: true }
+        { silent: true, timeoutMs: 260_000 }
       );
       const sc = res.data || {};
       if (sc.insights) state.insightsData = sc.insights;
@@ -1527,7 +1545,7 @@ export function bindCalendarView(ctx) {
       const reqArgs = monthUnread.length
         ? { action: "catchup_digest", items: monthUnread, rangeLabel: `${state.calMonth} 未读总结` }
         : { action: "catchup_digest", rangeLabel: "全维未读汇总" };
-      const res = await callTool(app, "app_calendar", reqArgs, { silent: true });
+      const res = await callTool(app, "app_calendar", reqArgs, { silent: true, timeoutMs: 260_000 });
       const sc = res.data || {};
       if (!res.ok || sc.degraded) {
         state.calDigestError = res.error || sc.error || "跨天总结生成失败";

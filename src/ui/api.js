@@ -86,6 +86,7 @@ export async function callTool(
     actionLabel = "",
     onRetry = null,
     showToast = defaultShowToast,
+    timeoutMs = null,
   } = {}
 ) {
   if (!app || typeof app.callServerTool !== "function") {
@@ -102,7 +103,10 @@ export async function callTool(
 
   const actToken = trackActivity ? beginGlobalActivity(actionLabel || "正在请求") : null;
   try {
-    const raw = await app.callServerTool({ name, arguments: args });
+    const reqOpts = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeout: Math.round(Number(timeoutMs)) } : undefined;
+    const raw = reqOpts
+      ? await app.callServerTool({ name, arguments: args }, reqOpts)
+      : await app.callServerTool({ name, arguments: args });
     const sc = raw?.structuredContent && typeof raw.structuredContent === "object" ? raw.structuredContent : {};
     if (raw?.isError === true || sc.ok === false) {
       const errMsg = extractErrorMessage(raw, `${actionLabel || name}失败`);
@@ -464,4 +468,140 @@ export function createPollController({
       epoch,
     }),
   };
+}
+
+/**
+ * 双端手动同步完成后刷新抽屉索引与当前激活视图，使新拉取的数据立即可见。
+ */
+export async function refreshActiveViewAfterSync({
+  app,
+  state,
+  renderAll,
+  renderMain,
+  showToast = defaultShowToast,
+  loadCalendarData,
+  loadAiWorkReviewData,
+  loadAtlasData,
+  loadAtlasDecisionsData,
+  loadDiyTabData,
+  pollController,
+} = {}) {
+  state.threadCache?.clear?.();
+  await refreshDrawerIndex({ app, state }).catch(() => {});
+  renderAll?.();
+  if (state.view === "calendar") {
+    if (state.calSubView === "ai_work") {
+      await loadAiWorkReviewData?.({ app, state, renderMain });
+    } else {
+      await loadCalendarData?.({ app, state, renderMain });
+    }
+  } else if (state.view === "atlas") {
+    await loadAtlasData?.({ app, state, renderMain });
+    if (state.view === "atlas") {
+      await loadAtlasDecisionsData?.({ app, state, renderMain });
+    }
+  } else if (state.view === "diy") {
+    await loadDiyTabData?.({ app, state, renderMain, showToast, tab: state.diyTab, force: true });
+  } else if (state.view === "chat" && state.activeThreadId) {
+    state.forceFullPoll = true;
+    await pollController?.reconnectNow?.();
+  }
+}
+
+/**
+ * 异步发起 AI 协作复盘生成并轮询后台进度，彻底规避 MCP 客户端/宿主机 60 秒请求超时。
+ * 兼容旧版同步返回的服务端响应。
+ */
+export async function runAsyncAiWorkGenerate({
+  app,
+  date,
+  modelId = null,
+  pushFeishu = false,
+  actionLabel = "生成 AI 协作复盘",
+  showToast = defaultShowToast,
+  onProgress = null,
+  pollIntervalMs = 1500,
+  maxWaitMs = 300_000,
+} = {}) {
+  const startRes = await callTool(
+    app,
+    "app_insights",
+    {
+      action: "ai_work_generate",
+      date,
+      ...(modelId ? { modelId } : {}),
+      ...(pushFeishu ? { pushFeishu: true } : {}),
+      async: true,
+    },
+    { actionLabel, showToast, timeoutMs: 260_000 }
+  );
+  if (!startRes.ok || !startRes.data?.async || !startRes.data?.jobId) {
+    return startRes;
+  }
+
+  const jobId = startRes.data.jobId;
+  const actToken = beginGlobalActivity(startRes.data.phase || actionLabel);
+  const deadline = Date.now() + Math.max(30_000, Number(maxWaitMs || 300_000));
+  let consecutiveErrs = 0;
+
+  try {
+    onProgress?.({
+      jobId,
+      date: startRes.data.date || date,
+      status: startRes.data.jobStatus || "running",
+      phase: startRes.data.phase || "正在后台生成复盘…",
+    });
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      const stRes = await callTool(
+        app,
+        "app_insights",
+        { action: "ai_work_generate_status", jobId, date },
+        { silent: true, trackActivity: false, timeoutMs: 20_000 }
+      );
+      if (!stRes.ok) {
+        consecutiveErrs++;
+        if (consecutiveErrs >= 5) {
+          const errMsg = stRes.error || "查询复盘生成进度失败";
+          if (typeof showToast === "function") {
+            showToast(`⚠️ ${actionLabel}失败：${errMsg}`, { type: "error" });
+          }
+          return { ok: false, data: {}, raw: stRes.raw, error: errMsg };
+        }
+        continue;
+      }
+      consecutiveErrs = 0;
+      const job = stRes.data?.job;
+      if (!stRes.data?.found || !job) {
+        const errMsg = "后台复盘任务已消失，请刷新查看是否已生成完成";
+        if (typeof showToast === "function") {
+          showToast(`⚠️ ${actionLabel}失败：${errMsg}`, { type: "error" });
+        }
+        return { ok: false, data: {}, raw: stRes.raw, error: errMsg };
+      }
+
+      onProgress?.(job);
+      if (job.status === "running") {
+        continue;
+      }
+      const resData = job.result && typeof job.result === "object" ? job.result : {};
+      if (job.status === "error" || resData.ok === false || resData.degraded) {
+        const errMsg = job.error || resData.error || `${actionLabel}失败`;
+        if (typeof showToast === "function") {
+          showToast(`⚠️ ${actionLabel}失败：${errMsg}`, { type: "error" });
+        }
+        return { ok: false, data: resData, raw: stRes.raw, error: errMsg };
+      }
+      return { ok: true, data: resData, raw: stRes.raw, error: "" };
+    }
+
+    const timeoutMsg = "后台生成等待超时（超过 5 分钟），任务可能仍在后台收尾，请稍后刷新查看";
+    if (typeof showToast === "function") {
+      showToast(`⚠️ ${actionLabel}：${timeoutMsg}`, { type: "error" });
+    }
+    return { ok: false, data: {}, raw: null, error: timeoutMsg };
+  } finally {
+    endGlobalActivity(actToken);
+  }
 }
