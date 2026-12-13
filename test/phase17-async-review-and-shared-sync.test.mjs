@@ -18,6 +18,7 @@ import { shouldSkipSyncPath } from "../src/nas-sync.mjs";
 import { callTool, runAsyncAiWorkGenerate } from "../src/ui/api.js";
 import { renderSidebarDOM } from "../src/ui/sidebar.js";
 import { createInitialState } from "../src/ui/state.js";
+import { bindCalendarView, renderCalendarView } from "../src/view-calendar.js";
 import { createTmpWorkspace } from "./helpers/tmp-workspace.mjs";
 
 function withDom(html, fn) {
@@ -364,5 +365,57 @@ describe("Phase 17 · 复盘异步防超时、冲突文件屏蔽与双端共享�
       await wsB.cleanup();
       await sharedNas.cleanup();
     }
+  });
+
+  it("6. 复盘页切换模型后重绘不会跳回默认 Opus，且生成时保持所选模型并持久化配置", async () => {
+    await withDom(
+      `<!DOCTYPE html><body><div id="gb-stage-scroll"></div><div id="gb-toast"></div></body>`,
+      async () => {
+        const state = createInitialState();
+        state.view = "calendar";
+        state.calSubView = "ai_work";
+        state.aiWorkActiveDate = "2026-12-13";
+        state.studio = { aiWorkReview: { modelId: "claude-opus-5-5-high" } };
+        state.models = [
+          { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+          { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+        ];
+        state.aiWorkStatus = { date: "2026-12-13", metrics: { sessionCount: 2 }, devices: [] };
+
+        const calls = [];
+        const fakeApp = {
+          async callServerTool(params) {
+            calls.push(params);
+            return { structuredContent: { ok: true } };
+          },
+        };
+        const renderMain = () => {
+          const host = document.getElementById("gb-stage-scroll");
+          host.innerHTML = renderCalendarView(state);
+          bindCalendarView({ app: fakeApp, state, renderMain, showToast: () => {} });
+        };
+
+        renderMain();
+        const sel = document.getElementById("aiw-model-sel");
+        assert.equal(sel.value, "claude-opus-5-5-high");
+
+        sel.value = "gemini-4-neon-high";
+        sel.dispatchEvent(new globalThis.window.Event("change", { bubbles: true }));
+        assert.equal(state.aiWorkSelectedModel, "gemini-4-neon-high");
+
+        // 触发一次页面重绘（模拟点击生成时的阶段刷新），下拉框必须保持用户选中的模型
+        renderMain();
+        assert.equal(document.getElementById("aiw-model-sel").value, "gemini-4-neon-high");
+        assert.ok(
+          calls.some(
+            (c) =>
+              c.name === "app_studio_config" &&
+              c.arguments?.action === "update_studio" &&
+              c.arguments?.data?.aiWorkReview?.modelId === "gemini-4-neon-high"
+          ),
+          "切换模型后应静默持久化至 aiWorkReview.modelId"
+        );
+      }
+    );
   });
 });

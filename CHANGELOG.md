@@ -4,6 +4,19 @@
 
 ---
 
+## [6.6.3] - 2026-12-13
+
+### 宽屏全幅工作台、AI 复盘驾驶舱排版升级与模型选择持久化
+- **全站宽屏布局释放（`src/styles.css`）**：
+  - `.gb-stage-inner` 最大宽度从 `1080px` 放宽至 `1680px`，`.gb-stage-scroll` 采用自适应留白 `clamp(18px, 2.6vw, 38px)`；聊天区 `.gb-messages-inner`、`.gb-input-inner`、`.gb-pipe-track` 从 `780px` 放宽至 `1060px`；月历双栏优化为 `1.55fr / minmax(350px, 1fr)`。
+- **AI 协作复盘驾驶舱与沉浸排版（`src/view-calendar.js`、`src/styles.css`）**：
+  - 宽屏（`@container gb-stage (min-width: 1120px)`）下上半区升级为左右双栏（左 2×2 高光 KPI + 设备快照，右演化趋势卡），趋势柱状图改为 `auto-fit` 均衡铺满，不再缩在左侧。
+  - 下半区左侧「近期协作日期」加宽至 `270–340px` 并支持粘性停靠与选中左强调条；右侧复盘正文升级字号（14px）、行高（1.82）、标题装饰与 `96ch` 舒适阅读行宽，底部可执行承诺改用多列网格。
+- **复盘模型选择持久化修复（`src/view-calendar.js`）**：
+  - `#aiw-model-sel` 绑定 `change` 事件写入 `state.aiWorkSelectedModel` 并静默保存至 `studio.aiWorkReview.modelId`，避免点击生成重绘时下拉框回弹为默认模型。
+
+---
+
 ## [6.6.2] - 2026-12-13
 
 ### AI 复盘异步防超时、双端共享库实时/手动同步与冲突免疫
