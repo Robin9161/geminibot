@@ -4,6 +4,25 @@
 
 ---
 
+## [6.7.0] - 2026-12-17
+
+### 一句话 AI 丰满捏人 2.0、角色试镜预览卡、定制破冰开场白与增量精修
+- **高密度行为编译与安全上下文注入（`src/lib/ai-playability.mjs`）**：
+  - 升级 `synthesizePersonaFromWish` 支持 `mode: "create" | "refine"` 双模式，仅引用公开 `userProfile`（绝不触碰私密日记），单次调用生成含「立场视角 + 3 条 IF-THEN 行为铁律 + 2 组真实口语 Few-Shot 示范 + 去 AI 腔边界」的紧凑 `systemPrompt`，同步产出 `welcomeMessage`、`personaHighlights` 与 `suggestedRoutine`。
+  - 新增 `extractRoutineIntent` 与双层防打扰护栏：仅当愿望/微调指令显式包含时间、频率或主动追问要求时才允许默认勾选开启定时任务；学习/陪伴类角色仅展示默认关闭的一键建议；纯按需工具角色返回 `null`。
+  - 强化 JSON 严格校验（`isValidPersonaObj`）与诚实降级回报（`fallback`、`fallbackReason`、`modelUsed`、`durationMs`），防止超时残缺片段误判为成功，并优化离线规则兜底的角色命名、外教/日记声纹与开场白。
+- **非开发者试镜预览卡、破冰芯片与老角色增量润色（`src/modals.js`、`src/styles.css`）**：
+  - 新建角色弹窗新增 4 枚破冰灵感芯片；生成后自动展示「角色试镜预览卡」，包含诚实降级告警与一键重试、3 条白话性格亮点、可编辑开场白预览框、一键开启定时建议条、4 枚定向微调按钮与自定义增量润色框。
+  - 编辑已有角色弹窗开放同一套增量润色卡片，保留现有角色身份、指定模型、沙箱目录与自定义头像，无需推倒重来。
+  - 生成/润色请求透传 `timeoutMs: 85_000` 防误超时；保存自定义定时指令时正确写入 `routine.kind = "custom"`。
+- **定制开场白落地与零工具膨胀契约（`src/server-src.mjs`、`src/lib/tool-schema.mjs`、`src/lib/tools-manifest.mjs`）**：
+  - 在现有 `app_manage_bot` 上平滑扩展 `mode`、`instruction`、`currentDraft` 与 `welcomeMessage`，全量 MCP 工具数稳守 **24** 个。
+  - `app_manage_bot(action: "create")` 直接将 `welcomeMessage` 写入角色首条欢迎消息与会话预览，告别机械模板开场白。
+- **测试补全（`test/phase18-persona-synthesis-v67.test.mjs`）**：
+  - 覆盖定时意图识别、公开画像注入、防打扰双重护栏、增量精修保留既有权限/模型、残缺 JSON 诚实降级回归保护、真实 MCP 端到端链路与 JSDOM 交互验证。
+
+---
+
 ## [6.6.3] - 2026-12-13
 
 ### 宽屏全幅工作台、AI 复盘驾驶舱排版升级与模型选择持久化

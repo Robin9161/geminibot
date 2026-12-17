@@ -488,11 +488,98 @@ export function renderModal(state) {
       blunt: orig.styleSliders?.blunt ?? 55,
       capsulesText: (orig.quickCapsules || []).join("\n"),
       systemPrompt: orig.systemPrompt || "",
+      welcomeMessage: orig.welcomeMessage || "",
+      personaHighlights: [],
+      suggestedRoutine: null,
       routineEnabled: Boolean(orig.routine?.enabled),
       routineTime: orig.routine?.time || "22:00",
       routinePrompt: orig.routine?.prompt || "",
     };
     state.modal.draft = d;
+
+    const wishSamples = [
+      ["📚 英语口语严师", "每天晚上9点主动抽查我英语口语的严格外教，当场纠错给地道说法"],
+      ["🗡️ 毒舌方案挑刺官", "说话像罗永浩、专门挑汇报PPT和商业方案漏洞的毒舌总监"],
+      ["🌙 深夜情绪日记师", "语气温和、不爱说教、善于接住情绪并帮我理清思绪的深夜日记师"],
+      ["🧠 领域学习导师", "用第一性原理和费曼学习法带我啃透新领域的导师，讲透一个概念就出题抽查"],
+    ];
+    const refinePresets = [
+      ["✨ 更立体丰满", "保留角色核心定位，把工作铁律与 2 组真实对话示范写得更立体具体、更有活人感"],
+      ["🔥 更犀利敢怼", "保留专业能力，把语气调得更直接犀利、敢于当场反驳挑刺，去掉多余客套"],
+      ["🫶 更温和陪伴", "保留帮助能力，把语气调得更温和共情、先接住情绪再轻声给建议"],
+      ["⏰ 加每晚21点追问", "保留现有人设，加上每天晚上21:00主动追问进展与抽查的定时任务"],
+    ];
+    const renderAuditionCard = () => {
+      const hasAudition = Boolean(
+        state.modal.personaGenerated ||
+          (d.personaHighlights && d.personaHighlights.length) ||
+          d.welcomeMessage ||
+          d.suggestedRoutine
+      );
+      if (!hasAudition && !isEdit) return "";
+      return `<div id="m-persona-audition" class="gb-audition-card">
+        ${
+          state.modal.personaFallback
+            ? `<div role="alert" class="gb-audition-warn">
+                <span>⚠️ ${escapeHtml(state.modal.personaFallbackReason || "当前为规则保底草稿，未完成大模型深度生成")}</span>
+                <button type="button" id="m-ai-retry-btn" class="gb-mini-btn" style="color:#F59E0B;border-color:rgba(245,158,11,0.45);" ${state.modal.generatingPersona ? "disabled" : ""}>🔄 重试大模型生成</button>
+              </div>`
+            : state.modal.personaGenerated
+            ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:12px;font-weight:700;color:var(--accent);">🎭 角色试镜预览（零额外耗时 · 保存后立刻生效）</span>
+                ${state.modal.personaModelUsed ? `<span style="font-size:11px;color:var(--fg-3);">由 <code>${escapeHtml(state.modal.personaModelUsed)}</code> 生成${state.modal.personaDurationMs ? ` · ${(state.modal.personaDurationMs / 1000).toFixed(1)}s` : ""}</span>` : ""}
+              </div>`
+            : `<div style="font-size:12px;font-weight:700;color:var(--fg-0);">🪄 AI 增量丰满 / 润色当前角色人设（保留现有身份，不推倒重来）</div>`
+        }
+        ${
+          Array.isArray(d.personaHighlights) && d.personaHighlights.length
+            ? `<div class="gb-audition-hl-list">
+                ${d.personaHighlights.map((hl) => `<div class="gb-audition-hl">${escapeHtml(hl)}</div>`).join("")}
+              </div>`
+            : ""
+        }
+        ${
+          !isEdit && (d.welcomeMessage || state.modal.personaGenerated)
+            ? `<div class="gb-audition-welcome">
+                <div style="font-size:11px;font-weight:700;color:var(--fg-2);margin-bottom:4px;">💬 TA 进聊天框第一句会这样跟你打招呼（可直接微调，创建后即作为首条消息）：</div>
+                <textarea id="m-bot-welcome" class="gb-input" rows="2" style="font-size:12px;line-height:1.55;" placeholder="留空则使用默认开场白…">${escapeHtml(d.welcomeMessage || "")}</textarea>
+              </div>`
+            : ""
+        }
+        ${
+          d.suggestedRoutine
+            ? `<div class="gb-audition-routine ${d.routineEnabled ? "is-on" : ""}">
+                <div style="flex:1;min-width:180px;">
+                  <div style="font-size:12px;font-weight:600;color:${d.routineEnabled ? "#10B981" : "var(--fg-1)"};">
+                    ${d.routineEnabled ? `⏰ 已为你预填每日 ${escapeHtml(d.routineTime || d.suggestedRoutine.time)} 主动定时跟进` : `💡 定时主动追问建议（默认关闭，不打扰）`}
+                  </div>
+                  <div style="font-size:11px;color:var(--fg-2);margin-top:2px;">${escapeHtml(d.suggestedRoutine.reason || "")}</div>
+                </div>
+                ${
+                  !d.routineEnabled
+                    ? `<button type="button" id="m-ai-enable-routine" class="gb-mini-btn" style="color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));">⏰ 一键开启每日 ${escapeHtml(d.suggestedRoutine.time)}</button>`
+                    : `<span class="gb-badge-sm" style="color:#10B981;">✓ 已勾选（下方可改时间）</span>`
+                }
+              </div>`
+            : ""
+        }
+        <div class="gb-audition-refine">
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+            <span style="font-size:11px;color:var(--fg-3);">定向微调：</span>
+            ${refinePresets
+              .map(
+                ([lbl, inst]) =>
+                  `<button type="button" class="gb-mini-btn" data-refine-preset="${escapeHtml(inst)}" ${state.modal.generatingPersona ? "disabled" : ""}>${lbl}</button>`
+              )
+              .join("")}
+          </div>
+          <div style="display:flex;gap:6px;margin-top:6px;">
+            <input id="m-ai-refine-in" class="gb-input" style="padding:5px 9px;font-size:12px;flex:1;min-width:0;" value="${escapeHtml(state.modal.refineText || "")}" placeholder="${isEdit ? "输入你想怎么丰满这个老角色（如：补充2组真实说话示例、更像懂行老友）" : "或补一句自定义微调意见（保留当前草稿定向润色）…"}" />
+            <button type="button" id="m-ai-refine-btn" class="gb-btn" style="padding:0 10px;flex-shrink:0;color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--bd));" ${state.modal.generatingPersona ? "disabled" : ""}>${state.modal.generatingPersona ? "润色中…" : "🪄 增量润色"}</button>
+          </div>
+        </div>
+      </div>`;
+    };
 
     modalHtml = `<div class="gb-modal-mask" id="gb-modal-mask">
       <div class="gb-modal" role="dialog" aria-modal="true" aria-labelledby="gb-modal-title">
@@ -539,10 +626,19 @@ export function renderModal(state) {
             !isEdit
               ? `<div class="gb-form-2col" style="gap:10px;">
                   <div style="padding:10px 12px;border-radius:12px;background:linear-gradient(135deg,var(--accent-soft),var(--bg-1));border:1px solid var(--accent);display:flex;flex-direction:column;gap:7px;">
-                    <span style="font-size:12px;font-weight:700;color:var(--fg-0);">🎲 一句话 AI 抽卡捏搭子（免手写长提示词）</span>
+                    <span style="font-size:12px;font-weight:700;color:var(--fg-0);">🎲 一句话 AI 丰满捏搭子（自动写行为铁律 + 声纹示例 + 开场白）</span>
                     <div style="display:flex;gap:6px;">
-                      <input id="m-ai-wish-in" class="gb-input" style="padding:6px 9px;font-size:12px;flex:1;min-width:0;" value="${escapeHtml(state.modal.wishText || "")}" placeholder="如：说话像罗永浩、专门挑PPT漏洞的总监" />
-                      <button type="button" id="m-ai-wish-btn" class="gb-btn gb-btn-primary" style="padding:0 10px;flex-shrink:0;" ${state.modal.generatingPersona ? "disabled" : ""}>${state.modal.generatingPersona ? "抽卡中…" : "✨ 生成"}</button>
+                      <input id="m-ai-wish-in" class="gb-input" style="padding:6px 9px;font-size:12px;flex:1;min-width:0;" value="${escapeHtml(state.modal.wishText || "")}" placeholder="如：每天晚上9点主动抽查我英语口语的严格外教" />
+                      <button type="button" id="m-ai-wish-btn" class="gb-btn gb-btn-primary" style="padding:0 10px;flex-shrink:0;" ${state.modal.generatingPersona ? "disabled" : ""}>${state.modal.generatingPersona ? "深度捏人中…" : "✨ 生成"}</button>
+                    </div>
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+                      <span style="font-size:10.5px;color:var(--fg-3);">灵感：</span>
+                      ${wishSamples
+                        .map(
+                          ([lbl, txt]) =>
+                            `<button type="button" class="gb-mini-btn gb-wish-chip" data-wish-sample="${escapeHtml(txt)}" ${state.modal.generatingPersona ? "disabled" : ""}>${lbl}</button>`
+                        )
+                        .join("")}
                     </div>
                   </div>
                   <div style="padding:10px 12px;border-radius:12px;background:var(--bg-1);border:1px solid var(--bd);display:flex;flex-direction:column;gap:7px;">
@@ -553,6 +649,7 @@ export function renderModal(state) {
                     </div>
                   </div>
                 </div>
+                ${renderAuditionCard()}
                 <div>
                   <span class="gb-field-label">或从现成模板快速创建（创建后可自由修改）</span>
                   <div class="gb-preset-grid" style="max-height:175px;overflow-y:auto;">
@@ -569,7 +666,7 @@ export function renderModal(state) {
                       .join("")}
                   </div>
                 </div>`
-              : ""
+              : `${renderAuditionCard()}`
           }
 
           <div>
@@ -1440,50 +1537,93 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       d.tagline = host.querySelector("#m-bot-tag")?.value || "";
       d.capsulesText = host.querySelector("#m-bot-caps")?.value || "";
       d.systemPrompt = host.querySelector("#m-bot-prompt")?.value || "";
+      if (host.querySelector("#m-bot-welcome")) {
+        d.welcomeMessage = host.querySelector("#m-bot-welcome").value;
+      }
       d.routineEnabled = Boolean(host.querySelector("#m-rt-on")?.checked);
       d.routineTime = host.querySelector("#m-rt-time")?.value || "22:00";
       d.routinePrompt = host.querySelector("#m-rt-prompt")?.value || "";
       if (host.querySelector("#m-ai-wish-in")) {
         state.modal.wishText = host.querySelector("#m-ai-wish-in").value;
       }
+      if (host.querySelector("#m-ai-refine-in")) {
+        state.modal.refineText = host.querySelector("#m-ai-refine-in").value;
+      }
       if (host.querySelector("#m-role-token-in")) {
         state.modal.importTokenText = host.querySelector("#m-role-token-in").value;
       }
     };
 
+    const applyGeneratedDraft = (res, isRefineMode) => {
+      const gen = res.data.draft;
+      const curD = state.modal.draft;
+      const nextPatch = {
+        name: gen.name || curD.name,
+        avatarId: gen.avatarId || curD.avatarId,
+        speciesLabel: gen.speciesLabel || curD.speciesLabel || "定制 AI 伙伴",
+        statusQuote: gen.statusQuote || curD.statusQuote,
+        color: gen.color || curD.color,
+        tagline: gen.tagline || curD.tagline,
+        drawerKind: gen.drawerKind || curD.drawerKind || "none",
+        permissionTier: gen.permissionTier || curD.permissionTier || "note",
+        concise: Number.isFinite(Number(gen.concise)) ? Number(gen.concise) : curD.concise,
+        blunt: Number.isFinite(Number(gen.blunt)) ? Number(gen.blunt) : curD.blunt,
+        capsulesText: Array.isArray(gen.quickCapsules) ? gen.quickCapsules.join("\n") : curD.capsulesText,
+        systemPrompt: gen.systemPrompt || curD.systemPrompt || "",
+        welcomeMessage: gen.welcomeMessage || curD.welcomeMessage || "",
+        personaHighlights: Array.isArray(gen.personaHighlights) ? gen.personaHighlights : [],
+        suggestedRoutine: gen.suggestedRoutine || null,
+      };
+      if (!isRefineMode) {
+        nextPatch.avatarDataUrl = null;
+      }
+      // 若用户愿望/微调指令显式提到定时主动跟进，自动预填并勾选定时任务；未提定时仅保留建议卡不强制开启
+      if (gen.suggestedRoutine) {
+        if (gen.suggestedRoutine.enabled) {
+          nextPatch.routineEnabled = true;
+          nextPatch.routineTime = gen.suggestedRoutine.time || curD.routineTime || "21:00";
+          nextPatch.routinePrompt = gen.suggestedRoutine.prompt || curD.routinePrompt || "";
+        } else if (!curD.routineEnabled) {
+          nextPatch.routineTime = gen.suggestedRoutine.time || curD.routineTime || "21:00";
+          nextPatch.routinePrompt = gen.suggestedRoutine.prompt || curD.routinePrompt || "";
+        }
+      }
+      Object.assign(curD, nextPatch);
+      state.modal.personaGenerated = true;
+      state.modal.personaFallback = Boolean(res.data?.fallback);
+      state.modal.personaFallbackReason = res.data?.fallbackReason || "";
+      state.modal.personaModelUsed = res.data?.modelUsed || "";
+      state.modal.personaDurationMs = Number(res.data?.durationMs || 0);
+      if (state.modal.personaFallback) {
+        showToast("⚠️ 模型暂未返回，已先生成规则保底草稿，可点试镜卡里的「重试」");
+      } else {
+        showToast(
+          isRefineMode
+            ? "🪄 已按你的意见增量润色人设！满意后点右下角保存"
+            : "🎭 已生成全套灵魂人设与试镜开场白！可定向微调或直接领养"
+        );
+      }
+    };
+
     const runAiWishGen = async () => {
+      if (state.modal?.generatingPersona) return;
       syncDraft();
       const wish = String(host.querySelector("#m-ai-wish-in")?.value || state.modal.wishText || "").trim();
       if (!wish) return showToast("请先输入一句话描述你想捏个什么样的搭子");
       state.modal.wishText = wish;
+      state.modal.lastPersonaReq = { mode: "create", wish };
       state.modal.generatingPersona = true;
       renderModalHost();
       try {
         const res = await callTool(
           app,
           "app_manage_bot",
-          { action: "generate_persona", wish },
-          { actionLabel: "AI 抽卡捏人", showToast }
+          { action: "generate_persona", mode: "create", wish },
+          { actionLabel: "AI 丰满捏人", showToast, timeoutMs: 85_000 }
         );
         if (!res.ok || !res.data?.draft) return;
         if (!state.modal || state.modal.kind !== "bot") return;
-        const gen = res.data.draft;
-        Object.assign(state.modal.draft, {
-          name: gen.name || state.modal.draft.name,
-          avatarId: gen.avatarId || state.modal.draft.avatarId,
-          avatarDataUrl: null,
-          speciesLabel: gen.speciesLabel || "定制 AI 伙伴",
-          statusQuote: gen.statusQuote || state.modal.draft.statusQuote,
-          color: gen.color || state.modal.draft.color,
-          tagline: gen.tagline || state.modal.draft.tagline,
-          drawerKind: gen.drawerKind || "none",
-          permissionTier: gen.permissionTier || "note",
-          concise: Number.isFinite(Number(gen.concise)) ? Number(gen.concise) : 65,
-          blunt: Number.isFinite(Number(gen.blunt)) ? Number(gen.blunt) : 65,
-          capsulesText: Array.isArray(gen.quickCapsules) ? gen.quickCapsules.join("\n") : "",
-          systemPrompt: gen.systemPrompt || "",
-        });
-        showToast("🎲 已生成全套灵魂人设！可微调后点右下角「领养并创建」");
+        applyGeneratedDraft(res, false);
       } finally {
         if (state.modal && state.modal.kind === "bot") {
           state.modal.generatingPersona = false;
@@ -1491,12 +1631,102 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
         }
       }
     };
+
+    const runAiRefine = async (overrideInstruction = "") => {
+      if (state.modal?.generatingPersona) return;
+      syncDraft();
+      const inst = String(overrideInstruction || host.querySelector("#m-ai-refine-in")?.value || state.modal.refineText || "").trim();
+      if (!inst) return showToast("请先点选微调标签或输入一句润色要求");
+      state.modal.refineText = overrideInstruction ? "" : inst;
+      state.modal.lastPersonaReq = { mode: "refine", instruction: inst };
+      const curD = state.modal.draft;
+      const currentDraftPayload = {
+        name: curD.name,
+        avatarId: curD.avatarId,
+        speciesLabel: curD.speciesLabel,
+        statusQuote: curD.statusQuote,
+        color: curD.color,
+        tagline: curD.tagline,
+        drawerKind: curD.drawerKind,
+        modelId: curD.modelId,
+        permissionTier: curD.permissionTier,
+        concise: curD.concise,
+        blunt: curD.blunt,
+        quickCapsules: String(curD.capsulesText || "").split(/\n+/).map((s) => s.trim()).filter(Boolean).slice(0, 4),
+        welcomeMessage: curD.welcomeMessage || "",
+        systemPrompt: curD.systemPrompt || "",
+      };
+      state.modal.generatingPersona = true;
+      renderModalHost();
+      try {
+        const res = await callTool(
+          app,
+          "app_manage_bot",
+          {
+            action: "generate_persona",
+            mode: "refine",
+            instruction: inst,
+            wish: state.modal.wishText || curD.tagline || curD.name || inst,
+            currentDraft: currentDraftPayload,
+          },
+          { actionLabel: "AI 增量润色人设", showToast, timeoutMs: 85_000 }
+        );
+        if (!res.ok || !res.data?.draft) return;
+        if (!state.modal || state.modal.kind !== "bot") return;
+        applyGeneratedDraft(res, true);
+      } finally {
+        if (state.modal && state.modal.kind === "bot") {
+          state.modal.generatingPersona = false;
+          renderModalHost();
+        }
+      }
+    };
+
     host.querySelector("#m-ai-wish-btn")?.addEventListener("click", runAiWishGen);
     host.querySelector("#m-ai-wish-in")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         void runAiWishGen();
       }
+    });
+    host.querySelectorAll("[data-wish-sample]").forEach((b) =>
+      b.addEventListener("click", () => {
+        syncDraft();
+        state.modal.wishText = b.dataset.wishSample || "";
+        const inp = host.querySelector("#m-ai-wish-in");
+        if (inp) {
+          inp.value = state.modal.wishText;
+          inp.focus();
+        }
+      })
+    );
+    host.querySelectorAll("[data-refine-preset]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const inst = b.dataset.refinePreset || "";
+        if (inst) void runAiRefine(inst);
+      })
+    );
+    host.querySelector("#m-ai-refine-btn")?.addEventListener("click", () => void runAiRefine());
+    host.querySelector("#m-ai-refine-in")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        void runAiRefine();
+      }
+    });
+    host.querySelector("#m-ai-retry-btn")?.addEventListener("click", () => {
+      const last = state.modal?.lastPersonaReq;
+      if (last?.mode === "refine") void runAiRefine(last.instruction);
+      else void runAiWishGen();
+    });
+    host.querySelector("#m-ai-enable-routine")?.addEventListener("click", () => {
+      syncDraft();
+      const sr = state.modal.draft?.suggestedRoutine;
+      if (!sr) return;
+      state.modal.draft.routineEnabled = true;
+      state.modal.draft.routineTime = sr.time || state.modal.draft.routineTime || "21:00";
+      state.modal.draft.routinePrompt = sr.prompt || state.modal.draft.routinePrompt || "";
+      renderModalHost();
+      showToast(`⏰ 已开启每日 ${state.modal.draft.routineTime} 主动追问（可在底部随时修改时间）`);
     });
 
     const runImportRoleCard = async () => {
@@ -1716,13 +1946,14 @@ export function bindModalDOM({ app, state, renderModalHost, renderAll, refreshBo
       const routine = {
         enabled: d.routineEnabled,
         time: d.routineTime || "22:00",
-        kind: orig?.routine?.kind || (d.drawerKind === "topic" ? "morning_brief" : "diary_checkin"),
+        kind: orig?.routine?.kind || (d.routinePrompt.trim() ? "custom" : d.drawerKind === "topic" ? "morning_brief" : "diary_checkin"),
         prompt: d.routinePrompt.trim(),
         label: `每日 ${d.routineTime} 例行`,
         lastRunDate: orig?.routine?.lastRunDate || null,
       };
       const payload = {
         ...d,
+        welcomeMessage: String(d.welcomeMessage || "").trim(),
         styleSliders: { concise: d.concise, blunt: d.blunt },
         quickCapsules,
         routine,

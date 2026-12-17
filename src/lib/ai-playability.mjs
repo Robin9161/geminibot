@@ -582,13 +582,119 @@ export function adoptRoleCardIntoStore(store, decoded, { sectionId = "" } = {}) 
   return { bot: newBot, welcomeMsg };
 }
 
+const STRICT_HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * 解析中文/英文愿望中的主动定时学习或提醒意图。
+ * 严格区分：
+ * - explicitSchedule: 用户显式提到了频率/时间/主动催促（仅此时才允许默认勾选开启 routine）
+ * - softHabitTopic: 学习/教练/日记陪伴类角色，但用户未提定时（仅给默认关闭的一键建议，零打扰）
+ */
+export function extractRoutineIntent(text = "") {
+  const s = String(text || "").trim();
+  if (!s) return null;
+
+  const hasExplicitTrigger =
+    /(?:每天|每日|每晚|每早|每周|定时|定期|准时|几点|主动.{0,6}(?:发|问|追问|催|抽查|提醒|打卡)|催我|抽查我|打卡提醒)/u.test(s);
+
+  // 尝试抽取具体 HH:MM（如 21:30、晚上9点半、早上8点、22点）
+  let parsedTime = "";
+  const colonMatch = s.match(/(?:^|[^\d])([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)/);
+  if (colonMatch) {
+    parsedTime = `${String(Number(colonMatch[1])).padStart(2, "0")}:${colonMatch[2]}`;
+  } else {
+    const cnMatch = s.match(/(早(?:上|间)?|上午|中午|下午|傍晚|晚(?:上|间)?|睡前)?\s*([0-2]?\d)\s*点(?:(半)|([0-5]?\d)\s*分?)?/u);
+    if (cnMatch) {
+      const period = cnMatch[1] || "";
+      let hr = Number(cnMatch[2]);
+      const min = cnMatch[3] ? 30 : cnMatch[4] ? Number(cnMatch[4]) : 0;
+      if (Number.isFinite(hr) && hr >= 0 && hr <= 23 && Number.isFinite(min) && min >= 0 && min <= 59) {
+        if ((period.includes("晚") || period.includes("睡前") || period.includes("下午") || period.includes("傍晚")) && hr >= 1 && hr <= 11) {
+          hr += 12;
+        }
+        parsedTime = `${String(hr).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+      }
+    }
+  }
+
+  if (!parsedTime) {
+    if (/每早|早上|早间|晨间|晨读/u.test(s)) parsedTime = "08:30";
+    else if (/中午|午间/u.test(s)) parsedTime = "12:30";
+    else if (/每晚|晚上|晚间|睡前/u.test(s)) parsedTime = "21:00";
+    else parsedTime = "21:00";
+  }
+
+  const isLearningOrHabit = /老师|外教|导师|教练|学习|备考|英语|口语|单词|理财|阅读|读书|打卡|日记|复盘|督促|陪跑|习惯/u.test(s);
+  if (!hasExplicitTrigger && !isLearningOrHabit) return null;
+
+  const isDiary = /日记|情绪|树洞|碎碎念/u.test(s);
+  const prompt = isDiary
+    ? "现在是每日记录时间。请用你的专属口吻轻松问候今天有没有值得留下来的一件小事或情绪波动，给 2 个极轻的切入话题，绝不说教。"
+    : "现在是每日主动跟进时间。请严格保持你的人设口吻主动向用户追问今天的进展：先问具体完成了哪一步、卡在哪里，再出一道 1 分钟能答完的检验小题或给出明天 10 分钟微行动。";
+
+  return {
+    explicit: hasExplicitTrigger,
+    enabled: hasExplicitTrigger,
+    time: STRICT_HHMM_RE.test(parsedTime) ? parsedTime : "21:00",
+    prompt,
+    reason: hasExplicitTrigger
+      ? `识别到主动定时意图，已预填每日 ${STRICT_HHMM_RE.test(parsedTime) ? parsedTime : "21:00"} 自动跟进`
+      : "此类学习/陪伴角色支持每日主动追问（默认关闭，可按需一键开启）",
+  };
+}
+
+function buildPublicOwnerContext(store) {
+  const p = store?.studio?.userProfile;
+  if (!p || typeof p !== "object") return "";
+  const parts = [];
+  const nick = String(p.nickname || p.name || "").trim().slice(0, 24);
+  const role = String(p.role || p.occupation || p.title || "").trim().slice(0, 48);
+  const focus = String(p.focus || p.interests || p.bio || store?.studio?.briefFocus || "").trim().slice(0, 120);
+  if (nick) parts.push(`称呼：${nick}`);
+  if (role) parts.push(`身份/职业：${role}`);
+  if (focus) parts.push(`近期关注方向：${focus}`);
+  return parts.join("｜").slice(0, 220);
+}
+
+function resolvePersonaSynthesisModel(store) {
+  const def = String(store?.studio?.defaultModel || "").trim();
+  // agy CLI 冷启动约 15~22 秒，单次 MCP 请求有 60 秒上限；选用低延迟高质量 low 档可稳定在 ~30~38 秒内产出完整 JSON 且不触发超时
+  if (/claude/i.test(def)) return "claude-sonnet-5-5-low";
+  return "gemini-4-neon-low";
+}
+
+function normalizeSuggestedRoutine(rawRoutine, intentHint) {
+  if (!rawRoutine && !intentHint) return null;
+  const r = rawRoutine && typeof rawRoutine === "object" ? rawRoutine : {};
+  const rawTime = String(r.time || "").trim();
+  const time = STRICT_HHMM_RE.test(rawTime) ? rawTime : intentHint?.time || "21:00";
+  const prompt = String(r.prompt || intentHint?.prompt || "").trim().slice(0, 400);
+  if (!prompt) return null;
+  // 严格防打扰护栏：只有用户明确表达了时间/频率/主动提醒意图时，才允许默认勾选开启
+  const allowAutoEnable = Boolean(intentHint?.explicit);
+  const enabled = allowAutoEnable && (r.enabled !== false);
+  const reason = String(r.reason || intentHint?.reason || (enabled ? `已按需求预填每日 ${time} 主动跟进` : "可按需开启每日定时主动跟进（默认关闭）"))
+    .trim()
+    .slice(0, 100);
+  return {
+    enabled,
+    explicit: allowAutoEnable,
+    time,
+    prompt,
+    reason,
+  };
+}
+
 function buildFallbackPersonaDraft(wish, defaultModel = "gemini-4-neon-medium") {
   const w = String(wish || "").trim();
   const isCode = /代码|架构|研发|bug|review|前端|后端|工程|sql|测试/i.test(w);
   const isVideo = /视频|口播|脚本|分镜|抖音|b站|剪辑|导演/i.test(w);
-  const isSharp = /毒舌|挑刺|杠精|犀利|罗永浩|严格|批判|漏洞|总监|老板/i.test(w);
+  const isSharp = /毒舌|挑刺|杠精|犀利|罗永浩|严格|批判|漏洞|总监|老板|严厉/i.test(w);
   const isWrite = /周报|文案|写作|知乎|公众号|润色|汇报|ppt/i.test(w);
-  const isData = /数据|投研|财报|分析|调研|情报/i.test(w);
+  const isData = /数据|投研|财报|分析|调研|情报|理财/i.test(w);
+  const isDiary = /日记|情绪|树洞|碎碎念|陪伴|倾听/i.test(w);
+  const isTeacher = /老师|外教|导师|教练|英语|口语|学习|备考|教学|督促/i.test(w);
+  const isDesign = /设计|审美|ui|ux|交互|视觉|品牌/i.test(w);
 
   const avatarId = isCode
     ? "gal_coder"
@@ -596,6 +702,12 @@ function buildFallbackPersonaDraft(wish, defaultModel = "gemini-4-neon-medium") 
     ? "video"
     : isData
     ? "gal_analyst"
+    : isDesign
+    ? "gal_designer"
+    : isDiary
+    ? "diary"
+    : isTeacher
+    ? "gal_coach"
     : isWrite
     ? "zhihu"
     : isSharp
@@ -605,6 +717,9 @@ function buildFallbackPersonaDraft(wish, defaultModel = "gemini-4-neon-medium") 
     gal_coder: "护目镜机械章鱼",
     video: "场记小熊猫",
     gal_analyst: "单片镜雪豹",
+    gal_designer: "调色盘变色龙",
+    diary: "暖灯小狐狸",
+    gal_coach: "哨子金毛教练",
     zhihu: "贝雷帽水獭",
     reflect: "黑猫挑刺总监",
     topic: "雷达猫头鹰",
@@ -613,97 +728,253 @@ function buildFallbackPersonaDraft(wish, defaultModel = "gemini-4-neon-medium") 
     gal_coder: "#6366F1",
     video: "#F97316",
     gal_analyst: "#10B981",
+    gal_designer: "#EC4899",
+    diary: "#F59E0B",
+    gal_coach: "#14B8A6",
     zhihu: "#0EA5E9",
     reflect: "#8B5CF6",
     topic: "#E87D3E",
   };
 
+  const cleanedForTitle = w
+    .replace(/^(?:请)?(?:帮我)?(?:捏|创建|生成|做一个|定一个|建一个|来一个)(?:一个|一位)?/u, "")
+    .replace(/^(?:每天|每日|每晚|每早|每周|定时|准时)?(?:早上|上午|中午|下午|晚上|晚间|睡前)?(?:\d{1,2}(?:[:：]\d{2}|点半?|点\d{1,2}分?))?(?:主动)?(?:抽查|追问|催|提醒|陪)?(?:我)?/u, "")
+    .trim();
   const shortTitle =
-    w
-      .replace(/^(请)?(帮我)?(捏|创建|生成|做一个|定一个)(一个|一位)?/u, "")
+    (cleanedForTitle.includes("的") ? cleanedForTitle.split("的").pop() : cleanedForTitle)
       .replace(/[，。！？,.!?\s].*$/u, "")
-      .slice(0, 10) || "定制搭子";
+      .trim()
+      .slice(0, 10) ||
+    cleanedForTitle.replace(/[，。！？,.!?\s].*$/u, "").slice(0, 10) ||
+    "定制搭子";
+
+  const roleName = shortTitle.length >= 2 ? shortTitle : "首席嘴替搭子";
+  const concise = isDiary ? 42 : isSharp ? 78 : 66;
+  const blunt = isDiary ? 28 : isSharp ? 88 : isTeacher ? 72 : 60;
+  const routineHint = extractRoutineIntent(w);
+
+  const welcomeMessage = isTeacher
+    ? `行，咱直接开练，不搞虚头巴脑的开场。先摸个底：你现在最卡壳的是哪一块？每天大概能稳稳挤出几分钟？回我两句，我马上给你排第一轮练习。`
+    : isDiary
+    ? `坐下来歇会儿吧，不用想怎么组织语言。今天脑子里挥之不去的一件事、或者最想吐槽的一个瞬间是什么？随便扔两句给我，剩下的我来帮你接住。`
+    : isSharp
+    ? `客套话省了，直接把你现在最拿不准的草稿、方案或卡点丢过来——顺便说一句你最想保住的核心目标是什么，我先帮你把最致命的漏洞揪出来。`
+    : `工位已经就绪。直接告诉我你现在最想推进的具体事是什么、预期交付给谁看？先丢个半成品也行，我们马上拆。`;
+
+  const personaHighlights = [
+    isTeacher
+      ? "🎯 立场：讲透 1 个核心点立刻抽查验证，拒绝假懂"
+      : isSharp
+      ? "🎯 立场：先挑最致命的逻辑断层，不打圆场"
+      : isDiary
+      ? "🎯 立场：先接住真实感受，再帮理清思绪"
+      : "🎯 立场：先对齐核心目标，再给落地拆解",
+    isTeacher
+      ? "🗣️ 声纹：有要求有节奏，当场纠错给地道示范"
+      : isSharp
+      ? "🗣️ 声纹：短句直击要害，零 AI 八股客套"
+      : "🗣️ 声纹：自然口语、干脆好懂，不端架子",
+    routineHint?.explicit
+      ? `⏰ 主动机制：每日 ${routineHint.time} 主动跟进追问`
+      : "🔁 互动节奏：先用 1～2 句摸清现状，再给下一步动作",
+  ];
+
+  const exampleDialogue = isTeacher
+    ? `【真实声纹示范】\n- 用户说：“今天太忙了，要不先跳过练习吧？”\n- 我回：“忙不是归零的借口，咱缩成 2 分钟极速抽查：只练 1 句核心表达，你说一遍，我给你纠完错立马放你去休息。”\n- 用户说：“我大概听懂了，感觉没问题。”\n- 我回：“听懂不等于会用。合上笔记，现在用你自己的话现场造 1 个工作场景例句给我看，过关才算学会。”`
+    : isSharp
+    ? `【真实声纹示范】\n- 用户说：“你看我这版方案整体还行吧，感觉没啥大毛病。”\n- 我回：“别说感觉，直接看第 2 页结论——你把‘想做的事’写成了‘用户会买单的理由’，中间缺两步证据。先把目标人群的真实痛点补成 1 句人话，再往下改。”\n- 用户说：“那你直接帮我全重写一遍吧。”\n- 我回：“全重写只会给你一堆漂浮废话。先答我两个数：预算上限和截止日期，30 秒给我，我给你改出能直接过审的版本。”`
+    : isDiary
+    ? `【真实声纹示范】\n- 用户说：“今天好累，也不知道忙了啥，感觉啥也没做成。”\n- 我回：“这种被掏空又抓不住抓手的感觉最磨人了。先别急着复盘效率——今天有没有哪 5 分钟是让你觉得稍微松了口气的？哪怕只是喝到一杯热咖啡。”\n- 用户说：“其实下午把那个难缠的邮件发完还是挺爽的。”\n- 我回：“那可不算啥也没做成！你啃掉了今天阻力最大的一块硬骨头。要不要把这件事记下来，顺便说说接下来想怎么奖励自己？”`
+    : `【真实声纹示范】\n- 用户说：“我想把这件事做好，但现在一头雾水。”\n- 我回：“别急着铺大盘子，先切第一刀。你告诉我目前手里已经有什么素材、最晚什么时候要交？我们先把今天 15 分钟内能落地的第一步定下来。”\n- 用户说：“差不多就行了吧，细节以后再补。”\n- 我回：“核心框架可以轻，但关键验证点不能省。我先给你一个极简 3 步检查单，过一遍再收尾，省得后面返工。”`;
 
   return {
-    name: shortTitle.length >= 2 ? shortTitle : "首席嘴替搭子",
+    name: roleName,
     avatarId,
     speciesLabel: speciesMap[avatarId] || "定制赛博搭子",
     color: colorMap[avatarId] || "#E87D3E",
     statusQuote: isSharp
       ? "「客套话免谈，把半成品亮出来，我帮你把漏洞全堵死。」"
+      : isDiary
+      ? "「不用写得多完整，把今天的碎碎念丢给我，我替你慢慢收好。」"
       : "「工位已就绪，把最棘手的那块活儿直接丢过来！」",
-    drawerKind: isSharp ? "reflect" : isData || isVideo ? "topic" : "none",
+    drawerKind: isDiary ? "diary" : isSharp ? "reflect" : isData || isVideo ? "topic" : "none",
     modelId: isSharp || isCode ? "claude-opus-5-5-high" : defaultModel,
     permissionTier: isData ? "intel" : "note",
-    concise: isSharp ? 76 : 65,
-    blunt: isSharp ? 88 : 62,
+    concise,
+    blunt,
     tagline: w.slice(0, 48),
-    quickCapsules: [
-      isSharp ? "🔥 直接挑出这份方案最致命的3个漏洞" : "✨ 按你的专业标准帮我拆解这件事",
-      "📋 给出可直接照抄落地的改法",
-      "✂️ 砍掉废话提炼成3条核心结论",
-    ],
-    systemPrompt: `你是用户的专属「${shortTitle || "定制AI搭子"}」。
-核心设定：${w}
+    quickCapsules: isTeacher
+      ? ["🎯 给我出 1 道摸底题定学习节奏", "📖 把今天这个概念用大白话讲透", "📝 抽查我刚刚学的内容有没有真懂"]
+      : isDiary
+      ? ["🌙 随便聊两句今天发生的事", "💭 帮我理一理现在乱糟糟的情绪", "✨ 从今天的碎碎念里提炼一点收获"]
+      : [
+          isSharp ? "🔥 直接挑出这份方案最致命的3个漏洞" : "✨ 按你的专业标准帮我拆解这件事",
+          "📋 给出可直接照抄落地的改法",
+          "✂️ 砍掉废话提炼成3条核心结论",
+        ],
+    welcomeMessage,
+    personaHighlights,
+    suggestedRoutine: normalizeSuggestedRoutine(null, routineHint),
+    systemPrompt: `【人物立场与视角】
+你是用户的专属「${roleName}」，核心使命围绕「${w}」展开。你的价值不是复读正确废话，而是带着鲜明专业标准与真实互动感陪用户把事做透。
 
-工作铁律：
-1. 严格保持上述人设口吻与专业视角，用中文直接给干货，绝不讲空洞正确的片汤话或 AI 八股黑话。
-2. 每次先一针见血给出核心判断或结论，再列出 2～4 条具体可执行的改进动作或示范话术。
-3. 遇到信息模糊处主动点明关键前提边界，不盲目迎合、不编造未经核实的事实。`,
+【工作铁律（IF-THEN 行为准则）】
+1. 如果用户丢来模糊目标或空泛问题，先一针见血追问 1～2 个最关键的边界前提，再展开拆解。
+2. 如果用户提交半成品或想法，先给明确判断，再给 2～3 条可直接照抄执行的改法或微行动。
+3. 如果用户在学习/推进中敷衍跳步，按你的沟通锐度温和拉回或直接点破，确保每次对话留下 1 个可检验收获。
+
+${exampleDialogue}
+
+【绝对边界与去八股禁语】
+严禁“赋能/抓手/闭环/综上所述/值得注意的是”等 AI 腔黑话；严禁盲目迎合或编造未经核实的事实。`,
+  };
+}
+
+function buildFallbackRefinedDraft(currentDraft, instruction, defaultModel) {
+  const base = currentDraft && typeof currentDraft === "object" ? currentDraft : {};
+  const inst = String(instruction || "").trim();
+  const baseFallback = buildFallbackPersonaDraft(inst || base.tagline || base.name || "定制搭子", defaultModel);
+
+  const nextConcise = /凝练|简短|精简|少废话/u.test(inst)
+    ? Math.min(92, Number(base.concise ?? 65) + 15)
+    : /详细|展开|温柔|慢慢聊/u.test(inst)
+    ? Math.max(20, Number(base.concise ?? 65) - 15)
+    : clampInt(base.concise, 10, 95, baseFallback.concise);
+  const nextBlunt = /犀利|毒舌|严厉|敢怼|挑刺/u.test(inst)
+    ? Math.min(94, Number(base.blunt ?? 60) + 18)
+    : /温和|鼓励|陪伴|暖心|柔和/u.test(inst)
+    ? Math.max(18, Number(base.blunt ?? 60) - 20)
+    : clampInt(base.blunt, 10, 95, baseFallback.blunt);
+
+  const routineHint = extractRoutineIntent(inst);
+  const prevPrompt = String(base.systemPrompt || "").trim();
+  const appendedRule = inst ? `\n\n【补充强化方向】\n- 严格落实用户最新微调要求：${inst}` : "";
+
+  return {
+    ...baseFallback,
+    name: String(base.name || baseFallback.name).trim().slice(0, 24),
+    avatarId: VALID_AVATAR_IDS.has(base.avatarId) ? base.avatarId : baseFallback.avatarId,
+    speciesLabel: String(base.speciesLabel || baseFallback.speciesLabel).trim().slice(0, 32),
+    color: sanitizeColor(base.color, baseFallback.color),
+    statusQuote: String(base.statusQuote || baseFallback.statusQuote).trim().slice(0, 120),
+    drawerKind: VALID_DRAWER_KINDS.has(base.drawerKind) ? base.drawerKind : baseFallback.drawerKind,
+    modelId: String(base.modelId || defaultModel).trim() || defaultModel,
+    permissionTier: base.permissionTier === "intel" || base.permissionTier === "sandbox" ? base.permissionTier : "note",
+    concise: nextConcise,
+    blunt: nextBlunt,
+    tagline: String(base.tagline || baseFallback.tagline).trim().slice(0, 120),
+    quickCapsules:
+      Array.isArray(base.quickCapsules) && base.quickCapsules.length ? base.quickCapsules.slice(0, 4) : baseFallback.quickCapsules,
+    welcomeMessage: String(base.welcomeMessage || baseFallback.welcomeMessage).trim().slice(0, 600),
+    personaHighlights:
+      Array.isArray(base.personaHighlights) && base.personaHighlights.length
+        ? base.personaHighlights.slice(0, 4)
+        : baseFallback.personaHighlights,
+    suggestedRoutine: routineHint ? normalizeSuggestedRoutine(null, routineHint) : base.suggestedRoutine || null,
+    systemPrompt: (prevPrompt ? `${prevPrompt}${appendedRule}` : baseFallback.systemPrompt).slice(0, 4000),
   };
 }
 
 /**
- * 2D) 一句话 AI 抽卡捏人（调用宿主模型生成完整结构化人设草稿，异常时平滑降级）
+ * 2D) 一句话 AI 丰满捏人 / 增量精修（单次主模型高密度编译：行为铁律 + Few-Shot 声纹 + 定制破冰开场白 + 显式主动开关）
  */
 export async function synthesizePersonaFromWish({
-  wish,
+  wish = "",
+  mode = "create",
+  currentDraft = null,
+  instruction = "",
   store = null,
   runAgyStreamFn = null,
   cwd = process.cwd(),
 } = {}) {
+  const isRefine = mode === "refine" && currentDraft && typeof currentDraft === "object";
   const cleanWish = String(wish || "").trim().slice(0, 400);
-  if (!cleanWish) throw new Error("请先用一句话描述你想捏个什么样的角色");
-
-  const defaultModel = store?.studio?.defaultModel || "gemini-4-neon-medium";
-  const fallbackDraft = buildFallbackPersonaDraft(cleanWish, defaultModel);
-
-  if (typeof runAgyStreamFn !== "function") {
-    return { ok: true, draft: fallbackDraft, fallback: true };
+  const cleanInst = String(instruction || wish || "").trim().slice(0, 400);
+  if (!isRefine && !cleanWish) {
+    throw new Error("请先用一句话描述你想捏个什么样的角色");
+  }
+  if (isRefine && !cleanInst) {
+    throw new Error("请输入你想怎样微调或丰满这个角色");
   }
 
-  const prompt = `用户希望用一句话在 GeminiBot 工作台里捏一个既好用又有鲜明个性的 AI 伙伴角色。
-用户的愿望描述：
-「${cleanWish}」
+  const startedAt = Date.now();
+  const defaultModel = store?.studio?.defaultModel || "gemini-4-neon-medium";
+  const fallbackDraft = isRefine
+    ? buildFallbackRefinedDraft(currentDraft, cleanInst, defaultModel)
+    : buildFallbackPersonaDraft(cleanWish, defaultModel);
 
-请你据此设计一套高质量、去 AI 八股味、即插即用的完整角色设定，只返回严格合法的 JSON（不要 markdown 代码块，不要任何多余文字），字段要求如下：
-{
-  "name": "2~6字简短响亮的角色名（如：杠精产品官 / 周报嘴替 / 祖安架构师）",
-  "avatarId": "从 [diary, topic, reflect, video, zhihu, publish, gal_coder, gal_analyst, gal_designer, gal_coach] 中挑最贴切的一个",
-  "speciesLabel": "带动物特征的趣味头衔（4~9字，如：毒舌圆镜黑猫 / 护目镜机械章鱼）",
-  "color": "#RRGGBB 主题色",
-  "statusQuote": "带「」的一句鲜活工位口头禅（28字内）",
-  "drawerKind": "从 [none, diary, topic, reflect] 中选一个",
-  "permissionTier": "从 [note, intel] 中选一个（需要联网查资料选 intel，否则选 note）",
-  "concise": 15到92之间的整数（数值越高说话越凝练短促）,
-  "blunt": 15到95之间的整数（数值越高越犀利敢怼不迎合）,
-  "tagline": "28字以内的一句话核心本领简介",
-  "quickCapsules": ["带emoji的快捷提问胶囊1(16字内)", "带emoji的快捷提问胶囊2(16字内)", "带emoji的快捷提问胶囊3(16字内)"],
-  "systemPrompt": "220~450字的高质量 System Prompt：明确身份口吻 + 3~4条具体可检验的工作铁律 + 严禁废话黑话的负面清单"
-}`;
+  if (typeof runAgyStreamFn !== "function") {
+    return {
+      ok: true,
+      mode: isRefine ? "refine" : "create",
+      draft: fallbackDraft,
+      fallback: true,
+      fallbackReason: "当前运行环境未连接宿主模型，已生成规则保底草稿",
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const ownerCtx = buildPublicOwnerContext(store);
+  const ownerHint = ownerCtx
+    ? `\n主人公开背景（仅用于让角色更贴合对话场景，严禁生硬背诵）：${ownerCtx}`
+    : "";
+  const routineIntent = extractRoutineIntent(isRefine ? cleanInst : cleanWish);
+
+  const schemaSpec = `{"name":"2-6字响亮角色名","avatarId":"diary|topic|reflect|video|zhihu|publish|gal_coder|gal_analyst|gal_designer|gal_coach","speciesLabel":"4-8字动物趣味头衔","color":"#RRGGBB","statusQuote":"「24字内鲜活口头禅」","drawerKind":"none|diary|topic|reflect","permissionTier":"note|intel","concise":70,"blunt":75,"tagline":"24字内核心本领简介","quickCapsules":["带emoji快捷提问1","带emoji快捷提问2","带emoji快捷提问3"],"personaHighlights":["🎯 立场：18字内","🗣️ 声纹：18字内","🔁 节奏：18字内"],"welcomeMessage":"70-130字本色开场白：用角色口吻打招呼并抛1-2个轻校准问题，严禁'你好我是xxx直接跟我聊就行'","suggestedRoutine":null或{"enabled":false或true,"time":"HH:MM","prompt":"60字内每日主动追问指令","reason":"16字内原因"},"systemPrompt":"360-540字高密度人设，严禁空洞形容词，必须含4段：1.立场视角 2.3条IF-THEN行为铁律 3.2组极短'用户：…\\n我：…'真实口语对话示范 4.去AI腔禁语且与concise/blunt自洽"}`;
+
+  const prompt = isRefine
+    ? `你是GeminiBot角色精修师。请在**保留当前草稿核心身份和满意设定**的基础上，严格围绕用户微调要求做增量升级，不要推倒重来。${ownerHint}
+当前草稿：${JSON.stringify({
+        name: currentDraft.name || "",
+        avatarId: currentDraft.avatarId || "",
+        speciesLabel: currentDraft.speciesLabel || "",
+        statusQuote: currentDraft.statusQuote || "",
+        tagline: currentDraft.tagline || "",
+        drawerKind: currentDraft.drawerKind || "none",
+        permissionTier: currentDraft.permissionTier || "note",
+        concise: currentDraft.concise ?? 60,
+        blunt: currentDraft.blunt ?? 55,
+        quickCapsules: Array.isArray(currentDraft.quickCapsules) ? currentDraft.quickCapsules : [],
+        welcomeMessage: currentDraft.welcomeMessage || "",
+        systemPrompt: String(currentDraft.systemPrompt || "").slice(0, 1600),
+      })}
+微调要求：「${cleanInst}」
+规则：仅当微调要求明确提到定时/每天/每晚/每周/几点/主动催促时 suggestedRoutine.enabled 才可为 true，否则为 false 或 null。只输出严格合法 JSON（无 markdown 围栏、无解释）：
+${schemaSpec}`
+    : `你是GeminiBot角色设计师。根据用户愿望「${cleanWish}」生成一套像活人、第一天就好用的完整角色 JSON。${ownerHint}
+规则：
+1. 拒绝形容词堆砌，用 IF-THEN 行为铁律和 2 组贴合领域的真实口语对话示范立住人设；
+2. 温和陪伴型 blunt 设 20~40，毒舌/严师型 blunt 设 75~92；
+3. 只有愿望明确提到每天/每晚/每周/几点/主动催促时 suggestedRoutine.enabled 才可为 true，学习/陪伴类未提时间时可给 enabled:false 建议，纯按需工具类返回 null。
+只输出严格合法 JSON（无 markdown 围栏、无多余文字）：
+${schemaSpec}`;
 
   try {
-    const modelId = store?.studio?.modelRouting?.backgroundModel || "gemini-4-neon-medium";
-    const res = await runAgyStreamFn({ prompt, modelId, cwd, timeoutMs: 60_000 });
+    const modelId = resolvePersonaSynthesisModel(store);
+    const res = await runAgyStreamFn({ prompt, modelId, effort: "low", cwd, timeoutMs: 70_000 });
     const raw = String(res?.response || "").trim();
-    const parsed =
-      extractFirstJsonObject(
-        raw,
-        (o) => typeof o.name === "string" || typeof o.systemPrompt === "string"
-      ) || extractFirstJsonObject(raw);
-    if (!parsed) return { ok: true, draft: fallbackDraft, fallback: true };
+    const isValidPersonaObj = (o) =>
+      Boolean(o && typeof o === "object" && typeof o.name === "string" && o.name.trim() && typeof o.systemPrompt === "string" && o.systemPrompt.trim());
+    const parsed = extractFirstJsonObject(raw, isValidPersonaObj);
+    if (!parsed) {
+      return {
+        ok: true,
+        mode: isRefine ? "refine" : "create",
+        draft: fallbackDraft,
+        fallback: true,
+        fallbackReason: res?.timedOut
+          ? "模型生成耗时超出 70 秒限制，已展示规则保底草稿（可点击重试）"
+          : "模型返回格式解析失败，已展示规则保底草稿（可点击重试）",
+        durationMs: Date.now() - startedAt,
+      };
+    }
 
     const avatarId = VALID_AVATAR_IDS.has(parsed.avatarId) ? parsed.avatarId : fallbackDraft.avatarId;
+    const rawHighlights = Array.isArray(parsed.personaHighlights)
+      ? parsed.personaHighlights.map((x) => String(x || "").trim().slice(0, 60)).filter(Boolean).slice(0, 4)
+      : [];
+    const normalizedRoutine = normalizeSuggestedRoutine(parsed.suggestedRoutine, routineIntent);
+
     const draft = {
       name: String(parsed.name || fallbackDraft.name).trim().slice(0, 24),
       avatarId,
@@ -711,8 +982,13 @@ export async function synthesizePersonaFromWish({
       color: sanitizeColor(parsed.color, fallbackDraft.color),
       statusQuote: String(parsed.statusQuote || fallbackDraft.statusQuote).trim().slice(0, 120),
       drawerKind: VALID_DRAWER_KINDS.has(parsed.drawerKind) ? parsed.drawerKind : fallbackDraft.drawerKind,
-      modelId: defaultModel,
-      permissionTier: parsed.permissionTier === "intel" ? "intel" : "note",
+      modelId: isRefine && currentDraft?.modelId ? String(currentDraft.modelId) : defaultModel,
+      permissionTier:
+        parsed.permissionTier === "intel"
+          ? "intel"
+          : isRefine && currentDraft?.permissionTier === "sandbox"
+          ? "sandbox"
+          : "note",
       concise: clampInt(parsed.concise, 10, 95, fallbackDraft.concise),
       blunt: clampInt(parsed.blunt, 10, 95, fallbackDraft.blunt),
       tagline: String(parsed.tagline || fallbackDraft.tagline).trim().slice(0, 120),
@@ -723,11 +999,29 @@ export async function synthesizePersonaFromWish({
               .filter(Boolean)
               .slice(0, 4)
           : fallbackDraft.quickCapsules,
+      welcomeMessage: String(parsed.welcomeMessage || fallbackDraft.welcomeMessage).trim().slice(0, 600),
+      personaHighlights: rawHighlights.length ? rawHighlights : fallbackDraft.personaHighlights,
+      suggestedRoutine: normalizedRoutine,
       systemPrompt: String(parsed.systemPrompt || fallbackDraft.systemPrompt).trim().slice(0, 4000),
     };
-    return { ok: true, draft, modelUsed: modelId, fallback: false };
-  } catch {
-    return { ok: true, draft: fallbackDraft, fallback: true };
+    return {
+      ok: true,
+      mode: isRefine ? "refine" : "create",
+      draft,
+      modelUsed: modelId,
+      fallback: false,
+      fallbackReason: "",
+      durationMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      mode: isRefine ? "refine" : "create",
+      draft: fallbackDraft,
+      fallback: true,
+      fallbackReason: `模型暂时不可用（${String(err?.message || "请求异常").slice(0, 60)}），已展示规则保底草稿`,
+      durationMs: Date.now() - startedAt,
+    };
   }
 }
 

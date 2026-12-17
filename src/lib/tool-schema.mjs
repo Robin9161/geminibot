@@ -171,6 +171,9 @@ export const TOOL_SCHEMAS = {
       cardToken: z.string().nullish(),
       includeStyleSamples: z.boolean().nullish(),
       wish: z.string().nullish(),
+      mode: z.enum(["create", "refine"]).nullish(),
+      instruction: z.string().nullish(),
+      currentDraft: openObject.nullish(),
       sectionId: z.string().nullish(),
       data: openObject.optional(),
     })
@@ -193,12 +196,17 @@ export const TOOL_SCHEMAS = {
           message: "import_card 需要非空 cardToken",
         });
       }
-      if (val.action === "generate_persona" && !String(val.wish || "").trim()) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["wish"],
-          message: "generate_persona 需要非空 wish",
-        });
+      if (val.action === "generate_persona") {
+        const isRefine = val.mode === "refine";
+        const hasWish = Boolean(String(val.wish || "").trim());
+        const hasInst = Boolean(String(val.instruction || "").trim());
+        if (isRefine ? !hasInst && !hasWish : !hasWish) {
+          ctx.addIssue({
+            code: "custom",
+            path: [isRefine ? "instruction" : "wish"],
+            message: isRefine ? "refine 模式需要非空 instruction 或 wish" : "generate_persona 需要非空 wish",
+          });
+        }
       }
     }),
 

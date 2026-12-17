@@ -1649,7 +1649,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (action === "generate_persona") {
       const sysCwd = await ensureSystemWorkDir();
       const gen = await synthesizePersonaFromWish({
-        wish: args.wish,
+        wish: args.wish || "",
+        mode: args.mode || "create",
+        instruction: args.instruction || "",
+        currentDraft: args.currentDraft || null,
         store,
         runAgyStreamFn: runAgyStream,
         cwd: sysCwd,
@@ -1657,18 +1660,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (!gen.fallback && gen.modelUsed) {
         recordModelUsage(store, {
           botId: "_system",
-          botName: "AI捏人抽卡",
+          botName: args.mode === "refine" ? "AI人设精修" : "AI捏人抽卡",
           modelId: gen.modelUsed,
           taskType: "other",
           isBackground: false,
         });
         await persistStore().catch(() => {});
       }
-      return ok({ ok: true, draft: gen.draft, fallback: Boolean(gen.fallback) });
+      return ok({
+        ok: true,
+        mode: gen.mode || (args.mode === "refine" ? "refine" : "create"),
+        draft: gen.draft,
+        fallback: Boolean(gen.fallback),
+        fallbackReason: gen.fallbackReason || "",
+        modelUsed: gen.modelUsed || "",
+        durationMs: Number(gen.durationMs || 0),
+      });
     }
     if (action === "create") {
       const id = `bot-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
+      const customWelcome = String(data.welcomeMessage || "").trim().slice(0, 600);
+      const welcomeText = customWelcome || `你好，我是「${String(data.name || "新 AI 伙伴").trim()}」。${String(data.tagline || "自定义职能角色").trim()}，直接跟我聊就行。`;
       const newBot = {
         id,
         name: String(data.name || "新 AI 伙伴").trim(),
@@ -1697,7 +1710,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         unreadCount: 0,
         agySessionId: null,
         updatedAt: now,
-        lastPreview: String(data.tagline || "随时待命").slice(0, 50),
+        lastPreview: (customWelcome || String(data.tagline || "随时待命")).replace(/\s+/g, " ").slice(0, 50),
       };
       store.bots.unshift(newBot);
       if (data.sectionId) {
@@ -1712,7 +1725,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         sender: "bot",
         botId: id,
         senderName: newBot.name,
-        text: `你好，我是「${newBot.name}」。${newBot.tagline}，直接跟我聊就行。`,
+        text: welcomeText,
         ts: now,
       }];
       await persistThread(id);
